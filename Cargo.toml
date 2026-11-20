@@ -1,0 +1,17 @@
+[package]
+name = "snapera"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+bevy = "0.18.1"
+bevy_vrm = "0.3.0"
+nokhwa = { version = "0.10.11", features = ["input-native"] }
+serde_json = "1.0.154"
+tract-onnx = { version = "0.23.10", default-features = false }
+
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 3
