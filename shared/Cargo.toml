@@ -1,0 +1,11 @@
+[package]
+name = "snapera-shared"
+version = "0.1.0"
+edition = "2024"
+description = "What Snapera Live and Snapera Create share: their look, the shared assets folder, the file formats they read, and the link between them."
+
+[dependencies]
+dirs = "6.0.0"
+egui = "=0.33.3"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = { version = "1.0.154", features = ["float_roundtrip"] }

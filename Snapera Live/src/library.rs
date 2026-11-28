@@ -1,0 +1,688 @@
+//! The avatar and prop libraries: files in `assets/` (and `assets/avatars/`)
+//! and `assets/props/`. Adding a file copies it into the right folder, so the
+//! settings only ever point inside `assets`.
+//!
+//! File dialogs run on their own thread, so the output keeps rendering while
+//! one is open.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use bevy::prelude::*;
+
+use crate::avatar::library_dir as assets_dir;
+use crate::persist::AppSettings;
+use crate::settings::{PropSettings, avatar_key};
+use crate::ui::panel::LibraryEntry;
+
+pub struct LibraryPlugin;
+
+impl Plugin for LibraryPlugin {
+    fn build(&self, app: &mut App) {
+        app.insert_resource(scan())
+            .init_resource::<Dialogs>()
+            .add_systems(Startup, adopt_earlier_scenes)
+            .add_systems(Update, finish_dialogs);
+    }
+}
+
+#[derive(Resource, Default)]
+pub struct Library {
+    pub avatars: Vec<LibraryEntry>,
+    /// What happened to the last avatar added (good, what), for the panel.
+    pub notice: Option<(bool, String)>,
+    pub props: Vec<LibraryEntry>,
+    /// Each avatar's saved scenes (`assets/scenes/<avatar>/*.json`), by
+    /// avatar name (`settings::avatar_key`).
+    pub scenes: BTreeMap<String, Vec<LibraryEntry>>,
+    /// Scenes saved before 0.13, when they weren't per avatar
+    /// (`assets/scenes/*.json`). They can be imported.
+    pub earlier_scenes: Vec<LibraryEntry>,
+}
+
+impl Library {
+    /// The saved scenes of this avatar (file inside `assets`).
+    pub fn scenes_of(&self, avatar_file: &str) -> &[LibraryEntry] {
+        self.scenes.get(&avatar_key(avatar_file)).map_or(&[], Vec::as_slice)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    Avatar,
+    Prop,
+}
+
+/// Files picked in dialogs, waiting to be imported.
+#[derive(Resource, Default, Clone)]
+pub struct Dialogs {
+    picked: Arc<Mutex<Vec<(Kind, PathBuf)>>>,
+    open: Arc<Mutex<bool>>,
+}
+
+/// Avatars that can be added: VRM, and rigged glTF characters (made into
+/// VRM on the way in, see `glb_avatar`).
+const AVATAR_EXT: [&str; 2] = ["vrm", "glb"];
+/// Avatars in the library: also those downloaded from VRoid Hub, which are
+/// kept locked (see `locked`).
+const LIBRARY_AVATAR_EXT: [&str; 2] = ["vrm", crate::locked::EXT];
+const PROP_EXT: [&str; 3] = ["glb", "gltf", "vrm"];
+
+fn has_ext(path: &Path, exts: &[&str]) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| exts.iter().any(|x| e.eq_ignore_ascii_case(x)))
+}
+
+/// Lists matching files in `dir` (and, if `nested`, one folder level below),
+/// as paths relative to `assets` with forward slashes.
+fn list(dir: &Path, prefix: &str, exts: &[&str], nested: bool) -> Vec<LibraryEntry> {
+    let mut out = Vec::new();
+    let Ok(read) = std::fs::read_dir(dir) else {
+        return out;
+    };
+    for entry in read.flatten() {
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if path.is_dir() {
+            if nested {
+                out.extend(list(&path, &format!("{prefix}{name}/"), exts, false));
+            }
+        } else if has_ext(&path, exts) {
+            out.push(LibraryEntry {
+                file: format!("{prefix}{name}"),
+                name: path
+                    .file_stem()
+                    .map_or_else(|| name.clone(), |s| s.to_string_lossy().into_owned()),
+                size_kb: entry.metadata().map_or(0, |m| m.len() / 1024),
+            });
+        }
+    }
+    out.sort_by_key(|entry| entry.name.to_lowercase());
+    out
+}
+
+pub fn scan() -> Library {
+    let assets = assets_dir();
+    let mut avatars = list(&assets, "", &AVATAR_EXT, false);
+    avatars.extend(list(
+        &assets.join("avatars"),
+        "avatars/",
+        &LIBRARY_AVATAR_EXT,
+        false,
+    ));
+    Library {
+        avatars,
+        props: list(&assets.join("props"), "props/", &PROP_EXT, true),
+        scenes: scenes_by_avatar(&assets.join("scenes")),
+        earlier_scenes: list(&assets.join("scenes"), "scenes/", &["json"], false),
+        notice: None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Scenes
+// ---------------------------------------------------------------------------
+
+/// A saved scene file: the props and where they are, where the avatar
+/// stands, and its pose. Scenes are kept per avatar, but attached props name
+/// their body part (VRM humanoid bone), so a scene can be imported for any
+/// avatar.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct SceneFile {
+    #[serde(rename = "snaperaScene")]
+    version: u32,
+    /// Missing in scenes saved before 0.8.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    avatar: Option<crate::settings::AvatarPlacement>,
+    props: Vec<crate::settings::PropSettings>,
+    /// Limbs hidden in the scene (0.10 on).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    hidden_limbs: Vec<String>,
+    /// The avatar's pose (0.13 on).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pose: Option<crate::settings::PoseSettings>,
+}
+
+/// A scene read from its file.
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct SavedScene {
+    pub props: Vec<crate::settings::PropSettings>,
+    /// Where the avatar stands (none in older scenes).
+    pub avatar: Option<crate::settings::AvatarPlacement>,
+    pub hidden_limbs: Vec<String>,
+    /// The avatar's pose (none in scenes from before 0.13).
+    pub pose: Option<crate::settings::PoseSettings>,
+}
+
+/// A scene's name, from its path ("scenes/Kaiju/Desk.json" is "Desk").
+pub fn scene_name(file: &str) -> &str {
+    let name = file.rsplit('/').next().unwrap_or(file);
+    name.strip_suffix(".json").unwrap_or(name)
+}
+
+/// Every avatar's scenes: one folder per avatar inside `scenes`.
+fn scenes_by_avatar(scenes: &Path) -> BTreeMap<String, Vec<LibraryEntry>> {
+    let mut out = BTreeMap::new();
+    let Ok(entries) = std::fs::read_dir(scenes) else {
+        return out;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(key) = path.file_name().and_then(|n| n.to_str()).map(str::to_owned) else {
+            continue;
+        };
+        if path.is_dir() {
+            let found = list(&path, &format!("scenes/{key}/"), &["json"], false);
+            if !found.is_empty() {
+                out.insert(key, found);
+            }
+        }
+    }
+    out
+}
+
+fn write_scene(path: &Path, scene: &SavedScene) -> Result<(), String> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| format!("couldn't make the scenes folder: {e}"))?;
+    }
+    let file = SceneFile {
+        version: 1,
+        avatar: scene.avatar,
+        props: scene.props.clone(),
+        hidden_limbs: scene.hidden_limbs.clone(),
+        pose: scene.pose.clone(),
+    };
+    let text = serde_json::to_string_pretty(&file).map_err(|e| e.to_string())?;
+    let tmp = path.with_extension("saving");
+    std::fs::write(&tmp, text).map_err(|e| format!("couldn't save the scene: {e}"))?;
+    std::fs::rename(&tmp, path).map_err(|e| format!("couldn't save the scene: {e}"))
+}
+
+/// Saves a scene for an avatar (file inside `assets`), over one of the same
+/// name. Returns the scene's path inside `assets`.
+pub fn save_scene(avatar_file: &str, name: &str, scene: &SavedScene) -> Result<String, String> {
+    save_scene_in(&assets_dir(), avatar_file, name, scene)
+}
+
+fn save_scene_in(assets: &Path, avatar_file: &str, name: &str, scene: &SavedScene) -> Result<String, String> {
+    let key = avatar_key(avatar_file);
+    let stem = crate::edits::file_stem(name);
+    write_scene(&assets.join("scenes").join(&key).join(format!("{stem}.json")), scene)?;
+    Ok(format!("scenes/{key}/{stem}.json"))
+}
+
+/// Reads a saved scene (path inside `assets`).
+pub fn load_scene(file: &str) -> Result<SavedScene, String> {
+    load_scene_in(&assets_dir(), file)
+}
+
+fn load_scene_in(assets: &Path, file: &str) -> Result<SavedScene, String> {
+    let text = std::fs::read_to_string(assets.join(file)).map_err(|e| format!("couldn't read {file}: {e}"))?;
+    let scene: SceneFile =
+        serde_json::from_str(&text).map_err(|e| format!("{file} isn't a Snapera scene: {e}"))?;
+    Ok(SavedScene {
+        props: scene.props,
+        avatar: scene.avatar,
+        hidden_limbs: scene.hidden_limbs,
+        pose: scene.pose,
+    })
+}
+
+/// Renames a saved scene. Returns its new path inside `assets`.
+pub fn rename_scene(file: &str, new_name: &str) -> Result<String, String> {
+    rename_scene_in(&assets_dir(), file, new_name)
+}
+
+fn rename_scene_in(assets: &Path, file: &str, new_name: &str) -> Result<String, String> {
+    if file.contains("..") || !file.starts_with("scenes/") {
+        return Err("not a scene file".into());
+    }
+    let stem = crate::edits::file_stem(new_name);
+    let folder = file.rsplit_once('/').map_or("scenes", |(f, _)| f);
+    let renamed = format!("{folder}/{stem}.json");
+    if renamed == file {
+        return Ok(renamed);
+    }
+    let (from, to) = (assets.join(file), assets.join(&renamed));
+    // Windows file names ignore case: "desk" to "Desk" is the same file.
+    let same_file = renamed.to_lowercase() == file.to_lowercase();
+    if to.exists() && !same_file {
+        return Err(format!("There's already a scene called {stem}."));
+    }
+    std::fs::rename(&from, &to).map_err(|e| format!("couldn't rename the scene: {e}"))?;
+    Ok(renamed)
+}
+
+/// Renames an avatar: its file, and the folder of its saved scenes with it.
+/// Returns the file's new path inside `assets`.
+pub fn rename_avatar(file: &str, new_name: &str) -> Result<String, String> {
+    rename_avatar_in(&assets_dir(), file, new_name)
+}
+
+fn rename_avatar_in(assets: &Path, file: &str, new_name: &str) -> Result<String, String> {
+    if file.contains("..") || !has_ext(Path::new(file), &LIBRARY_AVATAR_EXT) {
+        return Err("not an avatar file".into());
+    }
+    let stem = crate::edits::file_stem(new_name);
+    let ext = file.rsplit_once('.').map_or("vrm", |(_, e)| e);
+    let renamed = match file.rsplit_once('/') {
+        Some((folder, _)) => format!("{folder}/{stem}.{ext}"),
+        None => format!("{stem}.{ext}"),
+    };
+    if renamed == file {
+        return Ok(renamed);
+    }
+    let (from, to) = (assets.join(file), assets.join(&renamed));
+    // Windows file names ignore case: "kaiju" to "Kaiju" is the same file.
+    let same_file = renamed.to_lowercase() == file.to_lowercase();
+    let (old_key, new_key) = (avatar_key(file), avatar_key(&renamed));
+    let scenes = assets.join("scenes");
+    let (old_scenes, new_scenes) = (scenes.join(&old_key), scenes.join(&new_key));
+    let moves_scenes = old_key != new_key && old_scenes.is_dir();
+    if (to.exists() || (moves_scenes && new_scenes.exists())) && !same_file {
+        return Err(format!("There's already an avatar called {stem}."));
+    }
+    std::fs::rename(&from, &to).map_err(|e| format!("couldn't rename the avatar: {e}"))?;
+    if moves_scenes && let Err(e) = std::fs::rename(&old_scenes, &new_scenes) {
+        // Not half done: the avatar gets its old name back.
+        let _ = std::fs::rename(&to, &from);
+        return Err(format!("couldn't move the avatar's scenes: {e}"));
+    }
+    Ok(renamed)
+}
+
+/// Copies a scene (path inside `assets`) into an avatar's own scenes, with
+/// or without its pose. Returns the copy's path inside `assets`.
+pub fn import_scene(file: &str, avatar_file: &str, with_pose: bool) -> Result<String, String> {
+    import_scene_in(&assets_dir(), file, avatar_file, with_pose)
+}
+
+fn import_scene_in(assets: &Path, file: &str, avatar_file: &str, with_pose: bool) -> Result<String, String> {
+    let mut scene = load_scene_in(assets, file)?;
+    if !with_pose {
+        scene.pose = None;
+    }
+    let key = avatar_key(avatar_file);
+    let dir = assets.join("scenes").join(&key);
+    std::fs::create_dir_all(&dir).map_err(|e| format!("couldn't make the scenes folder: {e}"))?;
+    // Never over a scene this avatar already has: "Desk (2)".
+    let name = free_name(&dir, &format!("{}.json", scene_name(file)));
+    write_scene(&dir.join(&name), &scene)?;
+    Ok(format!("scenes/{key}/{name}"))
+}
+
+/// Once, when scenes become per avatar (0.13): the scenes saved before are
+/// copied to the avatar in use. The originals stay where they are, and can
+/// be imported for other avatars.
+fn adopt_earlier_scenes(settings: Res<AppSettings>, mut library: ResMut<Library>) {
+    if adopt_earlier_scenes_in(&assets_dir(), &settings.avatar.file) > 0 {
+        *library = scan();
+    }
+}
+
+fn adopt_earlier_scenes_in(assets: &Path, avatar_file: &str) -> usize {
+    let scenes = assets.join("scenes");
+    let earlier = list(&scenes, "scenes/", &["json"], false);
+    // Any avatar's folder means this was done before.
+    let done = std::fs::read_dir(&scenes).is_ok_and(|d| d.flatten().any(|e| e.path().is_dir()));
+    if earlier.is_empty() || done {
+        return 0;
+    }
+    let mut copied = 0;
+    for entry in &earlier {
+        match import_scene_in(assets, &entry.file, avatar_file, true) {
+            Ok(_) => copied += 1,
+            Err(e) => warn!("Couldn't copy the scene {}: {e}", entry.file),
+        }
+    }
+    if copied > 0 {
+        info!("Scenes are kept per avatar now: copied {copied} to {}", avatar_key(avatar_file));
+    }
+    copied
+}
+
+impl Dialogs {
+    /// Opens a native file dialog on its own thread. Ignored if one is open.
+    pub fn open(&self, kind: Kind) {
+        {
+            let mut open = self.open.lock().unwrap_or_else(|p| p.into_inner());
+            if *open {
+                return;
+            }
+            *open = true;
+        }
+        let this = self.clone();
+        std::thread::spawn(move || {
+            let (title, name, exts): (&str, &str, &[&str]) = match kind {
+                Kind::Avatar => ("Add an avatar", "VRM avatar or rigged character", &AVATAR_EXT),
+                Kind::Prop => ("Add a prop", "3D model", &PROP_EXT),
+            };
+            let picked = rfd::FileDialog::new()
+                .set_title(title)
+                .add_filter(name, exts)
+                .pick_file();
+            if let Some(path) = picked {
+                this.picked
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .push((kind, path));
+            }
+            *this.open.lock().unwrap_or_else(|p| p.into_inner()) = false;
+        });
+    }
+}
+
+/// A file name in `dir` that is not taken yet, based on `name`.
+pub(crate) fn free_name(dir: &Path, name: &str) -> String {
+    if !dir.join(name).exists() {
+        return name.to_owned();
+    }
+    let path = Path::new(name);
+    let stem = path
+        .file_stem()
+        .map_or_else(String::new, |s| s.to_string_lossy().into_owned());
+    let ext = path
+        .extension()
+        .map_or_else(String::new, |e| format!(".{}", e.to_string_lossy()));
+    (2..)
+        .map(|n| format!("{stem} ({n}){ext}"))
+        .find(|candidate| !dir.join(candidate).exists())
+        .unwrap_or_else(|| name.to_owned())
+}
+
+/// Copies a picked file into the library and returns its path inside `assets`.
+/// A `.gltf` file usually needs the files next to it (buffers, textures), so
+/// its whole folder is copied into a subfolder of `props`.
+pub fn import(kind: Kind, source: &Path) -> std::io::Result<String> {
+    let (folder, prefix) = match kind {
+        Kind::Avatar => ("avatars", "avatars/"),
+        Kind::Prop => ("props", "props/"),
+    };
+    let dir = assets_dir().join(folder);
+    std::fs::create_dir_all(&dir)?;
+    let file_name = source
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .ok_or_else(|| std::io::Error::other("no file name"))?;
+
+    if has_ext(source, &["gltf"]) {
+        let stem = source
+            .file_stem()
+            .map_or_else(|| "model".to_owned(), |s| s.to_string_lossy().into_owned());
+        let sub = free_name(&dir, &stem);
+        let target = dir.join(&sub);
+        std::fs::create_dir_all(&target)?;
+        if let Some(src_dir) = source.parent() {
+            for entry in std::fs::read_dir(src_dir)?.flatten() {
+                let path = entry.path();
+                if path.is_file() {
+                    std::fs::copy(&path, target.join(entry.file_name()))?;
+                }
+            }
+        }
+        return Ok(format!("{prefix}{sub}/{file_name}"));
+    }
+
+    let name = free_name(&dir, &file_name);
+    std::fs::copy(source, dir.join(&name))?;
+    Ok(format!("{prefix}{name}"))
+}
+
+/// Default settings for a new prop from a library file.
+pub fn new_prop(settings: &crate::settings::Settings, file: &str) -> PropSettings {
+    let name = Path::new(file)
+        .file_stem()
+        .map_or_else(|| "Prop".to_owned(), |s| s.to_string_lossy().into_owned());
+    PropSettings {
+        id: settings.next_prop_id(),
+        name,
+        file: file.to_owned(),
+        ..PropSettings::default()
+    }
+}
+
+fn finish_dialogs(
+    dialogs: Res<Dialogs>,
+    mut library: ResMut<Library>,
+    mut settings: ResMut<AppSettings>,
+) {
+    let picked: Vec<(Kind, PathBuf)> = {
+        let mut guard = dialogs.picked.lock().unwrap_or_else(|p| p.into_inner());
+        if guard.is_empty() {
+            return;
+        }
+        guard.drain(..).collect()
+    };
+    let mut notice = None;
+    for (kind, path) in picked {
+        if kind == Kind::Avatar && has_ext(&path, &["glb"]) {
+            match import_character(&path) {
+                Ok((file, made)) => {
+                    info!("Added {file} (made into a VRM: {made:?})");
+                    notice = Some((true, made_note(&made)));
+                    settings.avatar.file = file;
+                }
+                Err(why) => {
+                    warn!("Could not add {}: {why}", path.display());
+                    notice = Some((false, format!("Couldn't use that file as an avatar: {why}.")));
+                }
+            }
+            continue;
+        }
+        match import(kind, &path) {
+            Ok(file) => {
+                info!("Added {}", file);
+                match kind {
+                    Kind::Avatar => settings.avatar.file = file,
+                    Kind::Prop => {
+                        let prop = new_prop(&settings, &file);
+                        settings.props.push(prop);
+                    }
+                }
+            }
+            Err(err) => warn!("Could not add {}: {err}", path.display()),
+        }
+    }
+    *library = scan();
+    library.notice = notice;
+}
+
+/// A rigged .glb character, made into a VRM in the avatars folder.
+pub fn import_character(source: &Path) -> Result<(String, crate::glb_avatar::Made), String> {
+    let bytes = std::fs::read(source).map_err(|e| e.to_string())?;
+    let stem = source.file_stem().map_or_else(|| "Character".to_owned(), |s| s.to_string_lossy().into_owned());
+    save_character(&bytes, &stem, "")
+}
+
+/// Makes a .glb character into a VRM and saves it in the avatars folder.
+pub fn save_character(glb: &[u8], name: &str, author: &str) -> Result<(String, crate::glb_avatar::Made), String> {
+    let (vrm, made) = crate::glb_avatar::to_vrm(glb, name, author)?;
+    let dir = assets_dir().join("avatars");
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let file = free_name(&dir, &format!("{}.vrm", crate::edits::file_stem(name)));
+    std::fs::write(dir.join(&file), vrm).map_err(|e| e.to_string())?;
+    Ok((format!("avatars/{file}"), made))
+}
+
+/// What the panel says after a character was made into a VRM.
+pub fn made_note(made: &crate::glb_avatar::Made) -> String {
+    let face = if made.expressions.is_empty() {
+        "no face shapes were found, so only the head and body follow you".to_owned()
+    } else {
+        let mut e = made.expressions.clone();
+        e.sort();
+        format!("face shapes: {}", e.join(", "))
+    };
+    let legs = if made.no_legs { " It has no legs (fine at a desk)." } else { "" };
+    format!("Made it into a VRM avatar: {} bones, {face}.{legs}", made.bones)
+}
+
+/// Moves a library file (path inside `assets`) to the Recycle Bin.
+pub fn remove(file: &str) -> Result<(), String> {
+    // Only files inside the library, never anything outside it.
+    if file.contains("..") || Path::new(file).is_absolute() {
+        return Err("not a library file".into());
+    }
+    let path = assets_dir().join(file);
+    trash::delete(&path).map_err(|err| err.to_string())
+}
+
+/// Opens the library folder (Documents\Snapera) in the system file manager.
+pub fn open_assets_folder() {
+    let dir = assets_dir();
+    let program = if cfg!(windows) {
+        "explorer"
+    } else {
+        "xdg-open"
+    };
+    if let Err(err) = std::process::Command::new(program).arg(&dir).spawn() {
+        warn!("Could not open {}: {err}", dir.display());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn systems_have_no_conflicts() {
+        crate::system_check::assert_valid((finish_dialogs, adopt_earlier_scenes));
+    }
+
+    #[test]
+    fn free_name_adds_a_number() {
+        let dir = std::env::temp_dir().join(format!("snapera-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        std::fs::write(dir.join("hat.glb"), b"x").expect("write");
+        assert_eq!(free_name(&dir, "hat.glb"), "hat (2).glb");
+        assert_eq!(free_name(&dir, "desk.glb"), "desk.glb");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn matches_extensions_case_insensitively() {
+        assert!(has_ext(Path::new("a/B.VRM"), &AVATAR_EXT));
+        assert!(!has_ext(Path::new("a/b.png"), &PROP_EXT));
+    }
+}
+
+#[cfg(test)]
+mod scene_tests {
+    use super::*;
+    use crate::settings::{AvatarPlacement, PoseSettings, PropMode};
+
+    fn temp(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("snapera-scenes-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        dir
+    }
+
+    fn sample() -> SavedScene {
+        SavedScene {
+            props: vec![PropSettings {
+                id: 7,
+                name: "Mug".into(),
+                file: "props/mug.glb".into(),
+                mode: PropMode::Attached,
+                bone: "RightHand".into(),
+                ..PropSettings::default()
+            }],
+            avatar: Some(AvatarPlacement { position: [0.2, 0.0, -0.1], scale: 1.1, yaw: 15.0 }),
+            hidden_limbs: vec!["leftArm".into()],
+            pose: Some(PoseSettings { lean: 7.0, ..PoseSettings::default() }),
+        }
+    }
+
+    #[test]
+    fn scenes_are_kept_per_avatar() {
+        let assets = temp("per-avatar");
+        let file = save_scene_in(&assets, "avatars/Kaiju.vrm", "Desk", &sample()).unwrap();
+        assert_eq!(file, "scenes/Kaiju/Desk.json");
+        assert_eq!(scene_name(&file), "Desk");
+        assert!(std::fs::read_to_string(assets.join(&file)).unwrap().contains("snaperaScene"));
+        assert_eq!(load_scene_in(&assets, &file).unwrap(), sample());
+        save_scene_in(&assets, "avatars/Potato.vrm", "Kitchen", &sample()).unwrap();
+        let all = scenes_by_avatar(&assets.join("scenes"));
+        assert_eq!(all.keys().collect::<Vec<_>>(), ["Kaiju", "Potato"]);
+        assert_eq!(all["Kaiju"][0].name, "Desk");
+        let _ = std::fs::remove_dir_all(&assets);
+    }
+
+    #[test]
+    fn renames_an_avatar_with_its_scenes() {
+        let assets = temp("rename-avatar");
+        std::fs::create_dir_all(assets.join("avatars")).unwrap();
+        std::fs::write(assets.join("avatars/Kaiju.vrm"), b"k").unwrap();
+        std::fs::write(assets.join("avatars/Robot.vrm"), b"r").unwrap();
+        let scene = save_scene_in(&assets, "avatars/Kaiju.vrm", "Desk", &sample()).unwrap();
+        assert_eq!(scene, "scenes/Kaiju/Desk.json");
+        // Not onto another avatar, and only avatar files.
+        assert!(rename_avatar_in(&assets, "avatars/Kaiju.vrm", "Robot").is_err());
+        assert!(rename_avatar_in(&assets, "scenes/Kaiju/Desk.json", "x").is_err());
+        assert!(rename_avatar_in(&assets, "../Kaiju.vrm", "x").is_err());
+        let renamed = rename_avatar_in(&assets, "avatars/Kaiju.vrm", "Big: lizard").unwrap();
+        assert_eq!(renamed, "avatars/Big_ lizard.vrm");
+        assert!(!assets.join("avatars/Kaiju.vrm").exists());
+        assert_eq!(std::fs::read(assets.join(&renamed)).unwrap(), b"k");
+        // Its scenes came along.
+        assert!(!assets.join("scenes/Kaiju").exists());
+        assert_eq!(load_scene_in(&assets, "scenes/Big_ lizard/Desk.json").unwrap(), sample());
+        // Only the letters' case: the same file on Windows.
+        let again = rename_avatar_in(&assets, &renamed, "big: lizard").unwrap();
+        assert_eq!(again, "avatars/big_ lizard.vrm");
+        let _ = std::fs::remove_dir_all(&assets);
+    }
+
+    #[test]
+    fn renames_a_scene() {
+        let assets = temp("rename");
+        let file = save_scene_in(&assets, "avatars/Kaiju.vrm", "Desk", &sample()).unwrap();
+        save_scene_in(&assets, "avatars/Kaiju.vrm", "Sofa", &sample()).unwrap();
+        // Not over another scene.
+        assert!(rename_scene_in(&assets, &file, "Sofa").is_err());
+        assert!(rename_scene_in(&assets, "../settings.json", "x").is_err());
+        let renamed = rename_scene_in(&assets, &file, "Office: day").unwrap();
+        assert_eq!(renamed, "scenes/Kaiju/Office_ day.json");
+        assert!(!assets.join(&file).exists());
+        assert_eq!(load_scene_in(&assets, &renamed).unwrap(), sample());
+        let _ = std::fs::remove_dir_all(&assets);
+    }
+
+    #[test]
+    fn imports_a_scene_from_another_avatar() {
+        let assets = temp("import");
+        let from = save_scene_in(&assets, "avatars/Kaiju.vrm", "Desk", &sample()).unwrap();
+        // With its pose.
+        let copy = import_scene_in(&assets, &from, "avatars/Potato.vrm", true).unwrap();
+        assert_eq!(copy, "scenes/Potato/Desk.json");
+        assert_eq!(load_scene_in(&assets, &copy).unwrap(), sample());
+        // Again, without: a second copy, never over the first.
+        let copy = import_scene_in(&assets, &from, "avatars/Potato.vrm", false).unwrap();
+        assert_eq!(copy, "scenes/Potato/Desk (2).json");
+        let scene = load_scene_in(&assets, &copy).unwrap();
+        assert_eq!(scene.pose, None);
+        assert_eq!(scene.props, sample().props);
+        // The original is untouched.
+        assert_eq!(load_scene_in(&assets, &from).unwrap(), sample());
+        let _ = std::fs::remove_dir_all(&assets);
+    }
+
+    #[test]
+    fn earlier_scenes_go_to_the_avatar_in_use_once() {
+        let assets = temp("adopt");
+        std::fs::create_dir_all(assets.join("scenes")).unwrap();
+        // A scene from before 0.8: no placement, no pose.
+        std::fs::write(assets.join("scenes/Old.json"), r#"{"snaperaScene":1,"props":[]}"#).unwrap();
+        assert_eq!(adopt_earlier_scenes_in(&assets, "avatar.vrm"), 1);
+        let copy = load_scene_in(&assets, "scenes/avatar/Old.json").unwrap();
+        assert_eq!(copy, SavedScene::default());
+        // The original stays, and it isn't done twice (or for another avatar).
+        assert!(assets.join("scenes/Old.json").exists());
+        assert_eq!(adopt_earlier_scenes_in(&assets, "avatar.vrm"), 0);
+        assert_eq!(adopt_earlier_scenes_in(&assets, "avatars/Kaiju.vrm"), 0);
+        let _ = std::fs::remove_dir_all(&assets);
+    }
+}

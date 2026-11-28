@@ -1,0 +1,57 @@
+# Puts the release build together as players get it (called by package.cmd).
+$ErrorActionPreference = 'Stop'
+$root = Split-Path -Parent $PSScriptRoot
+$bin = Join-Path $root 'target\package\release'
+$version = (Select-String -Path (Join-Path $root 'Snapera Live\Cargo.toml') -Pattern '^version = "(.+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
+$dist = Join-Path $root 'dist'
+$out = Join-Path $dist 'Snapera Live'
+$zip = Join-Path $dist "Snapera-Live-$version-windows.zip"
+
+foreach ($file in 'snapera-live.exe', 'snapera_vcam.dll', 'nvngx_dlss.dll') {
+    if (-not (Test-Path (Join-Path $bin $file))) { throw "$file is missing from $bin (did the build finish?)" }
+}
+foreach ($file in 'assets\fsr\amd_fidelityfx_loader_vk.dll', 'assets\fsr\amd_fidelityfx_upscaler_vk.dll') {
+    if (-not (Test-Path (Join-Path $root $file))) { throw "$file is missing" }
+}
+
+# A fresh folder each time (only this script writes to dist).
+if (Test-Path $out) { Remove-Item -Recurse -Force $out }
+if (Test-Path $zip) { Remove-Item -Force $zip }
+New-Item -ItemType Directory -Force $out | Out-Null
+
+# The program, the Snapera Camera, and NVIDIA's DLSS library beside them.
+# (Players see the program as "Snapera Live.exe"; the icon is built into it.)
+Copy-Item (Join-Path $bin 'snapera-live.exe') (Join-Path $out 'Snapera Live.exe')
+Copy-Item (Join-Path $bin 'snapera_vcam.dll'), (Join-Path $bin 'nvngx_dlss.dll') $out
+
+# The assets folder: AMD's FSR files and empty library folders, each with a
+# note. (The tracking models, fonts and icon are inside the program.)
+$assets = Join-Path $out 'assets'
+New-Item -ItemType Directory -Force (Join-Path $assets 'fsr') | Out-Null
+Copy-Item (Join-Path $root 'assets\fsr\*.dll') (Join-Path $assets 'fsr')
+foreach ($folder in 'avatars', 'props', 'scenes') {
+    New-Item -ItemType Directory -Force (Join-Path $assets $folder) | Out-Null
+}
+Copy-Item (Join-Path $PSScriptRoot 'folder notes\*') $assets -Recurse -Force
+# Starter avatars, props and scenes, if any are put in packaging\starter
+# (same folders as assets: avatars, props, scenes).
+$starter = Join-Path $PSScriptRoot 'starter'
+if (Test-Path $starter) { Copy-Item (Join-Path $starter '*') $assets -Recurse -Force }
+
+# Read me, licenses and the itch app's launch file.
+Copy-Item (Join-Path $PSScriptRoot 'README.txt') $out
+Copy-Item (Join-Path $PSScriptRoot '.itch.toml') $out
+$licenses = Join-Path $out 'licenses'
+New-Item -ItemType Directory -Force $licenses | Out-Null
+Copy-Item (Join-Path $PSScriptRoot 'notices\*') $licenses
+Copy-Item (Join-Path $root 'assets\fonts\OFL-Manrope.txt') (Join-Path $licenses 'Manrope font (OFL).txt')
+
+Compress-Archive -Path (Join-Path $out '*') -DestinationPath $zip -CompressionLevel Optimal
+$size = [math]::Round((Get-Item $zip).Length / 1MB, 1)
+Write-Host ''
+Write-Host "Done: Snapera Live $version"
+Write-Host "  Folder: $out"
+Write-Host "  Zip:    $zip ($size MB)"
+Write-Host ''
+Write-Host 'Upload the zip on itch.io (Edit game -> Uploads, tick Windows), or push the folder with butler:'
+Write-Host "  butler push `"$out`" brockzilla/snaperalive:windows --userversion $version"

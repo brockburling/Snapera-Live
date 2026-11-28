@@ -1,1 +1,28 @@
 /target
+# Messages between Snapera Live and Snapera Create (made while they run).
+/assets/link/
+# What the DLSS build needs (NVIDIA's SDK may not be passed on); see its README.
+/third_party/*
+!/third_party/README.md
+# Snapera Live's settings while developing (they hold sign-in tokens).
+/settings/
+# The itch.io download that package.cmd makes.
+/dist/
+# Old and unused files kept as a backup (the dev settings hold sign-in tokens).
+/old files/
+# Keys and secrets for Snapera's own sign-ins (see secrets.env.example).
+/secrets.env
+# People's own library (it lives in Documents\Snapera since Live 1.1) and
+# what Create makes: not shared here (their makers' licenses).
+/assets/avatars/
+/assets/props/
+/assets/scenes/
+/assets/backups/
+/assets/.preview/
+/assets/preview/
+/assets/textures/
+# AMD's FSR DLLs (their license, not ours); see assets/fsr/README.md.
+/assets/fsr/*.dll
+# Snapera Create has its own repository.
+/Snapera Create/
+/CREATE_SETUP.md

@@ -1,0 +1,1058 @@
+//! Collision, the second try (0.46). What's worn on the avatar (headphones,
+//! a hat) and the avatar's own head, hair and chest don't go into props as
+//! it leans and turns its head; arms swing their elbows around props, and
+//! a hand the camera moves is kept out of them.
+//!
+//! The first try (0.31, taken out in 0.32) checked against triangles,
+//! which answer in jumps, so stops shook; and it measured every frame. Now
+//! each prop is measured once, away from the frame, into a distance map: a
+//! grid giving, anywhere around the prop, how far its surface is (less than
+//! nothing inside it). Read between the grid's points, that changes
+//! smoothly, so a stop found on it stays put.
+
+use std::collections::HashMap;
+
+use bevy::math::Affine3A;
+use std::sync::{Arc, Mutex};
+
+use bevy::mesh::skinning::{SkinnedMesh, SkinnedMeshInverseBindposes};
+use bevy::mesh::{Indices, VertexAttributeValues};
+use bevy::prelude::*;
+use bevy_vrm::BoneName;
+
+use crate::grip;
+use crate::handrig::Side;
+use crate::magnet::PropBox;
+use crate::persist::AppSettings;
+use crate::props::Prop;
+use crate::rig::HumanBone;
+use crate::settings::{PropMode, PropSettings};
+
+// ---- Distance maps ----
+
+/// About how many grid steps across a prop's longest side.
+const STEPS: f32 = 56.0;
+/// The most grid points a map may have.
+const MOST_POINTS: usize = 400_000;
+/// Grid steps of room around the prop.
+const PAD: i32 = 3;
+
+/// How far from a prop's surface each point of a grid around it is, in the
+/// prop's own space and units: less than nothing inside it.
+pub(crate) struct Sdf {
+    origin: Vec3,
+    cell: f32,
+    dims: IVec3,
+    values: Vec<f32>,
+}
+
+impl Sdf {
+    /// Measures triangles (in the prop's own space). `None` for nothing to
+    /// measure.
+    pub(crate) fn build(triangles: &[[Vec3; 3]]) -> Option<Self> {
+        let mut low = Vec3::splat(f32::INFINITY);
+        let mut high = Vec3::splat(f32::NEG_INFINITY);
+        for t in triangles {
+            for v in t {
+                low = low.min(*v);
+                high = high.max(*v);
+            }
+        }
+        let size = high - low;
+        if !size.is_finite() || size.max_element() <= 0.0 {
+            return None;
+        }
+        let mut cell = size.max_element() / STEPS;
+        let dims_for = |cell: f32| (size / cell).ceil().as_ivec3() + 2 * PAD + 1;
+        while {
+            let d = dims_for(cell);
+            (d.x as usize) * (d.y as usize) * (d.z as usize) > MOST_POINTS
+        } {
+            cell *= 1.15;
+        }
+        let dims = dims_for(cell);
+        let origin = low - Vec3::splat(PAD as f32 * cell);
+        let count = (dims.x * dims.y * dims.z) as usize;
+        let mut values = vec![f32::INFINITY; count];
+        let index = |p: IVec3| (p.x + dims.x * (p.y + dims.y * p.z)) as usize;
+        let at = |p: IVec3| origin + p.as_vec3() * cell;
+
+        // Near the surface: the true distance to the nearest triangle.
+        for t in triangles {
+            let (lo, hi) = (t[0].min(t[1]).min(t[2]), t[0].max(t[1]).max(t[2]));
+            let a = (((lo - origin) / cell).floor().as_ivec3() - 2).max(IVec3::ZERO);
+            let b = (((hi - origin) / cell).ceil().as_ivec3() + 2).min(dims - 1);
+            for z in a.z..=b.z {
+                for y in a.y..=b.y {
+                    for x in a.x..=b.x {
+                        let p = IVec3::new(x, y, z);
+                        let here = at(p);
+                        let d = grip::nearest_on_triangle(here, *t).distance(here);
+                        let v = &mut values[index(p)];
+                        if d < *v {
+                            *v = d;
+                        }
+                    }
+                }
+            }
+        }
+        // Further out: carried on from the neighbours, there and back.
+        let steps: Vec<(IVec3, f32)> = (-1..=1)
+            .flat_map(|z| (-1..=1).flat_map(move |y| (-1..=1).map(move |x| IVec3::new(x, y, z))))
+            .filter(|d| *d != IVec3::ZERO)
+            .map(|d| (d, d.as_vec3().length() * cell))
+            .collect();
+        let (forward, back): (Vec<_>, Vec<_>) =
+            steps.iter().partition(|(d, _)| (d.z, d.y, d.x) < (0, 0, 0));
+        for (order, from) in [(true, &forward), (false, &back), (true, &forward), (false, &back)] {
+            let mut sweep = |x: i32, y: i32, z: i32| {
+                let p = IVec3::new(x, y, z);
+                let mut best = values[index(p)];
+                for (d, len) in from.iter() {
+                    let q = p + *d;
+                    if q.cmpge(IVec3::ZERO).all() && q.cmplt(dims).all() {
+                        best = best.min(values[index(q)] + len);
+                    }
+                }
+                values[index(p)] = best;
+            };
+            if order {
+                for z in 0..dims.z {
+                    for y in 0..dims.y {
+                        for x in 0..dims.x {
+                            sweep(x, y, z);
+                        }
+                    }
+                }
+            } else {
+                for z in (0..dims.z).rev() {
+                    for y in (0..dims.y).rev() {
+                        for x in (0..dims.x).rev() {
+                            sweep(x, y, z);
+                        }
+                    }
+                }
+            }
+        }
+        // Inside: what can't be reached from the edge of the grid without
+        // passing the surface. (A model that isn't closed is all outside,
+        // a shell: still kept out of by its surface.)
+        let wall = cell * 0.9;
+        let mut outside = vec![false; count];
+        let mut todo = Vec::new();
+        for z in 0..dims.z {
+            for y in 0..dims.y {
+                for x in 0..dims.x {
+                    let edge = x == 0 || y == 0 || z == 0 || x == dims.x - 1 || y == dims.y - 1 || z == dims.z - 1;
+                    let p = IVec3::new(x, y, z);
+                    if edge && values[index(p)] > wall {
+                        outside[index(p)] = true;
+                        todo.push(p);
+                    }
+                }
+            }
+        }
+        while let Some(p) = todo.pop() {
+            for d in [IVec3::X, IVec3::NEG_X, IVec3::Y, IVec3::NEG_Y, IVec3::Z, IVec3::NEG_Z] {
+                let q = p + d;
+                if q.cmpge(IVec3::ZERO).all() && q.cmplt(dims).all() {
+                    let i = index(q);
+                    if !outside[i] && values[i] > wall {
+                        outside[i] = true;
+                        todo.push(q);
+                    }
+                }
+            }
+        }
+        for (i, v) in values.iter_mut().enumerate() {
+            if !outside[i] && *v > wall {
+                *v = -*v;
+            }
+        }
+        Some(Self { origin, cell, dims, values })
+    }
+
+    /// How far `p` (in the prop's space) is from the surface: read between
+    /// the grid points, so it changes smoothly. Beyond the grid, the
+    /// distance to its edge is added.
+    pub(crate) fn distance(&self, p: Vec3) -> f32 {
+        let g = (p - self.origin) / self.cell;
+        let top = (self.dims - 1).as_vec3();
+        let inside = g.clamp(Vec3::ZERO, top);
+        let beyond = (g - inside).length() * self.cell;
+        let base = inside.floor().min(top - 1.0).max(Vec3::ZERO);
+        let f = inside - base;
+        let b = base.as_ivec3();
+        let v = |x: i32, y: i32, z: i32| {
+            let q = (b + IVec3::new(x, y, z)).min(self.dims - 1);
+            self.values[(q.x + self.dims.x * (q.y + self.dims.y * q.z)) as usize]
+        };
+        let lerp = |a: f32, b: f32, t: f32| a + (b - a) * t;
+        let x00 = lerp(v(0, 0, 0), v(1, 0, 0), f.x);
+        let x10 = lerp(v(0, 1, 0), v(1, 1, 0), f.x);
+        let x01 = lerp(v(0, 0, 1), v(1, 0, 1), f.x);
+        let x11 = lerp(v(0, 1, 1), v(1, 1, 1), f.x);
+        lerp(lerp(x00, x10, f.y), lerp(x01, x11, f.y), f.z) + beyond
+    }
+
+    /// Which way is out (away from the surface), at `p`.
+    pub(crate) fn outward(&self, p: Vec3) -> Vec3 {
+        let h = self.cell * 0.5;
+        let d = |o: Vec3| self.distance(p + o) - self.distance(p - o);
+        Vec3::new(d(Vec3::X * h), d(Vec3::Y * h), d(Vec3::Z * h)).normalize_or_zero()
+    }
+
+    /// The middle of the grid and how far its corners are from it.
+    fn reach(&self) -> (Vec3, f32) {
+        let half = (self.dims - 1).as_vec3() * self.cell * 0.5;
+        (self.origin + half, half.length())
+    }
+}
+
+/// A prop's distance map, once measured, and from how many meshes.
+#[derive(Component)]
+pub(crate) struct PropSdf {
+    sdf: Arc<Sdf>,
+    meshes: usize,
+}
+
+/// A prop being measured on its own thread.
+#[derive(Component)]
+struct Measuring(Arc<Mutex<Option<Option<Sdf>>>>, usize);
+
+/// A prop's own triangles, in its own space.
+fn prop_triangles(
+    prop: Entity,
+    place: &GlobalTransform,
+    children: &Query<&Children>,
+    is_prop: &dyn Fn(Entity) -> bool,
+    meshes_of: &Query<(&Mesh3d, &GlobalTransform)>,
+    meshes: &Assets<Mesh>,
+) -> Vec<[Vec3; 3]> {
+    let to_prop = place.affine().inverse();
+    let mut out = Vec::new();
+    for entity in grip::parts(prop, children, is_prop) {
+        let Ok((mesh, mesh_place)) = meshes_of.get(entity) else { continue };
+        let Some(mesh) = meshes.get(&mesh.0) else { continue };
+        let Some(VertexAttributeValues::Float32x3(positions)) = mesh.attribute(Mesh::ATTRIBUTE_POSITION) else {
+            continue;
+        };
+        let to = to_prop * mesh_place.affine();
+        let at = |i: usize| positions.get(i).map(|p| to.transform_point3(Vec3::from_array(*p)));
+        let mut add = |i: [usize; 3]| {
+            if let (Some(a), Some(b), Some(c)) = (at(i[0]), at(i[1]), at(i[2])) {
+                out.push([a, b, c]);
+            }
+        };
+        match mesh.indices() {
+            Some(Indices::U16(i)) => i.chunks_exact(3).for_each(|t| add([t[0] as usize, t[1] as usize, t[2] as usize])),
+            Some(Indices::U32(i)) => i.chunks_exact(3).for_each(|t| add([t[0] as usize, t[1] as usize, t[2] as usize])),
+            None => (0..positions.len() / 3).for_each(|t| add([t * 3, t * 3 + 1, t * 3 + 2])),
+        }
+    }
+    out
+}
+
+/// Measures props into distance maps as their meshes arrive, each on a
+/// thread of its own, so a detailed one doesn't hold up the frame.
+#[allow(clippy::type_complexity)]
+fn measure_props(
+    mut commands: Commands,
+    props: Query<(Entity, &GlobalTransform, &PropBox, Option<&PropSdf>, Option<&Measuring>), With<Prop>>,
+    is_prop: Query<(), With<Prop>>,
+    children: Query<&Children>,
+    meshes_of: Query<(&Mesh3d, &GlobalTransform)>,
+    meshes: Res<Assets<Mesh>>,
+) {
+    for (entity, place, shape, done, measuring) in &props {
+        if let Some(Measuring(slot, count)) = measuring {
+            let Ok(mut slot) = slot.try_lock() else { continue };
+            if let Some(sdf) = slot.take() {
+                let mut e = commands.entity(entity);
+                e.remove::<Measuring>();
+                if let Some(sdf) = sdf {
+                    e.insert(PropSdf { sdf: Arc::new(sdf), meshes: *count });
+                }
+            }
+            continue;
+        }
+        if done.is_some_and(|d| d.meshes == shape.meshes()) {
+            continue;
+        }
+        let triangles = prop_triangles(entity, place, &children, &|e| is_prop.contains(e), &meshes_of, &meshes);
+        let slot = Arc::new(Mutex::new(None));
+        let fill = slot.clone();
+        let started = std::thread::Builder::new()
+            .name("prop-shape".into())
+            .spawn(move || {
+                let sdf = Sdf::build(&triangles);
+                if let Ok(mut fill) = fill.lock() {
+                    *fill = Some(sdf);
+                }
+            })
+            .is_ok();
+        if started {
+            commands.entity(entity).insert(Measuring(slot, shape.meshes()));
+        }
+    }
+}
+
+// ---- The props things are kept out of ----
+
+/// A prop in the scene, as collision has it.
+pub(crate) struct Solid {
+    pub id: u64,
+    to_local: Affine3A,
+    /// Its size in the scene (its distances are in its own units).
+    scale: f32,
+    /// Where it is, and how far it reaches from there (in the scene).
+    center: Vec3,
+    radius: f32,
+    sdf: Arc<Sdf>,
+}
+
+impl Solid {
+    /// How far a point in the scene is from it (less than nothing inside).
+    pub(crate) fn distance(&self, p: Vec3) -> f32 {
+        let far = p.distance(self.center) - self.radius;
+        if far > 0.05 {
+            return far;
+        }
+        self.sdf.distance(self.to_local.transform_point3(p)) * self.scale
+    }
+
+    /// Which way is out of it, at a point in the scene.
+    pub(crate) fn outward(&self, p: Vec3) -> Vec3 {
+        let local = self.sdf.outward(self.to_local.transform_point3(p));
+        self.to_local.inverse().transform_vector3(local).normalize_or_zero()
+    }
+}
+
+/// The props in the scene that things are kept out of: shown, measured, and
+/// not worn by the avatar (nor sitting on something it wears).
+#[derive(Resource, Default)]
+pub(crate) struct Solids(pub Vec<Solid>);
+
+impl Solids {
+    /// How far `p` is from the nearest solid (`skip`: a prop to leave out),
+    /// and that solid.
+    pub(crate) fn nearest(&self, p: Vec3, skip: Option<u64>) -> Option<(f32, &Solid)> {
+        self.0
+            .iter()
+            .filter(|s| Some(s.id) != skip)
+            .map(|s| (s.distance(p), s))
+            .min_by(|a, b| a.0.total_cmp(&b.0))
+    }
+}
+
+/// Whether a prop goes along with the avatar: worn, or on something worn.
+pub(crate) fn worn(props: &[PropSettings], id: u64) -> bool {
+    let mut at = id;
+    for _ in 0..16 {
+        let Some(p) = props.iter().find(|p| p.id == at) else { return false };
+        match p.mode {
+            PropMode::Attached => return true,
+            PropMode::Static => return false,
+            PropMode::OnProp => at = p.on_prop,
+        }
+    }
+    false
+}
+
+fn gather_solids(
+    settings: Res<AppSettings>,
+    mut solids: ResMut<Solids>,
+    props: Query<(&Prop, &GlobalTransform, &InheritedVisibility, &PropSdf)>,
+) {
+    solids.0.clear();
+    for (prop, place, shown, map) in &props {
+        let id = prop.id();
+        if !shown.get() || worn(&settings.props, id) {
+            continue;
+        }
+        let (middle, reach) = map.sdf.reach();
+        let scale = place.scale().max_element();
+        solids.0.push(Solid {
+            id,
+            to_local: place.affine().inverse(),
+            scale,
+            center: place.transform_point(middle),
+            radius: reach * scale,
+            sdf: map.sdf.clone(),
+        });
+    }
+}
+
+// ---- The avatar's body and what it wears ----
+
+/// The bones whose points are kept out of props as the body leans and the
+/// head turns: the body above the hips, and the head.
+pub(crate) const TORSO: [BoneName; 5] =
+    [BoneName::Spine, BoneName::Chest, BoneName::UpperChest, BoneName::Neck, BoneName::Head];
+
+/// Points on the avatar's body and on what it wears, by bone, as they are
+/// at rest in the avatar's own space (turned by its facing).
+#[derive(Resource, Default)]
+pub(crate) struct BodyPoints {
+    pub root: Option<Entity>,
+    pub points: Vec<(BoneName, Vec3)>,
+    /// What they were measured from (to measure again on a change).
+    made_from: u64,
+}
+
+/// The most points kept of the body, and of each thing worn.
+const BODY_POINTS: usize = 900;
+const WORN_POINTS: usize = 400;
+
+/// Thins points out to about `most`, evenly over the space they cover.
+pub(crate) fn thin(points: Vec<(BoneName, Vec3)>, most: usize) -> Vec<(BoneName, Vec3)> {
+    if points.len() <= most {
+        return points;
+    }
+    let (mut low, mut high) = (Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY));
+    for (_, p) in &points {
+        low = low.min(*p);
+        high = high.max(*p);
+    }
+    // Grids finer and finer until about enough cells have a point.
+    let mut steps = 4.0_f32;
+    let mut kept = Vec::new();
+    while steps < 400.0 {
+        let cell = (high - low).max_element().max(1e-6) / steps;
+        let mut seen = std::collections::HashSet::new();
+        let next: Vec<_> = points
+            .iter()
+            .filter(|(_, p)| seen.insert(((*p - low) / cell).floor().as_ivec3()))
+            .copied()
+            .collect();
+        if next.len() > most {
+            break;
+        }
+        kept = next;
+        steps *= 1.3;
+    }
+    kept
+}
+
+/// Points over a triangle, no further apart than about `spacing`.
+fn over_triangle([a, b, c]: [Vec3; 3], spacing: f32) -> Vec<Vec3> {
+    let n = ((a.distance(b).max(b.distance(c)).max(c.distance(a)) / spacing).ceil() as usize).clamp(1, 40);
+    let mut out = Vec::new();
+    for i in 0..=n {
+        for j in 0..=n - i {
+            let (u, v) = (i as f32 / n as f32, j as f32 / n as f32);
+            out.push(a + (b - a) * u + (c - a) * v);
+        }
+    }
+    out
+}
+
+/// The nearest humanoid bone at or above an entity.
+fn bone_of(mut e: Entity, bones: &Query<&HumanBone>, parents: &Query<&ChildOf>) -> Option<(Entity, BoneName)> {
+    for _ in 0..64 {
+        if let Ok(b) = bones.get(e) {
+            return Some((b.root, b.name));
+        }
+        e = parents.get(e).ok()?.parent();
+    }
+    None
+}
+
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn measure_body(
+    settings: Res<AppSettings>,
+    mut body: ResMut<BodyPoints>,
+    avatars: Query<(Entity, &crate::avatar::Avatar)>,
+    skinned: Query<(&Mesh3d, &SkinnedMesh)>,
+    bones: Query<&HumanBone>,
+    parents: Query<&ChildOf>,
+    props: Query<(Entity, &Prop, &GlobalTransform, &Transform, Option<&PropBox>)>,
+    is_prop: Query<(), With<Prop>>,
+    children: Query<&Children>,
+    meshes_of: Query<(&Mesh3d, &GlobalTransform)>,
+    meshes: Res<Assets<Mesh>>,
+    bindposes: Res<Assets<SkinnedMeshInverseBindposes>>,
+    mut avatar_points: Local<(Option<Entity>, usize, Vec<(BoneName, Vec3)>)>,
+) {
+    let Some((root, avatar)) = avatars.iter().next() else {
+        if body.root.is_some() {
+            *body = BodyPoints::default();
+        }
+        return;
+    };
+    let rest = |name: BoneName| bones.iter().find(|b| b.root == root && b.name == name);
+
+    // The avatar's own body: its vertices that go mostly with the torso and
+    // head bones, at rest. (Measured again as more meshes arrive.)
+    let skins: Vec<_> = skinned
+        .iter()
+        .filter(|(_, s)| s.joints.first().and_then(|j| bone_of(*j, &bones, &parents)).is_some_and(|(r, _)| r == root))
+        .collect();
+    let loaded = skins.iter().filter(|(m, s)| meshes.contains(&m.0) && bindposes.contains(&s.inverse_bindposes)).count();
+    if avatar_points.0 != Some(root) || avatar_points.1 != loaded {
+        let mut points = Vec::new();
+        for (mesh, skin) in &skins {
+            let (Some(mesh), Some(binds)) = (meshes.get(&mesh.0), bindposes.get(&skin.inverse_bindposes)) else {
+                continue;
+            };
+            let (
+                Some(VertexAttributeValues::Float32x3(positions)),
+                Some(VertexAttributeValues::Uint16x4(joints)),
+                Some(VertexAttributeValues::Float32x4(weights)),
+            ) = (
+                mesh.attribute(Mesh::ATTRIBUTE_POSITION),
+                mesh.attribute(Mesh::ATTRIBUTE_JOINT_INDEX),
+                mesh.attribute(Mesh::ATTRIBUTE_JOINT_WEIGHT),
+            )
+            else {
+                continue;
+            };
+            // Each joint: the humanoid bone it goes with. At rest every
+            // joint puts the mesh where its bind does, so one humanoid
+            // joint's rest place and bind tell where the whole mesh is.
+            let per_joint: Vec<Option<BoneName>> =
+                skin.joints.iter().map(|j| bone_of(*j, &bones, &parents).map(|(_, n)| n)).collect();
+            let Some(to_root) = skin.joints.iter().enumerate().find_map(|(i, j)| {
+                let bone = bones.get(*j).ok()?;
+                Some(bone.rest_matrix * binds.get(i).copied()?)
+            }) else {
+                continue;
+            };
+            for (k, p) in positions.iter().enumerate() {
+                let (Some(j), Some(w)) = (joints.get(k), weights.get(k)) else { continue };
+                let most = (0..4).max_by(|a, b| w[*a].total_cmp(&w[*b])).unwrap_or(0);
+                let Some(Some(name)) = per_joint.get(j[most] as usize) else { continue };
+                if !TORSO.contains(name) {
+                    continue;
+                }
+                points.push((*name, avatar.facing * to_root.transform_point3(Vec3::from_array(*p))));
+            }
+        }
+        *avatar_points = (Some(root), loaded, thin(points, BODY_POINTS));
+    }
+
+    // What it wears on those bones.
+    let mut key = avatar_points.2.len() as u64 ^ root.to_bits();
+    let mut worn_points = Vec::new();
+    for p in &settings.props {
+        if p.mode != PropMode::Attached || !p.visible {
+            continue;
+        }
+        let Some(name) = TORSO.iter().copied().find(|b| crate::rig::bone_name(*b) == p.bone) else { continue };
+        let Some(bone) = rest(name) else { continue };
+        let Some((entity, _, place, local, Some(shape))) = props.iter().find(|(_, prop, ..)| prop.id() == p.id) else {
+            continue;
+        };
+        let local = local.compute_affine();
+        key = key.wrapping_mul(31).wrapping_add(p.id ^ (shape.meshes() as u64) << 20);
+        for v in local.translation.to_array().into_iter().chain(local.matrix3.to_cols_array()) {
+            key = key.wrapping_mul(31).wrapping_add(u64::from(v.to_bits()));
+        }
+        if body.made_from == key && body.root == Some(root) {
+            continue;
+        }
+        let triangles = prop_triangles(entity, place, &children, &|e| is_prop.contains(e), &meshes_of, &meshes);
+        let size = triangles
+            .iter()
+            .flatten()
+            .fold((Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY)), |(lo, hi), v| (lo.min(*v), hi.max(*v)));
+        let spacing = (size.1 - size.0).max_element().max(1e-6) / 24.0;
+        let to_rest = Affine3A::from_mat4(bone.rest_matrix) * local;
+        let points: Vec<_> = triangles
+            .iter()
+            .flat_map(|t| over_triangle(*t, spacing))
+            .map(|v| (name, avatar.facing * to_rest.transform_point3(v)))
+            .collect();
+        worn_points.extend(thin(points, WORN_POINTS));
+    }
+    if body.made_from == key && body.root == Some(root) {
+        return;
+    }
+    let mut all = avatar_points.2.clone();
+    all.extend(worn_points);
+    *body = BodyPoints { root: Some(root), points: all, made_from: key };
+}
+
+
+// ---- Leaning and turning the head ----
+
+/// The body's chain from the hips up, each bone carried by the one before.
+pub(crate) const CHAIN: [BoneName; 6] =
+    [BoneName::Hips, BoneName::Spine, BoneName::Chest, BoneName::UpperChest, BoneName::Neck, BoneName::Head];
+
+/// How close (in the scene, metres) something may come to a prop's surface.
+pub(crate) const MARGIN: f32 = 0.012;
+
+/// Steps the way from the pose to the tracked lean is checked in (so a thin
+/// desk top isn't stepped over), and how finely the stop is then found.
+const PATH_STEPS: usize = 20;
+const FINE_STEPS: usize = 10;
+
+/// Where each bone of `CHAIN` is and how it's turned, given each one's own
+/// turn (in the avatar's facing space) and where it is at rest. Bones the
+/// avatar doesn't have are passed over.
+pub(crate) fn carry(rest: &[Option<Vec3>; 6], turns: &[Quat; 6]) -> [Option<(Vec3, Quat)>; 6] {
+    let mut out = [None; 6];
+    let mut last: Option<(Vec3, Vec3, Quat)> = None; // rest, now, turned
+    for i in 0..6 {
+        let Some(r) = rest[i] else { continue };
+        let (at, carried) = match last {
+            Some((lr, ln, lt)) => (ln + lt * (r - lr), lt),
+            None => (r, Quat::IDENTITY),
+        };
+        let turned = carried * turns[i];
+        out[i] = Some((at, turned));
+        last = Some((r, at, turned));
+    }
+    out
+}
+
+/// How much of the tracked lean and head turn the avatar can take (0 to 1)
+/// before a point on its body, or on what it wears, would come closer to a
+/// prop than `MARGIN`. `turns(s)`: each chain bone's turn with that share of
+/// tracking. Points already that close in the pose alone (`s` = 0) may stay
+/// so, but not go deeper. The way there is checked in steps, then the stop
+/// found finely: it doesn't move while the lean asked for goes further.
+pub(crate) fn lean_share(
+    points: &[(BoneName, Vec3)],
+    rest: &[Option<Vec3>; 6],
+    solids: &Solids,
+    to_scene: impl Fn(Vec3) -> Vec3,
+    turns: impl Fn(f32) -> [Quat; 6],
+) -> f32 {
+    if solids.0.is_empty() || points.is_empty() {
+        return 1.0;
+    }
+    let slot = |b: BoneName| CHAIN.iter().position(|c| *c == b);
+    // How far into the margin each point is with share `s` of tracking.
+    let depths = |s: f32| -> Vec<f32> {
+        let placed = carry(rest, &turns(s));
+        points
+            .iter()
+            .map(|(bone, p)| {
+                let Some((at, turn)) = slot(*bone).and_then(|i| placed[i]) else { return f32::NEG_INFINITY };
+                let r = rest[slot(*bone).unwrap_or(0)].unwrap_or(*p);
+                let scene = to_scene(at + turn * (*p - r));
+                solids.nearest(scene, None).map_or(f32::NEG_INFINITY, |(d, _)| MARGIN - d)
+            })
+            .collect()
+    };
+    let start: Vec<f32> = depths(0.0).into_iter().map(|d| d.max(0.0) + 1e-4).collect();
+    // Nothing near enough to reach, however the body moves: free. (How far
+    // a point can go: its straight line from pose to full lean, plus the
+    // curve's bulge.)
+    let ends = |s: f32| {
+        let placed = carry(rest, &turns(s));
+        points
+            .iter()
+            .map(|(bone, p)| {
+                let i = slot(*bone).unwrap_or(0);
+                placed[i].map_or(*p, |(at, turn)| to_scene(at + turn * (*p - rest[i].unwrap_or(*p))))
+            })
+            .collect::<Vec<_>>()
+    };
+    let (from, to) = (ends(0.0), ends(1.0));
+    let travel = from.iter().zip(&to).map(|(a, b)| a.distance(*b)).fold(0.0, f32::max) * 1.6;
+    let nearest = start.iter().map(|d| MARGIN - d).fold(f32::INFINITY, f32::min);
+    if nearest > travel + MARGIN {
+        return 1.0;
+    }
+    let clear = |s: f32| depths(s).iter().zip(&start).all(|(d, allowed)| d <= allowed);
+    let mut good = 0.0;
+    for k in 1..=PATH_STEPS {
+        let s = k as f32 / PATH_STEPS as f32;
+        if clear(s) {
+            good = s;
+            continue;
+        }
+        let mut bad = s;
+        for _ in 0..FINE_STEPS {
+            let mid = (good + bad) * 0.5;
+            if clear(mid) {
+                good = mid;
+            } else {
+                bad = mid;
+            }
+        }
+        return good;
+    }
+    1.0
+}
+
+
+// ---- Arms ----
+
+/// An arm and what carries it, from the hips out to the finger tips, at
+/// rest in the avatar's facing space: each bone with the one it hangs from.
+pub(crate) struct Skeleton {
+    names: Vec<BoneName>,
+    parent: Vec<Option<usize>>,
+    rest: Vec<Vec3>,
+}
+
+impl Skeleton {
+    /// The arm on `side`, as far as the avatar has its bones.
+    pub(crate) fn of_arm(side: Side, rest_of: impl Fn(BoneName) -> Option<Vec3>) -> Option<Self> {
+        let (arm, fingers) = crate::rig::arm_bones(side);
+        let shoulder = match side {
+            Side::Left => BoneName::LeftShoulder,
+            Side::Right => BoneName::RightShoulder,
+        };
+        let mut sk = Self { names: Vec::new(), parent: Vec::new(), rest: Vec::new() };
+        let add = |sk: &mut Self, name: BoneName, parent: Option<usize>| -> Option<usize> {
+            let at = rest_of(name)?;
+            sk.names.push(name);
+            sk.parent.push(parent);
+            sk.rest.push(at);
+            Some(sk.names.len() - 1)
+        };
+        let mut last = None;
+        for name in CHAIN.into_iter().take(4).chain([shoulder]).chain(arm) {
+            last = add(&mut sk, name, last).or(last);
+        }
+        sk.find(arm[2])?;
+        let hand = last;
+        for finger in fingers {
+            let mut up = hand;
+            for name in finger {
+                up = add(&mut sk, name, up).or(up);
+            }
+        }
+        (sk.find(arm[0]).is_some() && sk.find(arm[1]).is_some()).then_some(sk)
+    }
+
+    pub(crate) fn find(&self, name: BoneName) -> Option<usize> {
+        self.names.iter().position(|n| *n == name)
+    }
+
+    /// Where each bone is and how it's turned, for each one's own turn.
+    pub(crate) fn carry(&self, turn_of: impl Fn(BoneName) -> Quat) -> Vec<(Vec3, Quat)> {
+        let mut out: Vec<(Vec3, Quat)> = Vec::with_capacity(self.names.len());
+        for i in 0..self.names.len() {
+            let (at, carried) = match self.parent[i] {
+                Some(p) => (out[p].0 + out[p].1 * (self.rest[i] - self.rest[p]), out[p].1),
+                None => (self.rest[i], Quat::IDENTITY),
+            };
+            out.push((at, carried * turn_of(self.names[i])));
+        }
+        out
+    }
+
+    /// The finger tips: past each last finger bone, about as far again as
+    /// that bone is from the one before.
+    fn tips(&self, placed: &[(Vec3, Quat)]) -> Vec<Vec3> {
+        (0..self.names.len())
+            .filter(|i| !self.parent.contains(&Some(*i)))
+            .filter_map(|i| {
+                let p = self.parent[i]?;
+                Some(placed[i].0 + placed[i].1 * (self.rest[i] - self.rest[p]) * 0.8)
+            })
+            .collect()
+    }
+}
+
+/// What's remembered of each arm between frames: how far its elbow is
+/// swung round (radians), and which way it went last.
+#[derive(Default)]
+pub(crate) struct ArmMemory {
+    swing: [f32; 2],
+    way: [f32; 2],
+}
+
+/// How quickly an elbow swings round (per second, as a share of the rest).
+const SWING_RATE: f32 = 12.0;
+
+/// Keeps an arm out of the props: a hand the camera moves (`free`) is
+/// pushed out of them, fingers and all; then an elbow that would go through
+/// one swings round it, about the line from shoulder to wrist, as little
+/// as it takes. `turns`: every bone's own turn, changed here. `to_scene`:
+/// the avatar's facing space to the scene. `rests_on`: the prop the hand
+/// rests on (not kept out of).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn keep_arm_out(
+    side: Side,
+    sk: &Skeleton,
+    turns: &mut HashMap<BoneName, Quat>,
+    to_scene: Affine3A,
+    solids: &Solids,
+    rests_on: Option<u64>,
+    free: bool,
+    memory: &mut ArmMemory,
+    dt: f32,
+) {
+    let index = side as usize;
+    let (arm, _) = crate::rig::arm_bones(side);
+    let (Some(u), Some(l), Some(h)) = (sk.find(arm[0]), sk.find(arm[1]), sk.find(arm[2])) else { return };
+    let Some(above) = sk.parent[u] else { return };
+    let turn = |turns: &HashMap<BoneName, Quat>, n: BoneName| turns.get(&n).copied().unwrap_or(Quat::IDENTITY);
+    let from_scene = to_scene.inverse();
+    let distance = |p: Vec3| -> Option<(f32, &Solid)> {
+        solids.0.iter().filter(|s| Some(s.id) != rests_on).map(|s| (s.distance(to_scene.transform_point3(p)), s)).min_by(|a, b| a.0.total_cmp(&b.0))
+    };
+    let mut placed = sk.carry(|n| turn(turns, n));
+    let arm_length = to_scene.transform_vector3(placed[l].0 - placed[u].0).length()
+        + to_scene.transform_vector3(placed[h].0 - placed[l].0).length();
+    if solids.0.is_empty() || arm_length <= 0.0 {
+        memory.swing[index] = 0.0;
+        return;
+    }
+
+    // The hand, out of what it's gone into (a few goes: out of one thing
+    // can be into another).
+    if free {
+        let mut moved = Vec3::ZERO;
+        for _ in 0..3 {
+            let hand: Vec<Vec3> = (h..sk.names.len()).map(|i| placed[i].0).chain(sk.tips(&placed)).collect();
+            let worst = hand
+                .iter()
+                .filter_map(|p| distance(*p).map(|(d, s)| (MARGIN * 0.5 - d, *p, s)))
+                .max_by(|a, b| a.0.total_cmp(&b.0));
+            let Some((depth, at, solid)) = worst.filter(|w| w.0 > 0.0) else { break };
+            let out = from_scene.transform_vector3(solid.outward(to_scene.transform_point3(at)) * depth);
+            moved += out;
+            if moved.length() > arm_length * 0.3 {
+                break;
+            }
+            let target = placed[above].1.inverse() * (placed[h].0 + out - placed[u].0);
+            let (a, b) = (sk.rest[l] - sk.rest[u], sk.rest[h] - sk.rest[l]);
+            let (new_upper, new_lower) = crate::rig::hold_wrist(a, b, turn(turns, arm[0]), turn(turns, arm[1]), target);
+            // The hand keeps facing the way it did.
+            let new_hand = (placed[above].1 * new_upper * new_lower).inverse() * placed[h].1;
+            turns.insert(arm[0], new_upper);
+            turns.insert(arm[1], new_lower);
+            turns.insert(arm[2], new_hand);
+            placed = sk.carry(|n| turn(turns, n));
+        }
+    }
+
+    // The elbow, swung round what the arm would go through.
+    let (shoulder, elbow, wrist) = (placed[u].0, placed[l].0, placed[h].0);
+    let Some(axis) = (wrist - shoulder).try_normalize() else { return };
+    let thick = arm_length * 0.05 + MARGIN;
+    let depth = |angle: f32| -> f32 {
+        let e = shoulder + Quat::from_axis_angle(axis, angle) * (elbow - shoulder);
+        let upper = (3..=10).map(|k| shoulder.lerp(e, k as f32 / 10.0));
+        // (Not right at the wrist: a hand on a desk has its wrist there.)
+        let fore = (0..=8).map(|k| e.lerp(wrist, k as f32 / 10.0));
+        upper.chain(fore).filter_map(|p| distance(p).map(|(d, _)| thick - d)).fold(f32::NEG_INFINITY, f32::max)
+    };
+    let mut aim = 0.0;
+    if depth(0.0) > 0.0 {
+        // The nearest way round, each way; the way it went last, unless the
+        // other is much nearer.
+        let step = 10f32.to_radians();
+        let first_clear = |way: f32| (1..=17).map(|k| k as f32 * step * way).find(|a| depth(*a) <= 0.0);
+        let (plus, minus) = (first_clear(1.0), first_clear(-1.0));
+        let pick = match (plus, minus) {
+            (Some(p), Some(m)) => {
+                let last = memory.way[index];
+                if (last >= 0.0 && p <= -m + 3.0 * step) || (last < 0.0 && p + 3.0 * step < -m) { Some(p) } else { Some(m) }
+            }
+            (p, m) => p.or(m),
+        };
+        if let Some(found) = pick {
+            // Found to within a step: then finely.
+            let (mut good, mut bad) = (found, found - step * found.signum());
+            for _ in 0..6 {
+                let mid = (good + bad) * 0.5;
+                if depth(mid) <= 0.0 {
+                    good = mid;
+                } else {
+                    bad = mid;
+                }
+            }
+            aim = good;
+            memory.way[index] = good.signum();
+        }
+    }
+    let swing = &mut memory.swing[index];
+    *swing += (aim - *swing) * (1.0 - (-SWING_RATE * dt).exp());
+    if swing.abs() < 1e-4 {
+        *swing = 0.0;
+        return;
+    }
+    let round = Quat::from_axis_angle(axis, *swing);
+    let (world_upper, world_lower) = (placed[u].1, placed[l].1);
+    turns.insert(arm[0], placed[above].1.inverse() * round * world_upper);
+    // The hand keeps facing the way it did.
+    let hand = turn(turns, arm[2]);
+    turns.insert(arm[2], world_lower.inverse() * round.inverse() * world_lower * hand);
+}
+
+pub struct CollidePlugin;
+
+impl Plugin for CollidePlugin {
+    fn build(&self, app: &mut App) {
+        app.init_resource::<Solids>()
+            .init_resource::<BodyPoints>()
+            .add_systems(Update, (measure_props, gather_solids, measure_body).before(crate::rig::BonesPosed));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A closed box, as triangles.
+    fn cube(center: Vec3, half: Vec3) -> Vec<[Vec3; 3]> {
+        let c = |x: f32, y: f32, z: f32| center + half * Vec3::new(x, y, z);
+        let quads = [
+            [c(-1., -1., -1.), c(1., -1., -1.), c(1., 1., -1.), c(-1., 1., -1.)],
+            [c(-1., -1., 1.), c(-1., 1., 1.), c(1., 1., 1.), c(1., -1., 1.)],
+            [c(-1., -1., -1.), c(-1., -1., 1.), c(1., -1., 1.), c(1., -1., -1.)],
+            [c(-1., 1., -1.), c(1., 1., -1.), c(1., 1., 1.), c(-1., 1., 1.)],
+            [c(-1., -1., -1.), c(-1., 1., -1.), c(-1., 1., 1.), c(-1., -1., 1.)],
+            [c(1., -1., -1.), c(1., -1., 1.), c(1., 1., 1.), c(1., 1., -1.)],
+        ];
+        quads.iter().flat_map(|q| [[q[0], q[1], q[2]], [q[0], q[2], q[3]]]).collect()
+    }
+
+    #[test]
+    fn a_box_is_measured_inside_and_out() {
+        // A desk top: 1.4 × 0.04 × 0.7.
+        let sdf = Sdf::build(&cube(Vec3::ZERO, Vec3::new(0.7, 0.02, 0.35))).unwrap();
+        let near = |p: Vec3, want: f32| {
+            let got = sdf.distance(p);
+            assert!((got - want).abs() < 0.02, "at {p}: {got}, not about {want}");
+        };
+        near(Vec3::new(0.0, 0.10, 0.0), 0.08);
+        near(Vec3::new(0.0, -0.30, 0.1), 0.28);
+        near(Vec3::new(1.0, 0.0, 0.0), 0.30);
+        // Far beyond the grid, still about right.
+        near(Vec3::new(0.0, 3.0, 0.0), 2.98);
+        // In a part this thin, about touching (less than a grid step).
+        assert!(sdf.distance(Vec3::ZERO) < 0.025);
+        // In a thick block: less than nothing.
+        let block = Sdf::build(&cube(Vec3::ZERO, Vec3::splat(0.2))).unwrap();
+        assert!(block.distance(Vec3::ZERO) < -0.15, "{}", block.distance(Vec3::ZERO));
+        assert!(block.distance(Vec3::new(0.1, 0.0, 0.05)) < -0.05);
+        // Out is up, over it.
+        assert!(sdf.outward(Vec3::new(0.1, 0.05, 0.0)).y > 0.9);
+    }
+
+    #[test]
+    fn distances_change_smoothly() {
+        let sdf = Sdf::build(&cube(Vec3::ZERO, Vec3::splat(0.1))).unwrap();
+        let mut last = sdf.distance(Vec3::new(-0.3, 0.13, 0.0));
+        for i in 1..=600 {
+            let d = sdf.distance(Vec3::new(-0.3 + i as f32 * 0.001, 0.13, 0.0));
+            // No jumps: a step of 1 mm changes it by about 1 mm at most.
+            assert!((d - last).abs() < 0.0015, "jump at step {i}: {last} → {d}");
+            last = d;
+        }
+    }
+
+    #[test]
+    fn a_detailed_prop_is_measured_in_time() {
+        // A lot of small triangles (a detailed mouse) on its own thread:
+        // it mustn't take long anyway.
+        let mut triangles = Vec::new();
+        for i in 0..40_000 {
+            let f = i as f32;
+            let at = Vec3::new((f * 0.37).sin() * 0.06, (f * 0.11).cos() * 0.02, (f * 0.23).sin() * 0.035);
+            triangles.push([at, at + Vec3::X * 0.002, at + Vec3::Z * 0.002]);
+        }
+        let start = std::time::Instant::now();
+        assert!(Sdf::build(&triangles).is_some());
+        assert!(start.elapsed().as_secs_f32() < 3.0, "{:?}", start.elapsed());
+    }
+
+    #[test]
+    fn worn_follows_what_props_sit_on() {
+        let prop = |id: u64, mode: PropMode, on: u64| PropSettings { id, mode, on_prop: on, ..Default::default() };
+        let props = vec![prop(1, PropMode::Attached, 0), prop(2, PropMode::OnProp, 1), prop(3, PropMode::Static, 0), prop(4, PropMode::OnProp, 3)];
+        assert!(worn(&props, 1) && worn(&props, 2));
+        assert!(!worn(&props, 3) && !worn(&props, 4));
+    }
+
+    #[test]
+    fn thinning_keeps_points_spread() {
+        let points: Vec<_> = (0..10_000).map(|i| (BoneName::Head, Vec3::new((i % 100) as f32, (i / 100) as f32, 0.0))).collect();
+        let kept = thin(points, 500);
+        assert!(kept.len() <= 500 && kept.len() > 200, "{}", kept.len());
+        // Still reaching the corners' area.
+        assert!(kept.iter().any(|(_, p)| p.x > 90.0 && p.y > 90.0));
+    }
+
+    #[test]
+    fn the_head_stops_at_a_desk_and_stays_stopped() {
+        // A desk top 0.3 in front of a head 0.6 above the hips; leaning
+        // forward (about X) brings the head down onto it.
+        let desk = Sdf::build(&cube(Vec3::new(0.0, 0.45, 0.55), Vec3::new(0.5, 0.02, 0.25))).unwrap();
+        let (center, radius) = desk.reach();
+        let solids = Solids(vec![Solid { id: 1, to_local: Affine3A::IDENTITY, scale: 1.0, center, radius, sdf: Arc::new(desk) }]);
+        let rest = [Some(Vec3::ZERO), Some(Vec3::Y * 0.1), None, None, None, Some(Vec3::Y * 0.6)];
+        let points = vec![(BoneName::Head, Vec3::Y * 0.6), (BoneName::Head, Vec3::new(0.0, 0.7, 0.05))];
+        let lean = |asked: f32| {
+            move |s: f32| {
+                let mut t = [Quat::IDENTITY; 6];
+                t[1] = Quat::from_rotation_x(asked * s);
+                t
+            }
+        };
+        // Where the head ends up for a lean asked of `asked` radians.
+        let shown = |asked: f32| {
+            let s = lean_share(&points, &rest, &solids, |v| v, lean(asked));
+            asked * s
+        };
+        // A small lean is free.
+        assert!((shown(0.2) - 0.2).abs() < 1e-4);
+        // A big one stops short of the desk, at the same spot however far.
+        let stop = shown(1.2);
+        assert!(stop > 0.3 && stop < 1.0, "{stop}");
+        for asked in [1.0, 1.3, 1.5] {
+            assert!((shown(asked) - stop).abs() < 0.01, "{asked}: {} vs {stop}", shown(asked));
+        }
+        // Not through: the head at the stop is above the desk top.
+        let head = Quat::from_rotation_x(stop) * (Vec3::Y * 0.5) + Vec3::Y * 0.1;
+        assert!(head.y > 0.47, "{head}");
+    }
+
+    #[test]
+    fn an_elbow_swings_round_a_block_and_stays_out() {
+        // A left arm reaching forward and down, the elbow out to the side.
+        let rest = |n: BoneName| match n {
+            BoneName::Hips => Some(Vec3::ZERO),
+            BoneName::Spine => Some(Vec3::Y * 0.1),
+            BoneName::LeftUpperArm => Some(Vec3::new(0.2, 0.5, 0.0)),
+            BoneName::LeftLowerArm => Some(Vec3::new(0.45, 0.5, 0.0)),
+            BoneName::LeftHand => Some(Vec3::new(0.7, 0.5, 0.0)),
+            _ => None,
+        };
+        let sk = Skeleton::of_arm(Side::Left, rest).unwrap();
+        let mut turns = HashMap::new();
+        // Bent: the forearm forward.
+        turns.insert(BoneName::LeftLowerArm, Quat::from_rotation_y(-1.2));
+        let placed = sk.carry(|n| turns.get(&n).copied().unwrap_or(Quat::IDENTITY));
+        let (u, l, h) = (sk.find(BoneName::LeftUpperArm).unwrap(), sk.find(BoneName::LeftLowerArm).unwrap(), sk.find(BoneName::LeftHand).unwrap());
+        let (elbow, wrist) = (placed[l].0, placed[h].0);
+        // Nothing near: nothing changes.
+        let mut memory = ArmMemory::default();
+        let mut free = turns.clone();
+        keep_arm_out(Side::Left, &sk, &mut free, Affine3A::IDENTITY, &Solids::default(), None, false, &mut memory, 0.016);
+        assert_eq!(free, turns);
+        // A block on the elbow.
+        let block = Sdf::build(&cube(Vec3::ZERO, Vec3::splat(0.05))).unwrap();
+        let (center, radius) = block.reach();
+        let solids = Solids(vec![Solid {
+            id: 1,
+            to_local: Affine3A::from_translation(-elbow),
+            scale: 1.0,
+            center: center + elbow,
+            radius,
+            sdf: Arc::new(block),
+        }]);
+        for _ in 0..120 {
+            let mut now = turns.clone();
+            keep_arm_out(Side::Left, &sk, &mut now, Affine3A::IDENTITY, &solids, None, false, &mut memory, 0.016);
+            free = now;
+        }
+        let after = sk.carry(|n| free.get(&n).copied().unwrap_or(Quat::IDENTITY));
+        // The wrist stays where it was; the elbow is out of the block.
+        assert!(after[h].0.distance(wrist) < 1e-3, "{} vs {wrist}", after[h].0);
+        assert!(after[l].0.distance(elbow) > 0.05, "{}", after[l].0);
+        assert!(solids.0[0].distance(after[l].0) > 0.0);
+        // And the upper arm still starts at the shoulder.
+        assert!(after[u].0.distance(placed[u].0) < 1e-5);
+    }
+}

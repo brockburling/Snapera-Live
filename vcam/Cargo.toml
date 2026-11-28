@@ -1,0 +1,25 @@
+[package]
+name = "snapera-vcam"
+version = "0.1.0"
+edition = "2024"
+description = "Snapera Camera: the virtual camera DLL that Windows' camera service loads."
+
+[lib]
+name = "snapera_vcam"
+crate-type = ["cdylib"]
+
+[dependencies]
+snapera-vcam-shared = { path = "../vcam-shared" }
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", default-features = false, features = [
+    "Win32_Foundation",
+    "Win32_Media_KernelStreaming",
+    "Win32_Media_MediaFoundation",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_LibraryLoader",
+    "Win32_System_SystemServices",
+    "Win32_System_Variant",
+] }
+windows-core = { version = "0.62", default-features = false }

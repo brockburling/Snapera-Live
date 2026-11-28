@@ -1,0 +1,701 @@
+//! Stream triggers: something happens on stream (a chat command, a channel
+//! point reward, a follow, a sub, a raid, bits) and Snapera does something
+//! (loads a scene, takes a scene's pose, shows or hides a prop), for a while
+//! or for good.
+//!
+//! Events come from `twitch` and `youtube` (and from the Test buttons) through
+//! `StreamEvents`. This module only knows events and what to do; it doesn't
+//! know where they come from.
+
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex};
+
+use bevy::prelude::*;
+use serde::{Deserialize, Serialize};
+
+use crate::library;
+use crate::persist::AppSettings;
+use crate::settings::{AvatarPlacement, PoseSettings, PropSettings, Settings};
+
+/// What a chatter is in the channel.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Roles {
+    pub broadcaster: bool,
+    pub moderator: bool,
+    pub subscriber: bool,
+}
+
+/// Something that happened on stream.
+#[derive(Clone, Debug, PartialEq)]
+pub enum StreamEvent {
+    Chat { user: String, text: String, roles: Roles },
+    /// A channel point reward was redeemed (by its title).
+    Redeem { user: String, reward: String },
+    Follow { user: String },
+    /// A new or renewed subscription (not each one of a batch of gifts).
+    Subscribe { user: String },
+    /// Someone gave this many subscriptions.
+    GiftSubs { user: String, count: u32 },
+    Raid { user: String, viewers: u32 },
+    Bits { user: String, bits: u32 },
+    /// A message in the YouTube live chat (`subscriber`: a channel member).
+    YouTubeChat { user: String, text: String, roles: Roles },
+    /// A Super Chat or Super Sticker: the amount in the sender's own money,
+    /// and as YouTube shows it ("$5.00").
+    SuperChat { user: String, amount: f32, shown: String },
+    /// A new channel member (or a member's milestone message).
+    Member { user: String },
+    /// Someone gave this many memberships.
+    GiftMembers { user: String, count: u32 },
+}
+
+/// Where a trigger's event comes from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Platform {
+    Twitch,
+    YouTube,
+}
+
+impl StreamEvent {
+    /// One line for the list of recent events.
+    pub fn describe(&self) -> String {
+        match self {
+            Self::Chat { user, text, .. } => format!("{user}: {text}"),
+            Self::Redeem { user, reward } => format!("{user} redeemed {reward}"),
+            Self::Follow { user } => format!("{user} followed"),
+            Self::Subscribe { user } => format!("{user} subscribed"),
+            Self::GiftSubs { user, count } => format!("{user} gave {count} subs"),
+            Self::Raid { user, viewers } => format!("{user} raided with {viewers}"),
+            Self::Bits { user, bits } => format!("{user} cheered {bits} bits"),
+            Self::YouTubeChat { user, text, .. } => format!("{user} (YouTube): {text}"),
+            Self::SuperChat { user, shown, .. } => format!("{user} sent a Super Chat ({shown})"),
+            Self::Member { user } => format!("{user} became a member"),
+            Self::GiftMembers { user, count } => format!("{user} gave {count} memberships"),
+        }
+    }
+}
+
+/// Who may use a chat command.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Who {
+    #[default]
+    Everyone,
+    Subscribers,
+    Moderators,
+    /// Only the streamer.
+    Broadcaster,
+}
+
+impl Who {
+    fn allows(self, roles: Roles) -> bool {
+        match self {
+            Self::Everyone => true,
+            Self::Subscribers => roles.subscriber || roles.moderator || roles.broadcaster,
+            Self::Moderators => roles.moderator || roles.broadcaster,
+            Self::Broadcaster => roles.broadcaster,
+        }
+    }
+}
+
+/// What sets a trigger off.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub enum When {
+    /// A chat message that is this command, or starts with it ("!wave").
+    ChatCommand { command: String, who: Who },
+    /// A channel point reward with this title.
+    Redeem { reward: String },
+    Follow,
+    Subscribe,
+    GiftSubs { at_least: u32 },
+    Raid { at_least: u32 },
+    Bits { at_least: u32 },
+    /// A YouTube chat message that is this command, or starts with it.
+    /// (`Who::Subscribers` are the channel's members.)
+    YouTubeCommand { command: String, who: Who },
+    /// A Super Chat or Super Sticker of at least this much, in whatever
+    /// money it was sent in.
+    SuperChat { at_least: f32 },
+    Member,
+    GiftMembers { at_least: u32 },
+}
+
+impl Default for When {
+    fn default() -> Self {
+        Self::ChatCommand {
+            command: "!wave".into(),
+            who: Who::Everyone,
+        }
+    }
+}
+
+impl When {
+    /// Where its event comes from.
+    pub fn platform(&self) -> Platform {
+        match self {
+            Self::YouTubeCommand { .. } | Self::SuperChat { .. } | Self::Member | Self::GiftMembers { .. } => {
+                Platform::YouTube
+            }
+            _ => Platform::Twitch,
+        }
+    }
+
+    /// What a new trigger starts as.
+    pub fn new_for(platform: Platform) -> Self {
+        match platform {
+            Platform::Twitch => Self::default(),
+            Platform::YouTube => Self::YouTubeCommand {
+                command: "!wave".into(),
+                who: Who::Everyone,
+            },
+        }
+    }
+
+    pub fn matches(&self, event: &StreamEvent) -> bool {
+        match (self, event) {
+            (Self::YouTubeCommand { command, who }, StreamEvent::YouTubeChat { text, roles, .. }) => {
+                who.allows(*roles) && is_command(text, command)
+            }
+            (Self::SuperChat { at_least }, StreamEvent::SuperChat { amount, .. }) => amount >= at_least,
+            (Self::Member, StreamEvent::Member { .. }) => true,
+            (Self::GiftMembers { at_least }, StreamEvent::GiftMembers { count, .. }) => count >= at_least,
+            (Self::ChatCommand { command, who }, StreamEvent::Chat { text, roles, .. }) => {
+                who.allows(*roles) && is_command(text, command)
+            }
+            (Self::Redeem { reward }, StreamEvent::Redeem { reward: got, .. }) => {
+                let want = reward.trim();
+                !want.is_empty() && want.eq_ignore_ascii_case(got.trim())
+            }
+            (Self::Follow, StreamEvent::Follow { .. }) | (Self::Subscribe, StreamEvent::Subscribe { .. }) => true,
+            (Self::GiftSubs { at_least }, StreamEvent::GiftSubs { count, .. }) => count >= at_least,
+            (Self::Raid { at_least }, StreamEvent::Raid { viewers, .. }) => viewers >= at_least,
+            (Self::Bits { at_least }, StreamEvent::Bits { bits, .. }) => bits >= at_least,
+            _ => false,
+        }
+    }
+
+    /// An event that would set this off, for the Test button.
+    pub fn example(&self) -> StreamEvent {
+        let user = "Test".to_owned();
+        match self {
+            Self::ChatCommand { command, .. } => StreamEvent::Chat {
+                user,
+                text: command.clone(),
+                roles: Roles {
+                    broadcaster: true,
+                    moderator: true,
+                    subscriber: true,
+                },
+            },
+            Self::Redeem { reward } => StreamEvent::Redeem {
+                user,
+                reward: reward.clone(),
+            },
+            Self::Follow => StreamEvent::Follow { user },
+            Self::Subscribe => StreamEvent::Subscribe { user },
+            Self::GiftSubs { at_least } => StreamEvent::GiftSubs { user, count: *at_least },
+            Self::Raid { at_least } => StreamEvent::Raid {
+                user,
+                viewers: *at_least,
+            },
+            Self::Bits { at_least } => StreamEvent::Bits { user, bits: *at_least },
+            Self::YouTubeCommand { command, .. } => StreamEvent::YouTubeChat {
+                user,
+                text: command.clone(),
+                roles: Roles {
+                    broadcaster: true,
+                    moderator: true,
+                    subscriber: true,
+                },
+            },
+            Self::SuperChat { at_least } => StreamEvent::SuperChat {
+                user,
+                amount: *at_least,
+                shown: format!("{at_least:.2}"),
+            },
+            Self::Member => StreamEvent::Member { user },
+            Self::GiftMembers { at_least } => StreamEvent::GiftMembers { user, count: *at_least },
+        }
+    }
+}
+
+/// Whether a chat message is the command: the same word (capitals don't
+/// matter), alone or followed by more.
+fn is_command(text: &str, command: &str) -> bool {
+    let command = command.trim();
+    if command.is_empty() {
+        return false;
+    }
+    let text = text.trim();
+    let Some(start) = text.get(..command.len()) else {
+        return false;
+    };
+    start.eq_ignore_ascii_case(command) && text[command.len()..].chars().next().is_none_or(char::is_whitespace)
+}
+
+/// What a trigger does.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub enum Then {
+    /// Load a saved scene (its file, inside `assets`).
+    Scene { file: String },
+    /// Take only the pose of a saved scene.
+    Pose { file: String },
+    /// Show or hide a prop of the scene, by its name.
+    Prop { name: String, show: bool },
+}
+
+impl Default for Then {
+    fn default() -> Self {
+        Self::Prop {
+            name: String::new(),
+            show: true,
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(default)]
+pub struct Trigger {
+    pub id: u64,
+    pub name: String,
+    pub enabled: bool,
+    pub when: When,
+    pub then: Then,
+    /// How long it lasts before things go back, in seconds. 0 = it stays.
+    pub seconds: f32,
+    /// The least time between two goes, in seconds.
+    pub cooldown: f32,
+}
+
+impl Default for Trigger {
+    fn default() -> Self {
+        Self {
+            id: 0,
+            name: "New trigger".into(),
+            enabled: true,
+            when: When::default(),
+            then: Then::default(),
+            seconds: 10.0,
+            cooldown: 0.0,
+        }
+    }
+}
+
+/// Events waiting to be looked at. Filled from the Twitch thread and by the
+/// Test buttons.
+#[derive(Resource, Clone, Default)]
+pub struct StreamEvents(Arc<Mutex<VecDeque<StreamEvent>>>);
+
+impl StreamEvents {
+    pub fn push(&self, event: StreamEvent) {
+        let mut queue = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        // (A flood of chat mustn't pile up without end.)
+        if queue.len() < 500 {
+            queue.push_back(event);
+        }
+    }
+
+    #[cfg(test)]
+    pub fn take_for_test(&self) -> Vec<StreamEvent> {
+        self.take()
+    }
+
+    fn take(&self) -> Vec<StreamEvent> {
+        self.0.lock().unwrap_or_else(|p| p.into_inner()).drain(..).collect()
+    }
+}
+
+/// The last few events and what they set off, newest first, for the
+/// interface.
+#[derive(Resource, Default)]
+pub struct TriggerLog(pub VecDeque<String>);
+
+impl TriggerLog {
+    const KEPT: usize = 30;
+
+    fn add(&mut self, line: String) {
+        self.0.push_front(line);
+        self.0.truncate(Self::KEPT);
+    }
+}
+
+/// How things were before a scene trigger changed them.
+#[derive(Clone, Debug, PartialEq)]
+struct SceneBefore {
+    props: Vec<PropSettings>,
+    hidden_limbs: Vec<String>,
+    placement: AvatarPlacement,
+    pose: PoseSettings,
+    name: String,
+}
+
+/// What triggers have changed for a while, and when it goes back.
+#[derive(Resource, Default)]
+struct Effects {
+    scene: Option<(SceneBefore, f64)>,
+    pose: Option<(PoseSettings, f64)>,
+    /// Prop name, whether it showed before, when it goes back.
+    props: Vec<(String, bool, f64)>,
+    /// When each trigger (by id) last went.
+    last: Vec<(u64, f64)>,
+}
+
+impl Effects {
+    fn any(&self) -> bool {
+        self.scene.is_some() || self.pose.is_some() || !self.props.is_empty()
+    }
+}
+
+fn scene_before(settings: &Settings) -> SceneBefore {
+    SceneBefore {
+        props: settings.props.clone(),
+        hidden_limbs: settings.scene.hidden_limbs.clone(),
+        placement: settings.avatar.placement(),
+        pose: settings.pose.clone(),
+        name: settings.scene.name.clone(),
+    }
+}
+
+fn restore_scene(settings: &mut Settings, before: SceneBefore) {
+    settings.props = before.props;
+    settings.scene.hidden_limbs = before.hidden_limbs;
+    settings.avatar.place(before.placement);
+    settings.pose = before.pose;
+    settings.scene.name = before.name;
+}
+
+/// Does what a trigger says. `until` is when it goes back (none: it stays).
+/// Returns what was done, in words, or why nothing was.
+fn apply(then: &Then, settings: &mut Settings, effects: &mut Effects, until: Option<f64>) -> Result<String, String> {
+    match then {
+        Then::Scene { file } | Then::Pose { file } if file.is_empty() => Err("no scene is picked for it".into()),
+        Then::Prop { name, .. } if name.trim().is_empty() => Err("no prop is picked for it".into()),
+        Then::Scene { file } => {
+            let scene = library::load_scene(file)?;
+            let name = library::scene_name(file);
+            // Going back means back to before the first of these, not to
+            // another trigger's scene.
+            let before = effects.scene.take().map_or_else(|| scene_before(settings), |(b, _)| b);
+            // (A whole scene replaces what smaller triggers were holding.)
+            effects.pose = None;
+            effects.props.clear();
+            crate::ui::apply_scene(settings, scene, name);
+            effects.scene = until.map(|t| (before, t));
+            Ok(format!("scene {name}"))
+        }
+        Then::Pose { file } => {
+            let scene = library::load_scene(file)?;
+            let pose = scene.pose.ok_or("that scene has no pose saved")?;
+            let before = effects.pose.take().map_or_else(|| settings.pose.clone(), |(b, _)| b);
+            settings.pose = pose;
+            effects.pose = until.map(|t| (before, t));
+            Ok(format!("pose of {}", library::scene_name(file)))
+        }
+        Then::Prop { name, show } => {
+            let prop = settings
+                .props
+                .iter_mut()
+                .find(|p| p.name.eq_ignore_ascii_case(name.trim()))
+                .ok_or_else(|| format!("no prop called {name} in this scene"))?;
+            let held = effects.props.iter().position(|(n, ..)| n.eq_ignore_ascii_case(&prop.name));
+            let before = held.map_or(prop.visible, |i| effects.props.remove(i).1);
+            prop.visible = *show;
+            if let Some(t) = until {
+                effects.props.push((prop.name.clone(), before, t));
+            }
+            Ok(format!("{} {}", if *show { "showed" } else { "hid" }, prop.name))
+        }
+    }
+}
+
+/// Puts back what has run its time (everything, with `all`).
+fn end_due(settings: &mut Settings, effects: &mut Effects, now: f64, all: bool) -> bool {
+    let mut changed = false;
+    if effects.scene.as_ref().is_some_and(|(_, t)| all || *t <= now)
+        && let Some((before, _)) = effects.scene.take()
+    {
+        restore_scene(settings, before);
+        changed = true;
+    }
+    if effects.pose.as_ref().is_some_and(|(_, t)| all || *t <= now)
+        && let Some((before, _)) = effects.pose.take()
+    {
+        settings.pose = before;
+        changed = true;
+    }
+    let (due, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut effects.props)
+        .into_iter()
+        .partition(|(.., t)| all || *t <= now);
+    effects.props = kept;
+    for (name, before, _) in due {
+        if let Some(prop) = settings.props.iter_mut().find(|p| p.name == name) {
+            prop.visible = before;
+            changed = true;
+        }
+    }
+    changed
+}
+
+/// Looks at what happened on stream and sets off the triggers it matches.
+fn run_triggers(
+    events: Res<StreamEvents>,
+    time: Res<Time<Real>>,
+    mut settings: ResMut<AppSettings>,
+    mut effects: ResMut<Effects>,
+    mut log: ResMut<TriggerLog>,
+) {
+    let now = time.elapsed_secs_f64();
+    for event in events.take() {
+        let triggers: Vec<Trigger> = settings
+            .triggers
+            .iter()
+            .filter(|t| t.enabled && t.when.matches(&event))
+            .cloned()
+            .collect();
+        // Chat that sets nothing off isn't listed: it would bury the rest.
+        if triggers.is_empty() {
+            if !matches!(event, StreamEvent::Chat { .. } | StreamEvent::YouTubeChat { .. }) {
+                log.add(event.describe());
+            }
+            continue;
+        }
+        for trigger in triggers {
+            let waited = effects
+                .last
+                .iter()
+                .find(|(id, _)| *id == trigger.id)
+                .is_none_or(|(_, at)| now - at >= f64::from(trigger.cooldown.max(0.0)));
+            if !waited {
+                log.add(format!("{} → {} is resting", event.describe(), trigger.name));
+                continue;
+            }
+            let until = (trigger.seconds > 0.0).then(|| now + f64::from(trigger.seconds));
+            let done = apply(&trigger.then, &mut settings, &mut effects, until);
+            effects.last.retain(|(id, _)| *id != trigger.id);
+            effects.last.push((trigger.id, now));
+            log.add(match done {
+                Ok(what) => format!("{} → {}: {what}", event.describe(), trigger.name),
+                Err(why) => format!("{} → {} couldn't run: {why}", event.describe(), trigger.name),
+            });
+        }
+    }
+}
+
+/// Puts things back when a trigger's time is up, and all of them when
+/// Snapera closes, so what a trigger held for a moment isn't saved as the
+/// scene.
+fn end_effects(
+    time: Res<Time<Real>>,
+    mut settings: ResMut<AppSettings>,
+    mut effects: ResMut<Effects>,
+    mut exits: MessageReader<AppExit>,
+) {
+    if !effects.any() {
+        return;
+    }
+    let closing = exits.read().next().is_some();
+    let mut copy = (**settings).clone();
+    if end_due(&mut copy, &mut effects, time.elapsed_secs_f64(), closing) {
+        **settings = copy;
+    }
+}
+
+pub struct TriggersPlugin;
+
+impl Plugin for TriggersPlugin {
+    fn build(&self, app: &mut App) {
+        app.init_resource::<StreamEvents>()
+            .init_resource::<TriggerLog>()
+            .init_resource::<Effects>()
+            .add_systems(Update, (run_triggers, end_effects).chain());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn chat(text: &str, roles: Roles) -> StreamEvent {
+        StreamEvent::Chat {
+            user: "viewer".into(),
+            text: text.into(),
+            roles,
+        }
+    }
+
+    #[test]
+    fn chat_commands_match_the_word_not_what_contains_it() {
+        let when = When::ChatCommand {
+            command: "!wave".into(),
+            who: Who::Everyone,
+        };
+        let anyone = Roles::default();
+        assert!(when.matches(&chat("!wave", anyone)));
+        assert!(when.matches(&chat("  !WAVE at me  ", anyone)));
+        assert!(!when.matches(&chat("!waves", anyone)));
+        assert!(!when.matches(&chat("do !wave", anyone)));
+        assert!(!when.matches(&chat("!wa", anyone)));
+        // Letters that take more than one byte don't trip it up.
+        assert!(!when.matches(&chat("¡¡¡", anyone)));
+        // An empty command matches nothing, not everything.
+        let empty = When::ChatCommand {
+            command: "  ".into(),
+            who: Who::Everyone,
+        };
+        assert!(!empty.matches(&chat("hello", anyone)));
+    }
+
+    #[test]
+    fn chat_commands_can_be_kept_to_some_people() {
+        let sub = Roles {
+            subscriber: true,
+            ..Default::default()
+        };
+        let moderator = Roles {
+            moderator: true,
+            ..Default::default()
+        };
+        let streamer = Roles {
+            broadcaster: true,
+            ..Default::default()
+        };
+        let allowed = |who: Who, roles: Roles| {
+            When::ChatCommand {
+                command: "!x".into(),
+                who,
+            }
+            .matches(&chat("!x", roles))
+        };
+        assert!(allowed(Who::Subscribers, sub) && !allowed(Who::Subscribers, Roles::default()));
+        assert!(allowed(Who::Subscribers, moderator) && allowed(Who::Subscribers, streamer));
+        assert!(allowed(Who::Moderators, moderator) && !allowed(Who::Moderators, sub));
+        assert!(allowed(Who::Broadcaster, streamer) && !allowed(Who::Broadcaster, moderator));
+    }
+
+    #[test]
+    fn amounts_have_a_least() {
+        let bits = |n| StreamEvent::Bits {
+            user: "v".into(),
+            bits: n,
+        };
+        assert!(When::Bits { at_least: 100 }.matches(&bits(100)));
+        assert!(!When::Bits { at_least: 100 }.matches(&bits(99)));
+        let raid = StreamEvent::Raid {
+            user: "v".into(),
+            viewers: 12,
+        };
+        assert!(When::Raid { at_least: 10 }.matches(&raid) && !When::Raid { at_least: 20 }.matches(&raid));
+        let redeem = StreamEvent::Redeem {
+            user: "v".into(),
+            reward: "Hydrate!".into(),
+        };
+        assert!(When::Redeem { reward: " hydrate! ".into() }.matches(&redeem));
+        assert!(!When::Redeem { reward: String::new() }.matches(&redeem));
+        // Each kind only answers to its own event.
+        assert!(!When::Follow.matches(&redeem));
+    }
+
+    #[test]
+    fn every_trigger_kind_is_set_off_by_its_own_example() {
+        for when in [
+            When::default(),
+            When::Redeem { reward: "Hat".into() },
+            When::Follow,
+            When::Subscribe,
+            When::GiftSubs { at_least: 5 },
+            When::Raid { at_least: 3 },
+            When::Bits { at_least: 50 },
+        ] {
+            assert!(when.matches(&when.example()), "{when:?}");
+        }
+    }
+
+    fn with_props() -> Settings {
+        let prop = |name: &str, visible| PropSettings {
+            name: name.into(),
+            visible,
+            ..Default::default()
+        };
+        Settings {
+            props: vec![prop("Hat", false), prop("Sign", true)],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_prop_shows_for_a_while_then_goes_back() {
+        let mut s = with_props();
+        let mut e = Effects::default();
+        let show = Then::Prop {
+            name: "hat".into(),
+            show: true,
+        };
+        assert!(apply(&show, &mut s, &mut e, Some(10.0)).is_ok());
+        assert!(s.props[0].visible);
+        // Not yet.
+        assert!(!end_due(&mut s, &mut e, 9.0, false));
+        assert!(s.props[0].visible);
+        // Set off again meanwhile: the time starts over, and "before" is
+        // still hidden, not what the first go made it.
+        assert!(apply(&show, &mut s, &mut e, Some(15.0)).is_ok());
+        assert!(!end_due(&mut s, &mut e, 12.0, false));
+        assert!(end_due(&mut s, &mut e, 15.0, false));
+        assert!(!s.props[0].visible);
+        assert!(!e.any());
+        // A prop that isn't in the scene: said, not a crash.
+        let missing = Then::Prop {
+            name: "Cape".into(),
+            show: true,
+        };
+        assert!(apply(&missing, &mut s, &mut e, None).is_err());
+    }
+
+    #[test]
+    fn a_trigger_that_stays_holds_nothing() {
+        let mut s = with_props();
+        let mut e = Effects::default();
+        let hide = Then::Prop {
+            name: "Sign".into(),
+            show: false,
+        };
+        assert!(apply(&hide, &mut s, &mut e, None).is_ok());
+        assert!(!s.props[1].visible && !e.any());
+    }
+
+    #[test]
+    fn closing_puts_everything_back() {
+        let mut s = with_props();
+        let mut e = Effects::default();
+        let show = Then::Prop {
+            name: "Hat".into(),
+            show: true,
+        };
+        apply(&show, &mut s, &mut e, Some(100.0)).unwrap();
+        e.pose = Some((PoseSettings::default(), 100.0));
+        s.pose.lean = 20.0;
+        assert!(end_due(&mut s, &mut e, 1.0, true));
+        assert!(!s.props[0].visible);
+        assert_eq!(s.pose, PoseSettings::default());
+    }
+
+    #[test]
+    fn triggers_survive_saving() {
+        let trigger = Trigger {
+            id: 3,
+            when: When::Bits { at_least: 100 },
+            then: Then::Scene {
+                file: "scenes/Kaiju/Party.json".into(),
+            },
+            ..Default::default()
+        };
+        let text = serde_json::to_string(&trigger).unwrap();
+        assert_eq!(serde_json::from_str::<Trigger>(&text).unwrap(), trigger);
+        // A trigger saved with only some of its parts still loads.
+        let partial: Trigger = serde_json::from_str(r#"{"name":"Hi","when":"Follow"}"#).unwrap();
+        assert_eq!((partial.when, partial.enabled), (When::Follow, true));
+    }
+
+    #[test]
+    fn systems_have_no_conflicts() {
+        crate::system_check::assert_valid((run_triggers, end_effects));
+    }
+}

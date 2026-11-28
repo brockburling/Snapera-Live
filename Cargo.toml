@@ -1,14 +1,16 @@
-[package]
-name = "snapera"
-version = "0.1.0"
-edition = "2024"
-
-[dependencies]
-bevy = "0.18.1"
-bevy_vrm = "0.3.0"
-nokhwa = { version = "0.10.11", features = ["input-native"] }
-serde_json = "1.0.154"
-tract-onnx = { version = "0.23.10", default-features = false }
+# Snapera: two apps in one workspace (see README.md).
+#
+# - Snapera Live: the face-tracked avatar, live (`cargo run`).
+# - Snapera Create: makes and edits avatars and props
+#   (`cargo run -p snapera-create`).
+# - shared: what both use (their look, the assets folder, the link between
+#   them). The assets folder beside this file is shared by both apps.
+[workspace]
+resolver = "3"
+# "Snapera *": Live and Create, whichever is here. Each app has its own
+# repository, so a copy of Live's has no Create folder (and that's fine).
+members = ["Snapera *", "shared", "vcam", "vcam-shared", "sysinfo"]
+default-members = ["Snapera Live", "vcam"]
 
 [profile.dev]
 opt-level = 1

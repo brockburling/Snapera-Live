@@ -1,0 +1,4 @@
+# Tells the itch.io app what to start.
+[[actions]]
+name = "play"
+path = "Snapera Live.exe"

@@ -1,0 +1,118 @@
+# Snapera Live roadmap
+
+## Done
+
+- **Snapera Live and Snapera Create** (0.11.0): Create split into its own
+  app, the two linked (edit in Create, saved avatars show in Live), one
+  shared assets folder, and the supported file formats listed where you add
+  avatars and props.
+
+- **Microphone lip sync** (0.12.0): the mouth follows your voice, with vowel
+  shapes, so it keeps moving when the camera loses your face.
+- **Scenes per avatar** (0.13.0): each avatar has its own scenes, which keep
+  its pose and placement; import from other avatars; rename.
+- **Output switch and performance modes** (0.14.0): Snapera Camera or OBS
+  window from the top bar; the avatar rendered smaller and upscaled with
+  FSR 1.
+
+- **AMD's FSR SDK** (0.15.0): FSR 4 on Radeon cards, FSR 3.1 on the others,
+  beside FSR 1. Still to be tested on real graphics cards.
+
+- **Webcam hand tracking** (0.16.0): arms, hands and fingers. First
+  version, to be tuned on a live camera.
+- **Props on props, and handles in the preview** (0.17.0): attach a prop
+  to another prop or a body part, pick the spot in the preview, and move
+  or turn the selected prop with arrows and circles there. Avatars can be
+  renamed again.
+- **DLSS** (0.18.0): NVIDIA's upscaler as a third choice, in builds made
+  with `.\build-dlss.cmd`. Still to be tested on an RTX card.
+- **Twitch triggers** (0.19.0): chat commands, channel point rewards,
+  follows, subs, gifted subs, raids and bits load a scene, take a scene's
+  pose, or show or hide a prop, for a while or for good. Sign-in from
+  Snapera with a code.
+- **YouTube triggers** (0.20.0): chat commands, Super Chats and Super
+  Stickers, new members and gifted memberships do the same things, from the
+  channel's live chat. Sign-in from Snapera with a code, read-only.
+- **Spout2 output** (0.21.0): the output shared with other apps on the
+  computer, with a transparent background. Confirmed in OBS on Windows.
+- **Transparency with DLSS and FSR 4/3.1** (0.23.0): the avatar's alpha kept
+  beside the upscaler. Confirmed with DLSS 4; FSR 4/3.1 still to be tested
+  on a Radeon card.
+
+- **Upper body** (0.26): the body leans and turns following the head, and
+  hands posed on a mouse or keyboard stay put.
+
+- **Face tracking seen on real avatars** (0.28.0): brows, smile and eye
+  direction checked on VRoid's sample avatar and on Seed-san; VRoid's shape
+  names recognised, and eyes kept within the avatar's own range.
+- **YouTube chat by Google's pushed stream** (0.28.0): gRPC, with asking
+  every 15 seconds as the fallback. Still to be seen with a live broadcast.
+- **Spout without the copy with any upscaler** (0.28.0): it turned out not
+  to need DirectX 12 work. Snapera runs on Vulkan with FSR 1 too.
+
+- **Hands that hold props** (0.29.0): a shape for each hand's fingers per
+  prop, ready-made or fitted to the prop's surface; and a prop on a desk that
+  slides with the tracked hand on it (0.29.1). Still to come: a hand that
+  reaches a prop standing in the scene, the arm bending to keep it there.
+
+- **Magnetizing** (0.30.0): mice and keyboards snap onto a desk and attach
+  to it, hands rest on them by themselves, and the mouse slides with the
+  real mouse pointer. With **undo** (Ctrl+Z) for scene edits.
+
+- **Collision** (0.46.0, second try; the first, 0.31.0, was taken out in
+  0.32.0 as shaky): worn props (headphones) and the avatar's head, hair and
+  chest stop at props as it leans and turns its head; elbows swing round
+  props; a hand the camera moves stays out of them. Not yet: props
+  stopping at each other while dragged, arms against the avatar's body.
+
+- **Calibration** (0.33.0): the hands lined up with yours, and the face
+  cutouts centred on your eyes and mouth, a few seconds each.
+
+- **Idle animations** (0.34.0): breathing, and the head, eyes and blinks
+  kept moving while the camera doesn't see you.
+
+- **Browse** (0.35.0): search Poly Haven, Poly Pizza (0.36.0), Sketchfab and VRoid Hub inside
+  Live, filter by type, price, site and kind of prop, download free items
+  into the library (with credits), open paid ones in the browser. Open
+  Source Avatars and rigged .glb characters turned into VRM (0.42.0), a 3D
+  preview (0.44.0). Confirmed working by the user.
+
+- **1.0.0** (2026-11-28): Snapera Live called feature complete by the user.
+  Starter avatar and desk for a fresh install (0.45.1). Still to watch:
+  short freezes (under 10 s) that the log doesn't catch yet.
+
+## Next (after 1.0)
+
+- Browse, to finish: Sketchfab's sign-in app (requested; Sketchfab is out
+  for Thanksgiving until Monday 2026-11-30; redirect
+  `http://127.0.0.1:47631/sketchfab`), its IDs into `browse.rs`; then ask
+  pixiv to approve Snapera on VRoid Hub (lifts its limits). VRoid Hub
+  sign-in confirmed working (0.36.0).
+
+Alongside: watching YouTube's pushed chat through a real broadcast (the log
+says how long Google keeps a connection open); Google's review of Snapera's
+YouTube sign-in, so anyone can sign in and a sign-in lasts longer than 7
+days.
+
+## Paused (the project is getting heavy; not to be started unasked)
+
+- **VR**: the avatar driven by a VR headset and controllers, with
+  full-body tracking. Possibly its own connected side app, like Create,
+  rather than a section of Live. While it's on, scenes and poses would be
+  off (the body is where the trackers say). A webcam body model was tried
+  for shoulders (0.27.0) and taken out as too glitchy; if tracking a body
+  from the webcam is wanted here, it needs that model's own person
+  detector, not a guess from the face. **VMC protocol** (send and
+  receive tracking with other VTuber apps) belongs with this app, not
+  in Live.
+
+## Not planned
+
+- **Mouse buttons and keyboard keys** on the avatar (fingers clicking and
+  pressing the real keys): dropped by the user (0.45.1).
+
+Avatar expressions and emotes (from hotkeys, triggers or detected from the
+face): the face cutouts show the real face. Control from other apps (Stream
+Deck API), GIF stickers / post-processing /
+MP4 recording, a real-face AR filter mode, rule-based automation, an AI chat
+avatar, multiplayer collab.

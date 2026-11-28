@@ -1,0 +1,98 @@
+[package]
+name = "snapera-live"
+version = "1.1.3"
+edition = "2024"
+build = "build.rs"
+description = "Snapera Live: your face-tracked avatar, live for streams and calls."
+
+[dependencies]
+bevy = { version = "0.18.1", features = ["jpeg"] }
+bevy_egui = "0.39.1"
+bevy_vrm = "0.3.0"
+egui = "=0.33.3"
+nokhwa = { version = "0.10.11", features = ["input-native"] }
+rfd = "0.18.0"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = { version = "1.0.154", features = ["float_roundtrip"] }
+tract-onnx = { version = "0.23.10", default-features = false }
+# (For running the face model on more than one processor thread.)
+tract-linalg = { version = "=0.23.10", features = ["multithread-mm"] }
+# Cutout stabilization (already used by tract).
+rustfft = "6.4"
+trash = "5.4.0"
+# Raw graphics handles for AMD's FSR SDK (the same wgpu and ash Bevy uses).
+wgpu = { version = "27", default-features = false, features = ["vulkan"] }
+ash = "0.38"
+# The microphone, for lip sync (the same cpal Bevy's sound already uses).
+cpal = "0.15"
+snapera-vcam-shared = { path = "../vcam-shared" }
+# Shared with Snapera Create: the look, paths, the link between the apps.
+snapera-shared = { path = "../shared" }
+# Reads the app icon (already used by Bevy).
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
+# Talking to Twitch: its sign-in and requests (ureq) and its event feed
+# (a WebSocket). ureq also fetches NVIDIA's DLSS library when it's missing.
+ureq = "2.12"
+tungstenite = { version = "0.26", default-features = false, features = ["handshake", "rustls-tls-webpki-roots"] }
+# YouTube's pushed live chat is a gRPC call: HTTP/2 (h2) over TLS (rustls,
+# which ureq and tungstenite use already), on a small single-thread tokio
+# runtime that sleeps until something arrives.
+h2 = "0.4"
+http = "1"
+tokio = { version = "1", default-features = false, features = ["rt", "net", "time"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+webpki-roots = "1"
+socket2 = "0.6"
+flate2 = "1"
+# Checking that NVIDIA's library arrived whole (DLSS builds only).
+sha2 = "0.10"
+# Locking avatars downloaded from VRoid Hub (the same ring rustls uses).
+ring = "0.17"
+snapera-sysinfo = { path = "../sysinfo" }
+# The window's icon (the same winit Bevy uses; no extra features).
+winit = { version = "0.30", default-features = false }
+
+[features]
+# NVIDIA DLSS as a third upscaler. Building with it needs NVIDIA's DLSS SDK
+# (see ../third_party/README.md), so it's off unless asked for, with
+# .\run-dlss.cmd (build and start) or .\build-dlss.cmd (build only) in the
+# Snapera folder. Plain cargo commands build without it.
+dlss = ["bevy/dlss"]
+# No terminal window (the itch.io build, from package.cmd). Without it, the
+# terminal shows the log as it happens, for development.
+no-console = []
+
+# Tests check the upscaling shader with the same naga Bevy's renderer uses.
+[dev-dependencies]
+naga = { version = "27", features = ["wgsl-in"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Threading", "Win32_System_LibraryLoader"] }
+# Spout2 output: a shared DirectX 11 texture and Spout's shared memory.
+windows = { version = "0.62", default-features = false, features = [
+    "std",
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Gdi",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_Kernel",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_SystemServices",
+    "Win32_System_Threading",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Input",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+# The app icon and version info inside snapera-live.exe (needs the Windows
+# SDK's rc.exe, which comes with Visual Studio's C++ build tools).
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"
