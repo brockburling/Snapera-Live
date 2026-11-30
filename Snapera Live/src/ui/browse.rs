@@ -222,31 +222,27 @@ fn needs_attention(account: &Account) -> bool {
     matches!(account, Account::SignedOut | Account::SigningIn | Account::Failed(_))
 }
 
+/// Every site's sign-in, for Settings.
+pub fn all_accounts_card(ui: &mut Ui, l: &Look, state: &mut BrowseUi, info: &PanelInfo, actions: &mut Vec<Action>) {
+    let was = std::mem::replace(&mut state.all_sign_ins, true);
+    accounts_card(ui, l, state, info, actions);
+    state.all_sign_ins = was;
+}
+
 fn accounts_card(ui: &mut Ui, l: &Look, state: &mut BrowseUi, info: &PanelInfo, actions: &mut Vec<Action>) {
     let sites = [Site::Sketchfab, Site::VroidHub];
     let account = |site: Site| info.browse.accounts.get(&site).cloned().unwrap_or_default();
     let wanted: Vec<Site> = sites.into_iter().filter(|site| needs_attention(&account(*site))).collect();
     if wanted.is_empty() && !state.all_sign_ins {
-        // Nothing to do: just a way in, to sign out or see the rest.
-        ui.horizontal(|ui| {
-            if ui.add(egui::Button::new(RichText::new("Sign-ins…").color(l.text_faint).small()).frame(false)).clicked() {
-                state.all_sign_ins = true;
-            }
-        });
+        // Nothing to do here: signed-in sites are in Settings.
         return;
     }
     let shown: Vec<Site> = if state.all_sign_ins { sites.to_vec() } else { wanted };
-    let toggle = if state.all_sign_ins { "Show less" } else { "Show all" };
-    let mut flip = false;
     card(
         ui,
         l,
         "Sign-ins",
-        |ui| {
-            if ui.add(egui::Button::new(RichText::new(toggle).color(l.text_faint).small()).frame(false)).clicked() {
-                flip = true;
-            }
-        },
+        |_| {},
         |ui| {
             for site in shown {
                 row(ui, l, site.name(), |ui| match account(site) {
@@ -288,9 +284,6 @@ fn accounts_card(ui: &mut Ui, l: &Look, state: &mut BrowseUi, info: &PanelInfo, 
             }
         },
     );
-    if flip {
-        state.all_sign_ins = !state.all_sign_ins;
-    }
 }
 
 fn needs(site: Site) -> &'static str {

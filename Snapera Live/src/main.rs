@@ -41,6 +41,7 @@ mod hands;
 mod glb_avatar;
 mod library;
 mod collide;
+mod updates;
 mod magnet;
 mod mic;
 mod output;
@@ -106,6 +107,9 @@ fn main() {
     }
     splash::stage("Reading your settings…", 0.05);
     let mut settings = settings::load();
+    if settings.online.asked && settings.online.updates {
+        updates::check();
+    }
     // AMD's FSR SDK needs the Vulkan renderer. If Snapera died the last
     // time that upscaler was starting, it's switched back to FSR 1.
     let mut renderer = bevy::render::settings::WgpuSettings::default();

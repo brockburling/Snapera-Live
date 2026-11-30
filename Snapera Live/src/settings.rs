@@ -37,6 +37,8 @@ pub struct Settings {
     pub youtube: crate::youtube::YouTubeSettings,
     /// Sign-ins for Browse (Sketchfab, VRoid Hub).
     pub browse: crate::browse::BrowseSettings,
+    /// Which features may go online.
+    pub online: OnlineSettings,
     /// What each other avatar had when it was last used (its scene, pose
     /// and placement), by avatar name. The avatar in use has its own in
     /// `props`, `scene`, `pose` and `avatar`.
@@ -1128,6 +1130,32 @@ fn load_own() -> Settings {
             }
         },
         Err(_) => Settings::starter(),
+    }
+}
+
+/// Which features may use the internet. With one off, Snapera makes no
+/// connection for it at all; with all off it never goes online.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
+#[serde(default)]
+pub struct OnlineSettings {
+    /// Whether the person has been asked (the card at first launch).
+    pub asked: bool,
+    pub browse: bool,
+    pub twitch: bool,
+    pub youtube: bool,
+    /// Asking GitHub whether there's a newer Snapera Live.
+    pub updates: bool,
+}
+
+impl Default for OnlineSettings {
+    fn default() -> Self {
+        Self { asked: false, browse: true, twitch: true, youtube: true, updates: true }
+    }
+}
+
+impl OnlineSettings {
+    pub fn all_off(&self) -> bool {
+        !(self.browse || self.twitch || self.youtube || self.updates)
     }
 }
 

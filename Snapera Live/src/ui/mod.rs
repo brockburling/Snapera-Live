@@ -488,7 +488,7 @@ fn draw_panel(
                 "youtube" => Section::YouTube,
                 "browse" => Section::Browse,
                 "output" => Section::Output,
-                "style" => Section::Style,
+                "style" | "settings" => Section::Settings,
                 _ => Section::Avatar,
             };
         }
@@ -682,7 +682,19 @@ fn draw_panel(
         wanted.0 = show_webcam;
     }
 
+    // Features switched off don't go online: what's asked of them is
+    // dropped, and anything they had open is closed.
+    let online = settings.online;
+    if !online.twitch {
+        twitch.disconnect();
+    }
+    if !online.youtube {
+        youtube.disconnect();
+    }
     for action in actions {
+        if panel::goes_online(&action).is_some_and(|feature| !feature.allowed(&online)) {
+            continue;
+        }
         match action {
             Action::AddAvatar => dialogs.open(Kind::Avatar),
             Action::AddProp => dialogs.open(Kind::Prop),
@@ -894,6 +906,8 @@ fn draw_panel(
             Action::Calibrate(kind) => calibration.start(kind),
             Action::CalibrateStop => calibration.stop(),
             Action::OpenAssetsFolder => library::open_assets_folder(),
+            Action::OpenLogsFolder => library::open_folder(&crate::logfile::folder()),
+            Action::CheckForUpdates => crate::updates::check(),
             Action::OpenProgramFolder => crate::dlss::open_program_folder(),
             Action::FetchDlssLibrary => dlss_fetch.start(),
             Action::TwitchConnect => twitch.connect(&settings.twitch, stream_events.clone()),

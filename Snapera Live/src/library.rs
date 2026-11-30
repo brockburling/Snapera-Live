@@ -531,13 +531,17 @@ pub fn remove(file: &str) -> Result<(), String> {
 
 /// Opens the library folder (Documents\Snapera) in the system file manager.
 pub fn open_assets_folder() {
-    let dir = assets_dir();
+    open_folder(&assets_dir());
+}
+
+/// Opens a folder in the system file manager.
+pub fn open_folder(dir: &Path) {
     let program = if cfg!(windows) {
         "explorer"
     } else {
         "xdg-open"
     };
-    if let Err(err) = std::process::Command::new(program).arg(&dir).spawn() {
+    if let Err(err) = std::process::Command::new(program).arg(dir).spawn() {
         warn!("Could not open {}: {err}", dir.display());
     }
 }

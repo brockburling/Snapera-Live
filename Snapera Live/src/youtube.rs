@@ -811,7 +811,7 @@ fn keep_sign_in(youtube: Res<YouTube>, mut settings: ResMut<AppSettings>) {
 
 fn connect_at_start(youtube: Res<YouTube>, settings: Res<AppSettings>, events: Res<StreamEvents>) {
     let y = &settings.youtube;
-    if y.connect_at_start && !y.refresh_token.is_empty() {
+    if settings.online.youtube && y.connect_at_start && !y.refresh_token.is_empty() {
         youtube.connect(y, events.clone());
     }
 }

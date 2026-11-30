@@ -33,7 +33,8 @@ pub enum Section {
     YouTube,
     /// The webcam, and where and how the output goes.
     Output,
-    Style,
+    /// The look, the sign-ins, what may go online.
+    Settings,
 }
 
 impl Section {
@@ -46,8 +47,44 @@ impl Section {
         (Self::Output, "Camera & output"),
         (Self::Triggers, "Twitch"),
         (Self::YouTube, "YouTube"),
-        (Self::Style, "Style"),
+        (Self::Settings, "Settings"),
     ];
+}
+
+/// A feature that uses the internet (see `OnlineSettings`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Online {
+    Browse,
+    Twitch,
+    YouTube,
+    Updates,
+}
+
+impl Online {
+    pub fn allowed(self, online: &crate::settings::OnlineSettings) -> bool {
+        match self {
+            Self::Browse => online.browse,
+            Self::Twitch => online.twitch,
+            Self::YouTube => online.youtube,
+            Self::Updates => online.updates,
+        }
+    }
+}
+
+/// The online feature an action belongs to, if it would use the internet.
+pub fn goes_online(action: &Action) -> Option<Online> {
+    match action {
+        Action::BrowseSearch(_)
+        | Action::BrowseMore
+        | Action::BrowseRetry(_)
+        | Action::BrowseDownload(_)
+        | Action::BrowseSignIn(_)
+        | Action::BrowsePreview(_) => Some(Online::Browse),
+        Action::TwitchConnect => Some(Online::Twitch),
+        Action::YouTubeConnect => Some(Online::YouTube),
+        Action::CheckForUpdates => Some(Online::Updates),
+        _ => None,
+    }
 }
 
 /// Things the panel asks the app to do.
@@ -87,6 +124,8 @@ pub enum Action {
     Calibrate(crate::calibrate::Kind),
     CalibrateStop,
     OpenAssetsFolder,
+    OpenLogsFolder,
+    CheckForUpdates,
     /// Install (true) or uninstall (false) the virtual camera.
     InstallCamera(bool),
     OpenCameraLog,
@@ -440,6 +479,8 @@ impl NewSceneDraft {
 #[derive(Default)]
 pub struct PanelState {
     pub section: Section,
+    /// The newer version whose notice was put away ("Later"), this run.
+    pub update_hidden: Option<String>,
     pub browse: super::browse::BrowseUi,
     /// Avatar file waiting for "Remove" to be confirmed.
     pub confirm_remove: Option<String>,
@@ -548,11 +589,41 @@ pub fn draw(
         return actions;
     }
     theme::paint_backdrop(ctx, &settings.theme);
+    first_launch(ctx, &l, settings);
 
     egui::TopBottomPanel::top("top")
         .frame(egui::Frame::NONE.inner_margin(egui::Margin::symmetric(18, 12)))
         .show_separator_line(false)
         .show(ctx, |ui| top_bar(ui, &l, settings, state, info));
+
+    if settings.online.updates
+        && let crate::updates::State::Newer(version, page) = crate::updates::state()
+        && state.update_hidden.as_deref() != Some(version.as_str())
+    {
+        egui::TopBottomPanel::top("update")
+            .frame(egui::Frame::NONE.inner_margin(egui::Margin::symmetric(18, 0)))
+            .show_separator_line(false)
+            .show(ctx, |ui| {
+                egui::Frame::NONE
+                    .fill(with_alpha(l.accent, 0.12))
+                    .stroke(egui::Stroke::new(1.0_f32, with_alpha(l.accent, 0.5)))
+                    .corner_radius(radius(l.control_radius))
+                    .inner_margin(egui::Margin::same(8))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(format!("Snapera Live {version} is out (you have {}).", info.version)).color(l.text));
+                            if primary_button(ui, &l, "Get it").clicked() {
+                                actions.push(Action::BrowseOpen(page.clone()));
+                            }
+                            if button(ui, &l, "Later").clicked() {
+                                state.update_hidden = Some(version.clone());
+                            }
+                        });
+                    });
+                ui.add_space(8.0);
+            });
+    }
 
     if let Some(note) = crate::vcam::run_from_zip() {
         egui::TopBottomPanel::top("run-from-zip")
@@ -643,13 +714,22 @@ pub fn draw(
                                 &mut actions,
                             );
                         }
+                        Section::Triggers if !settings.online.twitch => {
+                            switched_off(ui, &l, "Twitch", state);
+                        }
+                        Section::YouTube if !settings.online.youtube => {
+                            switched_off(ui, &l, "YouTube", state);
+                        }
+                        Section::Browse if !settings.online.browse => {
+                            switched_off(ui, &l, "Browse", state);
+                        }
                         Section::Triggers => {
                             triggers_section(ui, &l, settings, state, info, &mut actions, Platform::Twitch);
                         }
                         Section::YouTube => {
                             triggers_section(ui, &l, settings, state, info, &mut actions, Platform::YouTube);
                         }
-                        Section::Style => style_section(ui, &l, &mut settings.theme, state),
+                        Section::Settings => settings_section(ui, &l, settings, state, info, &mut actions),
                         Section::Browse => super::browse::browse_section(ui, &l, &mut state.browse, info, &mut actions),
                     }
                     ui.add_space(14.0);
@@ -1279,6 +1359,43 @@ fn trigger_editor(
     );
 }
 
+/// Signed in: whether Snapera is listening to the channel, and a button to
+/// start or stop. (The sign-in itself is in Settings.)
+fn listening_row(ui: &mut Ui, l: &Look, state: &mut PanelState, info: &PanelInfo, actions: &mut Vec<Action>, platform: Platform) {
+    let (dot, text, listening) = match platform {
+        Platform::Twitch => match &info.twitch {
+            TwitchStatus::Connected { login, .. } => (l.good, format!("Listening to {login}"), true),
+            TwitchStatus::Starting => (l.accent, "Connecting…".to_owned(), true),
+            TwitchStatus::Reconnecting => (l.warn, "Connecting again…".to_owned(), true),
+            _ => (l.text_faint, "Not connected".to_owned(), false),
+        },
+        Platform::YouTube => match &info.youtube {
+            YouTubeStatus::Connected { channel } => (l.good, format!("Listening to {channel}"), true),
+            YouTubeStatus::Waiting { channel } => (l.warn, format!("{channel}: no live chat yet"), true),
+            YouTubeStatus::Starting => (l.accent, "Connecting…".to_owned(), true),
+            YouTubeStatus::Reconnecting => (l.warn, "Connecting again…".to_owned(), true),
+            _ => (l.text_faint, "Not connected".to_owned(), false),
+        },
+    };
+    ui.horizontal(|ui| {
+        chip(ui, l, dot, &text);
+        let (connect, disconnect) = match platform {
+            Platform::Twitch => (Action::TwitchConnect, Action::TwitchDisconnect),
+            Platform::YouTube => (Action::YouTubeConnect, Action::YouTubeDisconnect),
+        };
+        if listening {
+            if button(ui, l, "Disconnect").clicked() {
+                actions.push(disconnect);
+            }
+        } else if primary_button(ui, l, "Connect").clicked() {
+            actions.push(connect);
+        }
+        if ui.add(egui::Button::new(RichText::new("Sign-in settings…").color(l.text_faint).small()).frame(false)).clicked() {
+            state.section = Section::Settings;
+        }
+    });
+}
+
 fn triggers_section(
     ui: &mut Ui,
     l: &Look,
@@ -1288,9 +1405,26 @@ fn triggers_section(
     actions: &mut Vec<Action>,
     platform: Platform,
 ) {
-    match platform {
-        Platform::Twitch => twitch_card(ui, l, settings, info, actions),
-        Platform::YouTube => youtube_card(ui, l, settings, info, actions),
+    // Signing in shows here only until it's done (and when it went wrong);
+    // after that the sign-in lives in Settings, and this is just whether
+    // Snapera is listening.
+    let (signed_in, settling) = match platform {
+        Platform::Twitch => (
+            !settings.twitch.refresh_token.is_empty(),
+            matches!(info.twitch, TwitchStatus::Code { .. } | TwitchStatus::Failed(_)),
+        ),
+        Platform::YouTube => (
+            !settings.youtube.refresh_token.is_empty(),
+            matches!(info.youtube, YouTubeStatus::Code { .. } | YouTubeStatus::Failed(_)),
+        ),
+    };
+    if signed_in && !settling {
+        listening_row(ui, l, state, info, actions, platform);
+    } else {
+        match platform {
+            Platform::Twitch => twitch_card(ui, l, settings, info, actions),
+            Platform::YouTube => youtube_card(ui, l, settings, info, actions),
+        }
     }
     ui.add_space(10.0);
 
@@ -2448,7 +2582,7 @@ fn paint_icon(
                 stroke,
             ));
         }
-        Section::Style => {
+        Section::Settings => {
             painter.circle_stroke(c, s * 0.85, stroke);
             let mut half = arc(c, s * 0.85, -0.5 * PI, 0.5 * PI);
             half.push(c);
@@ -5324,6 +5458,183 @@ fn output_section(
 // ---------------------------------------------------------------------------
 // Style
 // ---------------------------------------------------------------------------
+
+/// The three online features, each with its switch, and one to turn them
+/// all off. (In Settings and on the first-launch card.)
+fn online_choices(ui: &mut Ui, l: &Look, online: &mut crate::settings::OnlineSettings) {
+    let choice = |ui: &mut Ui, on: &mut bool, name: &str, what: &str| {
+        ui.horizontal(|ui| {
+            toggle(ui, l, on);
+            ui.vertical(|ui| {
+                ui.label(RichText::new(name).color(l.text));
+                ui.add(egui::Label::new(RichText::new(what).color(l.text_faint).small()).wrap());
+            });
+        });
+        ui.add_space(4.0);
+    };
+    choice(ui, &mut online.browse, "Browse", "Search and download free avatars and props (Poly Haven, Poly Pizza, Open Source Avatars, VRoid Hub, Sketchfab).");
+    choice(ui, &mut online.twitch, "Twitch", "Chat commands, channel points, follows, subs, raids and bits can change your scene, pose and props.");
+    choice(ui, &mut online.youtube, "YouTube", "Chat commands, Super Chats and memberships can do the same.");
+    choice(ui, &mut online.updates, "Check for updates", "Asks GitHub once at start whether there's a newer Snapera Live. Nothing is downloaded by itself.");
+    ui.add_space(2.0);
+    let mut offline = online.all_off();
+    ui.horizontal(|ui| {
+        if toggle(ui, l, &mut offline).changed() {
+            (online.browse, online.twitch, online.youtube, online.updates) = (!offline, !offline, !offline, !offline);
+        }
+        ui.vertical(|ui| {
+            ui.label(RichText::new("Turn all online features off").color(l.text));
+            ui.add(
+                egui::Label::new(
+                    RichText::new("Snapera Live then never uses the internet. Tracking, your avatar and the output always work offline.")
+                        .color(l.text_faint)
+                        .small(),
+                )
+                .wrap(),
+            );
+        });
+    });
+}
+
+/// In place of a section whose feature is switched off.
+fn switched_off(ui: &mut Ui, l: &Look, name: &str, state: &mut PanelState) {
+    card(
+        ui,
+        l,
+        &format!("{name} is switched off"),
+        |_| {},
+        |ui| {
+            ui.add(
+                egui::Label::new(
+                    RichText::new(format!("{name} uses the internet, and it's turned off in Settings. Nothing is sent or fetched for it."))
+                        .color(l.text_dim),
+                )
+                .wrap(),
+            );
+            ui.add_space(6.0);
+            if button(ui, l, "Open Settings").clicked() {
+                state.section = Section::Settings;
+            }
+        },
+    );
+}
+
+/// The card at first launch: what may go online.
+fn first_launch(ctx: &Context, l: &Look, settings: &mut Settings) {
+    if settings.online.asked {
+        return;
+    }
+    egui::Window::new("Welcome to Snapera Live")
+        .collapsible(false)
+        .resizable(false)
+        .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+        .default_width(l.text_size * 34.0)
+        .frame(egui::Frame::window(&ctx.style()).fill(ctx.style().visuals.window_fill.to_opaque()).inner_margin(egui::Margin::same(14)))
+        .show(ctx, |ui| {
+            ui.add(
+                egui::Label::new(
+                    RichText::new("Tracking and your avatar run entirely on this PC. These extras use the internet; choose which you want. You can change this any time in Settings.")
+                        .color(l.text_dim),
+                )
+                .wrap(),
+            );
+            ui.add_space(10.0);
+            online_choices(ui, l, &mut settings.online);
+            ui.add_space(10.0);
+            if primary_button(ui, l, "Continue").clicked() {
+                settings.online.asked = true;
+                if settings.online.updates {
+                    crate::updates::check();
+                }
+            }
+        });
+}
+
+/// Settings: what may go online, the sign-ins, the app's folders, the look.
+fn settings_section(ui: &mut Ui, l: &Look, settings: &mut Settings, state: &mut PanelState, info: &PanelInfo, actions: &mut Vec<Action>) {
+    card(ui, l, "Online features", |_| {}, |ui| online_choices(ui, l, &mut settings.online));
+    ui.add_space(10.0);
+
+    let online = settings.online;
+    if !online.all_off() {
+        section_title(ui, l, "Sign-ins");
+        if online.twitch {
+            ui.label(RichText::new("Twitch").color(l.text_dim).small());
+            twitch_card(ui, l, settings, info, actions);
+            ui.add_space(8.0);
+        }
+        if online.youtube {
+            ui.label(RichText::new("YouTube").color(l.text_dim).small());
+            youtube_card(ui, l, settings, info, actions);
+            ui.add_space(8.0);
+        }
+        if online.browse {
+            super::browse::all_accounts_card(ui, l, &mut state.browse, info, actions);
+            ui.add_space(8.0);
+        }
+    }
+
+    card(
+        ui,
+        l,
+        "This app",
+        |ui| {
+            ui.label(RichText::new(format!("Snapera Live {}", info.version)).color(l.text_faint).small());
+        },
+        |ui| {
+            ui.horizontal_wrapped(|ui| {
+                if button(ui, l, "Open your library folder").clicked() {
+                    actions.push(Action::OpenAssetsFolder);
+                }
+                if button(ui, l, "Open the logs folder").clicked() {
+                    actions.push(Action::OpenLogsFolder);
+                }
+            });
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                use crate::updates::State;
+                let state = crate::updates::state();
+                if settings.online.updates {
+                    if ui.add_enabled(state != State::Checking, egui::Button::new("Check for updates")).clicked() {
+                        actions.push(Action::CheckForUpdates);
+                    }
+                    match &state {
+                        State::NotChecked => {}
+                        State::Checking => {
+                            ui.label(RichText::new("Checking…").color(l.text_faint).small());
+                        }
+                        State::UpToDate => {
+                            ui.label(RichText::new("You have the latest version.").color(l.good).small());
+                        }
+                        State::Newer(version, page) => {
+                            ui.label(RichText::new(format!("Snapera Live {version} is out.")).color(l.accent).small());
+                            if button(ui, l, "Get it").clicked() {
+                                actions.push(Action::BrowseOpen(page.clone()));
+                            }
+                        }
+                        State::Failed(why) => {
+                            ui.label(RichText::new(format!("Couldn't check: {why}")).color(l.warn).small());
+                        }
+                    }
+                } else {
+                    ui.label(RichText::new("Checking for updates is switched off above.").color(l.text_faint).small());
+                }
+            });
+            ui.add(
+                egui::Label::new(
+                    RichText::new("Avatars, props and scenes are in Documents\\Snapera. If something goes wrong, send snapera-live.log from the logs folder with your report.")
+                        .color(l.text_faint)
+                        .small(),
+                )
+                .wrap(),
+            );
+        },
+    );
+    ui.add_space(10.0);
+
+    section_title(ui, l, "Look");
+    style_section(ui, l, &mut settings.theme, state);
+}
 
 fn style_section(ui: &mut Ui, l: &Look, theme: &mut ThemeSettings, state: &mut PanelState) {
     let mut reset = false;

@@ -10,6 +10,7 @@ wrapper or a game engine running in the background, so it starts fast and
 stays light while you game and stream.
 
 - **Download:** https://brockzilla.itch.io/snaperalive
+- **Website, privacy policy and terms:** https://brockburling.github.io/Snapera-Live/
 - **What's new:** [`Snapera Live/CHANGELOG.md`](Snapera%20Live/CHANGELOG.md)
 - **Snapera Create** (making and editing avatars) has its own repository.
 - **License:** MIT (see [`LICENSE`](LICENSE)). Third-party parts keep their
@@ -17,6 +18,17 @@ stays light while you game and stream.
 
 Full disclosure: I'm not a software engineer. I had a vision I didn't see
 met elsewhere, and built it by prompting an AI coding tool.
+
+## Privacy and offline use
+
+- Tracking and output run entirely on your PC. Your camera picture never
+  leaves it.
+- No accounts, analytics or telemetry. Snapera Live only goes online for
+  what you ask of it: Browse (searching and downloading avatars and props),
+  and the Twitch, YouTube and VRoid Hub sign-ins if you use them.
+- Everything else works with no internet connection.
+- Sign-ins are read-only (Snapera can't post or change anything on your
+  channel), and their tokens stay in your settings folder on your PC.
 
 ---
 
@@ -57,7 +69,9 @@ Each app has its own CHANGELOG.md, ROADMAP.md and SYSTEM_REQUIREMENTS.md.
 - Each keeps its own settings: `%APPDATA%\Snapera Live\settings.json` and
   `%APPDATA%\Snapera Create\settings.json`.
 
-## Building (developers only)
+## Building from source (developers only)
+
+Just want to use Snapera Live? Get the download above; nothing here applies.
 
 - `cargo build` builds Snapera Live and the camera DLL; `cargo run` starts Live.
 - `cargo run -p snapera-create` builds and starts Snapera Create (nothing
@@ -69,9 +83,14 @@ Each app has its own CHANGELOG.md, ROADMAP.md and SYSTEM_REQUIREMENTS.md.
   (`.\build-dlss.cmd` only builds). Plain cargo commands build it without. What that needs is in
   `third_party/` (see its README).
 - `cargo test --workspace` runs every test.
-- **Keys and secrets:** Poly Pizza search, VRoid Hub sign-in and YouTube
-  sign-in need keys that aren't in git. Copy `secrets.env.example` to
-  `secrets.env` and fill in your own; without them everything else still
-  builds and works.
+- **Keys (only if you build it yourself):** the download from itch or
+  Releases has everything built in. You never enter a key or make a
+  Google project: you just sign in. If you compile from this source,
+  Snapera's own app keys for Poly Pizza, VRoid Hub and YouTube aren't
+  included (they can't be published). To use those three, make a file
+  named `secrets.env` beside this README with your own, one per line:
+  `SNAPERA_POLY_PIZZA_KEY=…`, `SNAPERA_VROID_CLIENT_SECRET=…`,
+  `SNAPERA_YOUTUBE_CLIENT_SECRET=…`. Everything else builds and works
+  without them.
 - **AMD FSR 4 / 3.1:** its two DLLs aren't in git either; see
   `assets/fsr/README.md`. Without them Live uses FSR 1.

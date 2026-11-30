@@ -1187,12 +1187,14 @@ fn pose_bones(
             bones.iter().find(|(_, b, _)| b.root == root && b.name == name).map(|(_, b, _)| facing * b.rest_matrix.w_axis.truncate())
         };
         let before = turns.clone();
+        // (Not out of the chair it sits in.)
+        let sat_in = crate::collide::seated_in(&body_points.points, solids, |v| to_scene.transform_point3(v));
         for (index, side) in SIDES.into_iter().enumerate() {
             let Some(arm) = crate::collide::Skeleton::of_arm(side, rest_of) else { continue };
             let rests = places.0[index].filter(|p| p.root == root).map(|p| p.prop);
             // A hand the camera moves, not resting on its prop.
             let free = hands.0[index].weight > 0.0 && (rests.is_none() || resting[index].amount < 0.5);
-            crate::collide::keep_arm_out(side, &arm, &mut turns, to_scene, solids, rests, free, arm_memory, dt);
+            crate::collide::keep_arm_out(side, &arm, &mut turns, to_scene, solids, rests, &sat_in, free, arm_memory, dt);
         }
         for (entity, q) in &mut finals {
             if let Ok((_, b, _)) = bones.get(*entity)

@@ -8,6 +8,35 @@ Until 0.10.0 Snapera was one app, with Create inside it; those entries are
 kept below. Create's own changes since then are in
 `../Snapera Create/CHANGELOG.md`.
 
+## 1.2.1
+
+- Fixed: the body (and head) could stop following you entirely. With the
+  avatar posed in a chair, or its body against the desk, collision took
+  every lean as going further into that prop and held it at none. What the
+  body sits in or already touches no longer holds it; the head and what's
+  worn on it still stop at the desk. Arms aren't pushed out of the chair
+  either.
+
+- Sign-ins show in the Twitch, YouTube and Browse sections only until
+  you're signed in (or when one needs attention). After that they're in
+  Settings; Twitch and YouTube keep a one-line "Listening to…" status with
+  Connect / Disconnect.
+
+## 1.2.0
+
+- A new **Settings** section (in place of Style): what may go online, all
+  the sign-ins (Twitch, YouTube, Browse's sites), the app's folders and
+  update check, and the look.
+- You choose what goes online: switches for Browse, Twitch, YouTube and
+  checking for updates, and one to turn them all off. A feature that's off
+  makes no connection at all, and its section says so. The first time
+  Snapera Live starts, a welcome card asks.
+- Check for updates: asks GitHub once at start whether there's a newer
+  version and shows a notice with a "Get it" button; there's a button in
+  Settings to check by hand. Nothing downloads by itself.
+- Collision: an elbow swings clear of a prop at once now. Moving fast, it
+  could lag behind and clip through a desk for a moment.
+
 ## 1.1.3
 
 - Browse: thumbnails and downloads from the Open Source Avatars sets on

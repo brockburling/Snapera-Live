@@ -83,28 +83,32 @@
 
 ## Next (after 1.0)
 
-- Browse, to finish: Sketchfab's sign-in app (requested; Sketchfab is out
-  for Thanksgiving until Monday 2026-11-30; redirect
-  `http://127.0.0.1:47631/sketchfab`), its IDs into `browse.rs`; then ask
-  pixiv to approve Snapera on VRoid Hub (lifts its limits). VRoid Hub
-  sign-in confirmed working (0.36.0).
+Asked for by the user on 2026-11-30, after the first Reddit feedback. In
+this order:
 
-Alongside: watching YouTube's pushed chat through a real broadcast (the log
-says how long Google keeps a connection open); Google's review of Snapera's
-YouTube sign-in, so anyone can sign in and a sign-in lasts longer than 7
-days.
+1. **YouTube**: stop spending the shared allowance while idle; a
+   no-sign-in fallback (reading chat the way the web page does) when the
+   allowance runs out or the person would rather not sign in.
+2. **Tracking and controls**: hands stiff when reaching for the desk; an
+   expression/blendshape mapping editor; lighting controls; free camera;
+   custom animations (.vrma, .glb clips); backgrounds/environments (an
+   image or a room behind the avatar).
+3. **More ways to track**: VMC protocol in and out (covers iPhone ARKit
+   apps, VSeeFace, SlimeVR, other mocap); direct iPhone face tracking
+   (iFacialMocap / VTube Studio format) with ARKit "perfect sync" models.
+4. **VR Mode**, in Live after all (not a separate app): its own section
+   and its own VR scene, in place of the regular scenes while on; headset,
+   controllers and trackers through SteamVR, full body. Can't be tested
+   without a headset: the user tests.
+5. **Control from outside**: a small local control API (scene, pose,
+   props) for Stream Deck and the like, and hotkeys.
+- Also open: logging short freezes; Sketchfab sign-in (waiting on
+  Sketchfab); pixiv's approval for VRoid Hub; Google verification and a
+  larger YouTube allowance (the user applies).
+- A short demo video and better screenshots for the itch page (the user).
 
-## Paused (the project is getting heavy; not to be started unasked)
-
-- **VR**: the avatar driven by a VR headset and controllers, with
-  full-body tracking. Possibly its own connected side app, like Create,
-  rather than a section of Live. While it's on, scenes and poses would be
-  off (the body is where the trackers say). A webcam body model was tried
-  for shoulders (0.27.0) and taken out as too glitchy; if tracking a body
-  from the webcam is wanted here, it needs that model's own person
-  detector, not a guess from the face. **VMC protocol** (send and
-  receive tracking with other VTuber apps) belongs with this app, not
-  in Live.
+Left out on purpose: custom Unity shaders and physics (Unity only), MMD
+models (convert to VRM), a modding SDK (it's open source).
 
 ## Not planned
 
@@ -112,7 +116,6 @@ days.
   pressing the real keys): dropped by the user (0.45.1).
 
 Avatar expressions and emotes (from hotkeys, triggers or detected from the
-face): the face cutouts show the real face. Control from other apps (Stream
-Deck API), GIF stickers / post-processing /
+face): the face cutouts show the real face. GIF stickers / post-processing /
 MP4 recording, a real-face AR filter mode, rule-based automation, an AI chat
 avatar, multiplayer collab.

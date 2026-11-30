@@ -692,7 +692,7 @@ fn is_refused_client(why: &str) -> bool {
 
 fn connect_at_start(twitch: Res<Twitch>, settings: Res<AppSettings>, events: Res<StreamEvents>) {
     let t = &settings.twitch;
-    if t.connect_at_start && !t.refresh_token.is_empty() {
+    if settings.online.twitch && t.connect_at_start && !t.refresh_token.is_empty() {
         twitch.connect(t, events.clone());
     }
 }
