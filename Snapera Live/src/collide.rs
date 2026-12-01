@@ -388,6 +388,15 @@ pub(crate) struct BodyPoints {
     made_from: u64,
 }
 
+/// The avatar's own body (its torso and head, at rest in its facing space)
+/// as a distance map, so its arms can be kept out of it. Measured on a
+/// thread of its own when the avatar loads.
+#[derive(Resource, Default)]
+pub(crate) struct BodyShape {
+    pub sdf: Option<Arc<Sdf>>,
+    measuring: Option<Arc<Mutex<Option<Option<Sdf>>>>>,
+}
+
 /// The most points kept of the body, and of each thing worn.
 const BODY_POINTS: usize = 900;
 const WORN_POINTS: usize = 400;
@@ -461,13 +470,23 @@ fn measure_body(
     meshes: Res<Assets<Mesh>>,
     bindposes: Res<Assets<SkinnedMeshInverseBindposes>>,
     mut avatar_points: Local<(Option<Entity>, usize, Vec<(BoneName, Vec3)>)>,
+    mut shape: ResMut<BodyShape>,
 ) {
     let Some((root, avatar)) = avatars.iter().next() else {
         if body.root.is_some() {
             *body = BodyPoints::default();
+            *shape = BodyShape::default();
         }
         return;
     };
+    // The body's shape, once its thread has measured it.
+    if let Some(slot) = shape.measuring.clone()
+        && let Ok(mut slot) = slot.try_lock()
+        && let Some(sdf) = slot.take()
+    {
+        shape.sdf = sdf.map(Arc::new);
+        shape.measuring = None;
+    }
     let rest = |name: BoneName| bones.iter().find(|b| b.root == root && b.name == name);
 
     // The avatar's own body: its vertices that go mostly with the torso and
@@ -479,6 +498,7 @@ fn measure_body(
     let loaded = skins.iter().filter(|(m, s)| meshes.contains(&m.0) && bindposes.contains(&s.inverse_bindposes)).count();
     if avatar_points.0 != Some(root) || avatar_points.1 != loaded {
         let mut points = Vec::new();
+        let mut triangles: Vec<[Vec3; 3]> = Vec::new();
         for (mesh, skin) in &skins {
             let (Some(mesh), Some(binds)) = (meshes.get(&mesh.0), bindposes.get(&skin.inverse_bindposes)) else {
                 continue;
@@ -515,8 +535,37 @@ fn measure_body(
                 }
                 points.push((*name, avatar.facing * to_root.transform_point3(Vec3::from_array(*p))));
             }
+            // Its triangles too, for the body's shape.
+            let of_body = |k: usize| {
+                let (j, w) = (joints.get(k)?, weights.get(k)?);
+                let most = (0..4).max_by(|a, b| w[*a].total_cmp(&w[*b])).unwrap_or(0);
+                let name = per_joint.get(j[most] as usize)?.as_ref()?;
+                TORSO.contains(name).then(|| avatar.facing * to_root.transform_point3(Vec3::from_array(positions[k])))
+            };
+            let mut add = |t: [usize; 3]| {
+                if t.iter().all(|k| *k < positions.len())
+                    && let (Some(a), Some(b), Some(c)) = (of_body(t[0]), of_body(t[1]), of_body(t[2]))
+                {
+                    triangles.push([a, b, c]);
+                }
+            };
+            match mesh.indices() {
+                Some(Indices::U16(i)) => i.chunks_exact(3).for_each(|t| add([t[0] as usize, t[1] as usize, t[2] as usize])),
+                Some(Indices::U32(i)) => i.chunks_exact(3).for_each(|t| add([t[0] as usize, t[1] as usize, t[2] as usize])),
+                None => (0..positions.len() / 3).for_each(|t| add([t * 3, t * 3 + 1, t * 3 + 2])),
+            }
         }
         *avatar_points = (Some(root), loaded, thin(points, BODY_POINTS));
+        shape.sdf = None;
+        let slot = Arc::new(Mutex::new(None));
+        let fill = slot.clone();
+        let started = std::thread::Builder::new().name("body-shape".into()).spawn(move || {
+            let sdf = Sdf::build(&triangles);
+            if let Ok(mut fill) = fill.lock() {
+                *fill = Some(sdf);
+            }
+        });
+        shape.measuring = started.is_ok().then_some(slot);
     }
 
     // What it wears on those bones.
@@ -607,8 +656,10 @@ pub(crate) fn lean_share(
     solids: &Solids,
     to_scene: impl Fn(Vec3) -> Vec3,
     turns: impl Fn(f32) -> [Quat; 6],
+    seated: &mut Vec<u64>,
 ) -> f32 {
     if solids.0.is_empty() || points.is_empty() {
+        seated.clear();
         return 1.0;
     }
     let slot = |b: BoneName| CHAIN.iter().position(|c| *c == b);
@@ -624,32 +675,39 @@ pub(crate) fn lean_share(
             .collect()
     };
     let (from, to) = (placed_at(0.0), placed_at(1.0));
+    // What the avatar sits in (a chair) or stands in: a prop a good part of
+    // it is inside of in its pose. Left out altogether, so it can lean
+    // about in it. (Taken up at 4% of its points, let go under 1.5%, so it
+    // doesn't flick between the two.)
+    for solid in &solids.0 {
+        let within = |reach: f32| points.iter().zip(&from).filter(|(_, at)| solid.distance(**at) < reach).count() as f32 / points.len() as f32;
+        let was = seated.contains(&solid.id);
+        let now = if was { within(MARGIN + 0.03) >= 0.015 } else { within(MARGIN) >= 0.04 };
+        if now && !was {
+            seated.push(solid.id);
+        } else if !now && was {
+            seated.retain(|id| *id != solid.id);
+        }
+    }
+    seated.retain(|id| solids.0.iter().any(|s| s.id == *id));
     // How far a point can go: its straight line from pose to full lean,
     // plus the curve's bulge.
     let travel = from.iter().zip(&to).map(|(a, b)| a.distance(*b)).fold(0.0, f32::max) * 1.6;
-    // The point-and-prop pairs to watch: near enough to meet, and not
-    // touching already in the pose. An avatar posed in a chair, or with its
-    // belly against the desk, isn't held still by it: what the body (below
-    // the neck) sits in is left out for the whole body, and any point
-    // already against a prop is left out for that prop. The head and what's
-    // worn on it still stop at the desk.
-    let seated_in: Vec<bool> = solids
-        .0
-        .iter()
-        .map(|solid| {
-            points.iter().zip(&from).any(|((bone, _), at)| !matches!(bone, BoneName::Head | BoneName::Neck) && solid.distance(*at) < MARGIN)
-        })
-        .collect();
-    let mut pairs: Vec<(usize, usize)> = Vec::new();
+    // The point-and-prop pairs to watch, each with how close it may come:
+    // the margin, or where it already is in the pose if that's closer (a
+    // belly against the desk), and then a little further in, the more the
+    // deeper it starts. That changes smoothly with the pose, so the stop
+    // doesn't jump about.
+    let mut pairs: Vec<(usize, usize, f32)> = Vec::new();
     for (k, solid) in solids.0.iter().enumerate() {
-        for (i, ((bone, _), at)) in points.iter().zip(&from).enumerate() {
-            let body = !matches!(bone, BoneName::Head | BoneName::Neck);
-            if body && seated_in[k] {
-                continue;
-            }
+        if seated.contains(&solid.id) {
+            continue;
+        }
+        for (i, at) in from.iter().enumerate() {
             let d = solid.distance(*at);
-            if d >= MARGIN && d <= travel + MARGIN {
-                pairs.push((i, k));
+            if d <= travel + MARGIN {
+                let give = ((MARGIN - d) * 4.0).clamp(0.0, 0.05);
+                pairs.push((i, k, d.min(MARGIN) - give - 1e-4));
             }
         }
     }
@@ -658,7 +716,7 @@ pub(crate) fn lean_share(
     }
     let clear = |s: f32| {
         let at = placed_at(s);
-        pairs.iter().all(|(i, k)| solids.0[*k].distance(at[*i]) >= MARGIN - 1e-4)
+        pairs.iter().all(|(i, k, least)| solids.0[*k].distance(at[*i]) >= *least)
     };
     let mut good = 0.0;
     for k in 1..=PATH_STEPS {
@@ -679,19 +737,6 @@ pub(crate) fn lean_share(
         return good;
     }
     1.0
-}
-
-/// The props the avatar's body (below the neck) is in or against in its
-/// pose, like the chair it sits in: its arms aren't kept out of those.
-pub(crate) fn seated_in(points: &[(BoneName, Vec3)], solids: &Solids, to_scene: impl Fn(Vec3) -> Vec3) -> Vec<u64> {
-    solids
-        .0
-        .iter()
-        .filter(|solid| {
-            points.iter().any(|(bone, p)| !matches!(bone, BoneName::Head | BoneName::Neck) && solid.distance(to_scene(*p)) < MARGIN)
-        })
-        .map(|s| s.id)
-        .collect()
 }
 
 
@@ -772,6 +817,9 @@ impl Skeleton {
 pub(crate) struct ArmMemory {
     swing: [f32; 2],
     way: [f32; 2],
+    /// The props the avatar sits in (see `lean_share`): neither its body
+    /// nor its arms are kept out of those.
+    pub seated: Vec<u64>,
 }
 
 /// How quickly an elbow swings round (per second, as a share of the rest).
@@ -792,6 +840,7 @@ pub(crate) fn keep_arm_out(
     solids: &Solids,
     rests_on: Option<u64>,
     skip: &[u64],
+    body: Option<&Sdf>,
     free: bool,
     memory: &mut ArmMemory,
     dt: f32,
@@ -808,11 +857,10 @@ pub(crate) fn keep_arm_out(
     let mut placed = sk.carry(|n| turn(turns, n));
     let arm_length = to_scene.transform_vector3(placed[l].0 - placed[u].0).length()
         + to_scene.transform_vector3(placed[h].0 - placed[l].0).length();
-    if solids.0.is_empty() || arm_length <= 0.0 {
+    if (solids.0.is_empty() && body.is_none()) || arm_length <= 0.0 {
         memory.swing[index] = 0.0;
         return;
     }
-
     // The hand, out of what it's gone into (a few goes: out of one thing
     // can be into another).
     if free {
@@ -842,6 +890,17 @@ pub(crate) fn keep_arm_out(
     }
 
     // The elbow, swung round what the arm would go through.
+    // How far inside the avatar's own body a point of the arm is (the body
+    // as it is at rest, carried by the bone the shoulder hangs from).
+    let chest = (0..u).rev().find(|i| CHAIN.contains(&sk.names[*i]));
+    let own_length = (placed[l].0 - placed[u].0).length() + (placed[h].0 - placed[l].0).length();
+    let chest_at = chest.map(|c| (sk.rest[c], placed[c].0, placed[c].1.inverse()));
+    let in_body = |p: Vec3| -> f32 {
+        let (Some(sdf), Some((rest, at, back))) = (body, chest_at) else { return f32::NEG_INFINITY };
+        let at_rest = rest + back * (p - at);
+        own_length * 0.04 - sdf.distance(at_rest)
+    };
+
     let (shoulder, elbow, wrist) = (placed[u].0, placed[l].0, placed[h].0);
     let Some(axis) = (wrist - shoulder).try_normalize() else { return };
     let thick = arm_length * 0.05 + MARGIN;
@@ -850,7 +909,12 @@ pub(crate) fn keep_arm_out(
         let upper = (3..=10).map(|k| shoulder.lerp(e, k as f32 / 10.0));
         // (Not right at the wrist: a hand on a desk has its wrist there.)
         let fore = (0..=8).map(|k| e.lerp(wrist, k as f32 / 10.0));
-        upper.chain(fore).filter_map(|p| distance(p).map(|(d, _)| thick - d)).fold(f32::NEG_INFINITY, f32::max)
+        let props = upper.chain(fore).filter_map(|p| distance(p).map(|(d, _)| thick - d)).fold(f32::NEG_INFINITY, f32::max);
+        // Its own body: from the elbow's half of the upper arm on (the
+        // shoulder's end is in the body anyway), not right at the wrist.
+        let upper = (5..=10).map(|k| shoulder.lerp(e, k as f32 / 10.0));
+        let fore = (0..=7).map(|k| e.lerp(wrist, k as f32 / 10.0));
+        props.max(upper.chain(fore).map(&in_body).fold(f32::NEG_INFINITY, f32::max))
     };
     let mut aim = 0.0;
     if depth(0.0) > 0.0 {
@@ -908,6 +972,7 @@ impl Plugin for CollidePlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<Solids>()
             .init_resource::<BodyPoints>()
+            .init_resource::<BodyShape>()
             .add_systems(Update, (measure_props, gather_solids, measure_body).before(crate::rig::BonesPosed));
     }
 }
@@ -1015,7 +1080,7 @@ mod tests {
         };
         // Where the head ends up for a lean asked of `asked` radians.
         let shown = |asked: f32| {
-            let s = lean_share(&points, &rest, &solids, |v| v, lean(asked));
+            let s = lean_share(&points, &rest, &solids, |v| v, lean(asked), &mut Vec::new());
             asked * s
         };
         // A small lean is free.
@@ -1052,7 +1117,7 @@ mod tests {
         // Nothing near: nothing changes.
         let mut memory = ArmMemory::default();
         let mut free = turns.clone();
-        keep_arm_out(Side::Left, &sk, &mut free, Affine3A::IDENTITY, &Solids::default(), None, &[], false, &mut memory, 0.016);
+        keep_arm_out(Side::Left, &sk, &mut free, Affine3A::IDENTITY, &Solids::default(), None, &[], None, false, &mut memory, 0.016);
         assert_eq!(free, turns);
         // A block on the elbow.
         let block = Sdf::build(&cube(Vec3::ZERO, Vec3::splat(0.05))).unwrap();
@@ -1067,12 +1132,12 @@ mod tests {
         }]);
         // Clear of it in the very first frame (a fast arm mustn't clip).
         let mut first = turns.clone();
-        keep_arm_out(Side::Left, &sk, &mut first, Affine3A::IDENTITY, &solids, None, &[], false, &mut ArmMemory::default(), 0.016);
+        keep_arm_out(Side::Left, &sk, &mut first, Affine3A::IDENTITY, &solids, None, &[], None, false, &mut ArmMemory::default(), 0.016);
         let at_once = sk.carry(|n| first.get(&n).copied().unwrap_or(Quat::IDENTITY));
         assert!(solids.0[0].distance(at_once[l].0) > 0.0, "{}", at_once[l].0);
         for _ in 0..120 {
             let mut now = turns.clone();
-            keep_arm_out(Side::Left, &sk, &mut now, Affine3A::IDENTITY, &solids, None, &[], false, &mut memory, 0.016);
+            keep_arm_out(Side::Left, &sk, &mut now, Affine3A::IDENTITY, &solids, None, &[], None, false, &mut memory, 0.016);
             free = now;
         }
         let after = sk.carry(|n| free.get(&n).copied().unwrap_or(Quat::IDENTITY));
@@ -1095,10 +1160,11 @@ mod tests {
         };
         let solids = Solids(vec![solid(1, chair), solid(2, desk)]);
         let rest = [Some(Vec3::ZERO), Some(Vec3::Y * 0.1), None, None, None, Some(Vec3::Y * 0.6)];
-        // Chest points inside the chair; the head above it.
+        // Chest points inside the chair; the head above it, close to it.
         let points = vec![
             (BoneName::Spine, Vec3::new(0.0, 0.3, 0.0)),
             (BoneName::Spine, Vec3::new(0.1, 0.35, -0.05)),
+            (BoneName::Head, Vec3::new(0.0, 0.48, -0.05)),
             (BoneName::Head, Vec3::Y * 0.6),
             (BoneName::Head, Vec3::new(0.0, 0.7, 0.05)),
         ];
@@ -1109,11 +1175,59 @@ mod tests {
                 t
             }
         };
-        // A small lean is free, though the chest is in the chair.
-        assert_eq!(lean_share(&points, &rest, &solids, |v| v, lean(0.2)), 1.0);
-        // A big one still stops the head at the desk.
-        let share = lean_share(&points, &rest, &solids, |v| v, lean(1.2));
+        let mut seated = Vec::new();
+        // Leaning any way is free in the chair: forward a little, and back
+        // (further into it).
+        assert_eq!(lean_share(&points, &rest, &solids, |v| v, lean(0.2), &mut seated), 1.0);
+        assert_eq!(lean_share(&points, &rest, &solids, |v| v, lean(-0.3), &mut seated), 1.0);
+        assert_eq!(seated, vec![1]);
+        // A big lean forward still stops the head at the desk.
+        let share = lean_share(&points, &rest, &solids, |v| v, lean(1.2), &mut seated);
         assert!(share > 0.25 && share < 0.9, "{share}");
-        assert_eq!(seated_in(&points, &solids, |v| v), vec![1]);
+        // And the stop moves smoothly as the pose shifts a little (no
+        // jumping between free and held).
+        let mut last: Option<f32> = None;
+        for i in 0..40 {
+            let nudge = Vec3::new(0.0, i as f32 * 0.0005, 0.0);
+            let moved: Vec<_> = points.iter().map(|(b, p)| (*b, *p + nudge)).collect();
+            let s = lean_share(&moved, &rest, &solids, |v| v, lean(1.2), &mut seated);
+            if let Some(l) = last {
+                assert!((s - l).abs() < 0.03, "step {i}: {l} → {s}");
+            }
+            last = Some(s);
+        }
+
+    }
+
+    #[test]
+    fn an_elbow_swings_out_of_the_avatars_own_body() {
+        // A body like a ball about the chest; a left arm whose elbow hangs
+        // inside it, the hand in front.
+        let rest = |n: BoneName| match n {
+            BoneName::Hips => Some(Vec3::ZERO),
+            BoneName::Spine => Some(Vec3::Y * 0.1),
+            BoneName::LeftUpperArm => Some(Vec3::new(0.2, 0.5, 0.0)),
+            BoneName::LeftLowerArm => Some(Vec3::new(0.45, 0.5, 0.0)),
+            BoneName::LeftHand => Some(Vec3::new(0.7, 0.5, 0.0)),
+            _ => None,
+        };
+        let sk = Skeleton::of_arm(Side::Left, rest).unwrap();
+        let (l, h) = (sk.find(BoneName::LeftLowerArm).unwrap(), sk.find(BoneName::LeftHand).unwrap());
+        let mut turns = HashMap::new();
+        // The upper arm down and in, the forearm forward: the elbow by the ribs.
+        turns.insert(BoneName::LeftUpperArm, Quat::from_rotation_z(-1.9));
+        turns.insert(BoneName::LeftLowerArm, Quat::from_rotation_y(-1.4));
+        let before = sk.carry(|n| turns.get(&n).copied().unwrap_or(Quat::IDENTITY));
+        let body = Sdf::build(&cube(Vec3::new(0.0, 0.3, 0.0), Vec3::new(0.19, 0.25, 0.15))).unwrap();
+        assert!(body.distance(before[l].0) < 0.0, "the elbow starts in the body: {}", before[l].0);
+        let mut memory = ArmMemory::default();
+        let mut now = turns.clone();
+        for _ in 0..3 {
+            now = turns.clone();
+            keep_arm_out(Side::Left, &sk, &mut now, Affine3A::IDENTITY, &Solids::default(), None, &[], Some(&body), false, &mut memory, 0.016);
+        }
+        let after = sk.carry(|n| now.get(&n).copied().unwrap_or(Quat::IDENTITY));
+        assert!(body.distance(after[l].0) > 0.0, "{}", after[l].0);
+        assert!(after[h].0.distance(before[h].0) < 1e-3);
     }
 }

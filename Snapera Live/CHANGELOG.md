@@ -8,6 +8,16 @@ Until 0.10.0 Snapera was one app, with Create inside it; those entries are
 kept below. Create's own changes since then are in
 `../Snapera Create/CHANGELOG.md`.
 
+## 1.2.2
+
+- Sitting in a chair: the avatar leans about freely again. A prop it sits
+  or stands in (a good part of its body inside it) is left out of
+  collision altogether, for its body and its arms, and that no longer
+  flicks on and off (the glitching). A belly against the desk doesn't hold
+  it still either; the head and what's worn still stop at the desk.
+- Arms and the avatar's own body: an elbow or forearm that would go into
+  the body swings out of it, the hand staying where it is.
+
 ## 1.2.1
 
 - Fixed: the body (and head) could stop following you entirely. With the

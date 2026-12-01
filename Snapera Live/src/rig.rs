@@ -837,6 +837,7 @@ type Collision<'w, 's> = (
     Res<'w, crate::collide::BodyPoints>,
     Query<'w, 's, &'static GlobalTransform, With<Avatar>>,
     Local<'s, crate::collide::ArmMemory>,
+    Res<'w, crate::collide::BodyShape>,
 );
 
 #[allow(clippy::too_many_arguments)]
@@ -912,7 +913,7 @@ fn pose_bones(
     // Collision: how much of the tracked lean and head turn the avatar can
     // take before its body, or what it wears (headphones), comes too close
     // to a prop. The rest is held back: it stops at the prop.
-    let (solids, body_points, avatar_places, mut arm_memory) = collision;
+    let (solids, body_points, avatar_places, mut arm_memory, body_shape) = collision;
     let (solids, body_points, arm_memory) = (&*solids, &*body_points, &mut *arm_memory);
     let share = body_points
         .root
@@ -947,7 +948,7 @@ fn pose_bones(
                 ]
             };
             let to_scene = |v: Vec3| place.transform_point(facing.inverse() * v);
-            Some(crate::collide::lean_share(&body_points.points, &rest, solids, to_scene, turns))
+            Some(crate::collide::lean_share(&body_points.points, &rest, solids, to_scene, turns, &mut arm_memory.seated))
         })
         .unwrap_or(1.0);
     let body = Quat::IDENTITY.slerp(body_wanted, share);
@@ -1174,7 +1175,7 @@ fn pose_bones(
     }
     // Arms kept out of props (see `collide`).
     if let Some(root) = body_points.root
-        && !solids.0.is_empty()
+        && (!solids.0.is_empty() || body_shape.sdf.is_some())
         && let (Ok(place), Ok(avatar)) = (avatar_places.get(root), avatars.get(root))
     {
         let facing = avatar.facing;
@@ -1188,13 +1189,13 @@ fn pose_bones(
         };
         let before = turns.clone();
         // (Not out of the chair it sits in.)
-        let sat_in = crate::collide::seated_in(&body_points.points, solids, |v| to_scene.transform_point3(v));
+        let sat_in = arm_memory.seated.clone();
         for (index, side) in SIDES.into_iter().enumerate() {
             let Some(arm) = crate::collide::Skeleton::of_arm(side, rest_of) else { continue };
             let rests = places.0[index].filter(|p| p.root == root).map(|p| p.prop);
             // A hand the camera moves, not resting on its prop.
             let free = hands.0[index].weight > 0.0 && (rests.is_none() || resting[index].amount < 0.5);
-            crate::collide::keep_arm_out(side, &arm, &mut turns, to_scene, solids, rests, &sat_in, free, arm_memory, dt);
+            crate::collide::keep_arm_out(side, &arm, &mut turns, to_scene, solids, rests, &sat_in, body_shape.sdf.as_deref(), free, arm_memory, dt);
         }
         for (entity, q) in &mut finals {
             if let Ok((_, b, _)) = bones.get(*entity)
