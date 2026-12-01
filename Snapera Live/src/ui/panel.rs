@@ -5574,6 +5574,25 @@ fn settings_section(ui: &mut Ui, l: &Look, settings: &mut Settings, state: &mut 
         }
     }
 
+    card(ui, l, "Collision", |_| {}, |ui| {
+        let choice = |ui: &mut Ui, on: &mut bool, name: &str, what: &str| {
+            ui.horizontal(|ui| {
+                toggle(ui, l, on);
+                ui.vertical(|ui| {
+                    ui.label(RichText::new(name).color(l.text));
+                    ui.add(egui::Label::new(RichText::new(what).color(l.text_faint).small()).wrap());
+                });
+            });
+            ui.add_space(4.0);
+        };
+        let c = &mut settings.collision;
+        choice(ui, &mut c.worn, "Worn props stop at props", "Headphones, hats and the like don't pass through your desk or monitor as you lean and turn. Barely limits your movement.");
+        choice(ui, &mut c.body, "Head and body stop at props", "The avatar itself stops too. With an avatar posed right up against its desk this takes away a lot of its movement.");
+        choice(ui, &mut c.arms, "Arms and hands avoid props", "Elbows swing round props, and a hand the camera moves is pushed out of them. Can move hands away from where yours are.");
+        choice(ui, &mut c.arms_body, "Arms avoid the avatar's body", "Elbows and forearms swing out of the avatar's own body. Best left off for very round avatars.");
+    });
+    ui.add_space(10.0);
+
     card(
         ui,
         l,

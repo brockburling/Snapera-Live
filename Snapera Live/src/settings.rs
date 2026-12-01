@@ -39,6 +39,8 @@ pub struct Settings {
     pub browse: crate::browse::BrowseSettings,
     /// Which features may go online.
     pub online: OnlineSettings,
+    /// What is kept from passing through what.
+    pub collision: CollisionSettings,
     /// What each other avatar had when it was last used (its scene, pose
     /// and placement), by avatar name. The avatar in use has its own in
     /// `props`, `scene`, `pose` and `avatar`.
@@ -1130,6 +1132,28 @@ fn load_own() -> Settings {
             }
         },
         Err(_) => Settings::starter(),
+    }
+}
+
+/// What collision does. Each part can be switched off on its own: an
+/// avatar posed right up against its desk moves more freely without the
+/// body part, and one with a very round body without the arms-and-body one.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
+#[serde(default)]
+pub struct CollisionSettings {
+    /// What the avatar wears (headphones, a hat) stops at props.
+    pub worn: bool,
+    /// The avatar's own head and body stop at props.
+    pub body: bool,
+    /// Arms and hands are kept out of props.
+    pub arms: bool,
+    /// Arms are kept out of the avatar's own body.
+    pub arms_body: bool,
+}
+
+impl Default for CollisionSettings {
+    fn default() -> Self {
+        Self { worn: true, body: false, arms: false, arms_body: false }
     }
 }
 

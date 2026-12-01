@@ -384,6 +384,9 @@ pub(crate) const TORSO: [BoneName; 5] =
 pub(crate) struct BodyPoints {
     pub root: Option<Entity>,
     pub points: Vec<(BoneName, Vec3)>,
+    /// How many of them (the first ones) are the avatar's own; the rest are
+    /// on what it wears.
+    pub own: usize,
     /// What they were measured from (to measure again on a change).
     made_from: u64,
 }
@@ -606,8 +609,9 @@ fn measure_body(
         return;
     }
     let mut all = avatar_points.2.clone();
+    let own = all.len();
     all.extend(worn_points);
-    *body = BodyPoints { root: Some(root), points: all, made_from: key };
+    *body = BodyPoints { root: Some(root), points: all, own, made_from: key };
 }
 
 
@@ -620,9 +624,9 @@ pub(crate) const CHAIN: [BoneName; 6] =
 /// How close (in the scene, metres) something may come to a prop's surface.
 pub(crate) const MARGIN: f32 = 0.012;
 
-/// Steps the way from the pose to the tracked lean is checked in (so a thin
-/// desk top isn't stepped over), and how finely the stop is then found.
-const PATH_STEPS: usize = 20;
+/// The straight pieces each point's way from the pose to the tracked lean is
+/// cut into, and how finely a stop on it is then found.
+const PATH_PIECES: usize = 40;
 const FINE_STEPS: usize = 10;
 
 /// Where each bone of `CHAIN` is and how it's turned, given each one's own
@@ -674,13 +678,13 @@ pub(crate) fn lean_share(
             })
             .collect()
     };
-    let (from, to) = (placed_at(0.0), placed_at(1.0));
+    let (from, to) = (&placed_at(0.0), &placed_at(1.0));
     // What the avatar sits in (a chair) or stands in: a prop a good part of
     // it is inside of in its pose. Left out altogether, so it can lean
     // about in it. (Taken up at 4% of its points, let go under 1.5%, so it
     // doesn't flick between the two.)
     for solid in &solids.0 {
-        let within = |reach: f32| points.iter().zip(&from).filter(|(_, at)| solid.distance(**at) < reach).count() as f32 / points.len() as f32;
+        let within = |reach: f32| points.iter().zip(from).filter(|(_, at)| solid.distance(**at) < reach).count() as f32 / points.len() as f32;
         let was = seated.contains(&solid.id);
         let now = if was { within(MARGIN + 0.03) >= 0.015 } else { within(MARGIN) >= 0.04 };
         if now && !was {
@@ -690,53 +694,81 @@ pub(crate) fn lean_share(
         }
     }
     seated.retain(|id| solids.0.iter().any(|s| s.id == *id));
-    // How far a point can go: its straight line from pose to full lean,
-    // plus the curve's bulge.
-    let travel = from.iter().zip(&to).map(|(a, b)| a.distance(*b)).fold(0.0, f32::max) * 1.6;
+    // Nothing near enough to reach, however the body moves: free, and
+    // little spent finding out.
+    let travel = from.iter().zip(to).map(|(a, b)| a.distance(*b)).fold(0.0, f32::max) * 1.6 + MARGIN;
+    let near = solids.0.iter().filter(|s| !seated.contains(&s.id)).any(|solid| from.iter().any(|at| solid.distance(*at) <= travel));
+    if !near {
+        return 1.0;
+    }
+    // Each point's way from the pose to the full lean, in short straight
+    // pieces.
+    let path: Vec<Vec<Vec3>> = (0..=PATH_PIECES).map(|g| placed_at(g as f32 / PATH_PIECES as f32)).collect();
+    // How far each point goes, and its longest piece.
+    let reach: Vec<(f32, f32)> = (0..points.len())
+        .map(|i| {
+            let pieces = path.windows(2).map(|w| w[0][i].distance(w[1][i]));
+            pieces.fold((0.0, 0.0), |(sum, most): (f32, f32), len| (sum + len, most.max(len)))
+        })
+        .collect();
     // The point-and-prop pairs to watch, each with how close it may come:
     // the margin, or where it already is in the pose if that's closer (a
     // belly against the desk), and then a little further in, the more the
     // deeper it starts. That changes smoothly with the pose, so the stop
     // doesn't jump about.
-    let mut pairs: Vec<(usize, usize, f32)> = Vec::new();
+    let mut pairs: Vec<(f32, usize, usize, f32)> = Vec::new();
     for (k, solid) in solids.0.iter().enumerate() {
         if seated.contains(&solid.id) {
             continue;
         }
         for (i, at) in from.iter().enumerate() {
             let d = solid.distance(*at);
-            if d <= travel + MARGIN {
+            if d <= reach[i].0 + MARGIN {
                 let give = ((MARGIN - d) * 4.0).clamp(0.0, 0.05);
-                pairs.push((i, k, d.min(MARGIN) - give - 1e-4));
+                pairs.push((d, i, k, d.min(MARGIN) - give - 1e-4));
             }
         }
     }
-    if pairs.is_empty() {
-        return 1.0;
-    }
-    let clear = |s: f32| {
-        let at = placed_at(s);
-        pairs.iter().all(|(i, k, least)| solids.0[*k].distance(at[*i]) >= *least)
+    // Nearest first: they're the likeliest to stop it early.
+    pairs.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let at = |i: usize, s: f32| {
+        let x = (s.clamp(0.0, 1.0) * PATH_PIECES as f32).min(PATH_PIECES as f32 - 1e-4);
+        let g = x as usize;
+        path[g][i].lerp(path[g + 1][i], x - g as f32)
     };
-    let mut good = 0.0;
-    for k in 1..=PATH_STEPS {
-        let s = k as f32 / PATH_STEPS as f32;
-        if clear(s) {
-            good = s;
+    // Each pair is walked along its way, never further at a time than the
+    // room it has left, so nothing thin is stepped over (stepping over a
+    // monitor's edge one frame and not the next made the avatar snap back
+    // and forth). The earliest stop of them all is the share that fits.
+    let mut best = 1.0_f32;
+    for (_, i, k, least) in pairs {
+        let fastest = reach[i].1 * PATH_PIECES as f32;
+        if fastest <= 1e-9 {
             continue;
         }
-        let mut bad = s;
-        for _ in 0..FINE_STEPS {
-            let mid = (good + bad) * 0.5;
-            if clear(mid) {
-                good = mid;
-            } else {
-                bad = mid;
+        let solid = &solids.0[k];
+        let (mut s, mut safe) = (0.0_f32, 0.0_f32);
+        while s < best {
+            let d = solid.distance(at(i, s));
+            if d < least {
+                // Stopped between `safe` and `s`: found finely.
+                let (mut good, mut bad) = (safe, s);
+                for _ in 0..FINE_STEPS {
+                    let mid = (good + bad) * 0.5;
+                    if solid.distance(at(i, mid)) >= least {
+                        good = mid;
+                    } else {
+                        bad = mid;
+                    }
+                }
+                best = best.min(good);
+                break;
             }
+            safe = s;
+            s += ((d - least) / fastest).max(1.0 / 512.0);
         }
-        return good;
     }
-    1.0
+    best
 }
 
 
@@ -820,10 +852,33 @@ pub(crate) struct ArmMemory {
     /// The props the avatar sits in (see `lean_share`): neither its body
     /// nor its arms are kept out of those.
     pub seated: Vec<u64>,
+    /// The share of the lean shown last frame (see `ease_lean`).
+    lean: Option<f32>,
 }
 
-/// How quickly an elbow swings round (per second, as a share of the rest).
-const SWING_RATE: f32 = 12.0;
+impl ArmMemory {
+    /// The share of the tracked lean to show, from the share that fits
+    /// now: given up quickly when a prop is in the way, taken back gently
+    /// once clear, so coming off a prop glides instead of snapping and the
+    /// stop doesn't shake with the tracking.
+    pub(crate) fn ease_lean(&mut self, fits: f32, dt: f32) -> f32 {
+        let was = self.lean.unwrap_or(fits);
+        let rate = if fits < was { LEAN_STOP } else { LEAN_FREE };
+        let now = was + (fits - was) * (1.0 - (-rate * dt).exp());
+        self.lean = Some(now);
+        now
+    }
+}
+
+/// How quickly an elbow swings round a prop and back (per second, as a
+/// share of what's left), and how much further than needed it goes.
+const SWING_OUT: f32 = 45.0;
+const SWING_BACK: f32 = 5.0;
+const SWING_SPARE: f32 = 0.06;
+
+/// How quickly the lean gives way to a prop, and comes back once clear.
+const LEAN_STOP: f32 = 35.0;
+const LEAN_FREE: f32 = 5.0;
 
 /// Keeps an arm out of the props: a hand the camera moves (`free`) is
 /// pushed out of them, fingers and all; then an elbow that would go through
@@ -945,14 +1000,18 @@ pub(crate) fn keep_arm_out(
             memory.way[index] = good.signum();
         }
     }
-    // Round at once when it needs the room (eased, a fast arm got to the
-    // desk before its elbow had swung clear, and clipped); eased only on
-    // the way back.
+    // Quickly round when it needs the room (too slowly, a fast arm gets to
+    // the desk before its elbow has swung clear), a little further than
+    // needed, and gently back; in between it stays put, so the edge of
+    // "needed" shifting a little from frame to frame doesn't shake it.
     let swing = &mut memory.swing[index];
-    if aim != 0.0 && (aim.signum() != swing.signum() || aim.abs() > swing.abs()) {
-        *swing = aim;
-    } else {
-        *swing += (aim - *swing) * (1.0 - (-SWING_RATE * dt).exp());
+    let wanted = if aim == 0.0 { 0.0 } else { aim + SWING_SPARE * aim.signum() };
+    let short = aim != 0.0 && (aim.signum() != swing.signum() || aim.abs() > swing.abs());
+    let over = wanted == 0.0 || swing.signum() != wanted.signum() || swing.abs() > wanted.abs() + SWING_SPARE;
+    if short {
+        *swing += (wanted - *swing) * (1.0 - (-SWING_OUT * dt).exp());
+    } else if over {
+        *swing += (wanted - *swing) * (1.0 - (-SWING_BACK * dt).exp());
     }
     if swing.abs() < 1e-4 {
         *swing = 0.0;
@@ -1130,11 +1189,19 @@ mod tests {
             radius,
             sdf: Arc::new(block),
         }]);
-        // Clear of it in the very first frame (a fast arm mustn't clip).
+        // Clear of it within a few frames (a fast arm mustn't clip), and
+        // without jumping there in one.
+        let mut quick = ArmMemory::default();
         let mut first = turns.clone();
-        keep_arm_out(Side::Left, &sk, &mut first, Affine3A::IDENTITY, &solids, None, &[], None, false, &mut ArmMemory::default(), 0.016);
+        keep_arm_out(Side::Left, &sk, &mut first, Affine3A::IDENTITY, &solids, None, &[], None, false, &mut quick, 0.016);
+        let one = sk.carry(|n| first.get(&n).copied().unwrap_or(Quat::IDENTITY))[l].0;
+        for _ in 0..5 {
+            first = turns.clone();
+            keep_arm_out(Side::Left, &sk, &mut first, Affine3A::IDENTITY, &solids, None, &[], None, false, &mut quick, 0.016);
+        }
         let at_once = sk.carry(|n| first.get(&n).copied().unwrap_or(Quat::IDENTITY));
         assert!(solids.0[0].distance(at_once[l].0) > 0.0, "{}", at_once[l].0);
+        assert!(one.distance(elbow) > 0.01 && one.distance(at_once[l].0) > 0.005, "one frame: {one}");
         for _ in 0..120 {
             let mut now = turns.clone();
             keep_arm_out(Side::Left, &sk, &mut now, Affine3A::IDENTITY, &solids, None, &[], None, false, &mut memory, 0.016);
@@ -1222,12 +1289,65 @@ mod tests {
         assert!(body.distance(before[l].0) < 0.0, "the elbow starts in the body: {}", before[l].0);
         let mut memory = ArmMemory::default();
         let mut now = turns.clone();
-        for _ in 0..3 {
+        for _ in 0..8 {
             now = turns.clone();
             keep_arm_out(Side::Left, &sk, &mut now, Affine3A::IDENTITY, &Solids::default(), None, &[], Some(&body), false, &mut memory, 0.016);
         }
         let after = sk.carry(|n| now.get(&n).copied().unwrap_or(Quat::IDENTITY));
         assert!(body.distance(after[l].0) > 0.0, "{}", after[l].0);
         assert!(after[h].0.distance(before[h].0) < 1e-3);
+    }
+
+    #[test]
+    fn the_lean_comes_back_gently() {
+        let mut memory = ArmMemory::default();
+        assert_eq!(memory.ease_lean(1.0, 0.016), 1.0);
+        // A prop in the way: nearly all given up within a few frames.
+        let mut shown = 1.0;
+        for _ in 0..6 {
+            shown = memory.ease_lean(0.3, 0.016);
+        }
+        assert!(shown < 0.34, "{shown}");
+        // Clear again: back over about half a second, not at once.
+        let first = memory.ease_lean(1.0, 0.016);
+        assert!(first < 0.4, "{first}");
+        for _ in 0..40 {
+            shown = memory.ease_lean(1.0, 0.016);
+        }
+        assert!(shown > 0.95, "{shown}");
+    }
+
+    #[test]
+    fn nothing_thin_is_stepped_over() {
+        // A thin panel (a monitor's edge) in the way of a wide head turn:
+        // the stop is before it for every turn asked that reaches it, never
+        // beyond it, and moves smoothly with the turn asked.
+        let panel = Sdf::build(&cube(Vec3::new(0.25, 0.6, 0.0), Vec3::new(0.004, 0.15, 0.4))).unwrap();
+        let (center, radius) = panel.reach();
+        let solids = Solids(vec![Solid { id: 1, to_local: Affine3A::IDENTITY, scale: 1.0, center, radius, sdf: Arc::new(panel) }]);
+        let rest = [Some(Vec3::ZERO), Some(Vec3::Y * 0.1), None, None, None, Some(Vec3::Y * 0.5)];
+        // A point out in front of the head (a headphone cup, say).
+        let points = vec![(BoneName::Head, Vec3::new(0.0, 0.6, 0.3))];
+        let turn = |asked: f32| {
+            move |s: f32| {
+                let mut t = [Quat::IDENTITY; 6];
+                t[5] = Quat::from_rotation_y(asked * s);
+                t
+            }
+        };
+        let mut last: Option<f32> = None;
+        for step in 0..=60 {
+            let asked = 0.6 + step as f32 * 0.03;
+            let shown = asked * lean_share(&points, &rest, &solids, |v| v, turn(asked), &mut Vec::new());
+            // The point's place for the turn shown: short of the panel.
+            let at = Quat::from_rotation_y(shown) * Vec3::new(0.0, 0.1, 0.3);
+            assert!(at.x < 0.24, "asked {asked}: through the panel at {at}");
+            if let Some(l) = last {
+                assert!((shown - l).abs() < 0.035, "asked {asked}: {l} → {shown}");
+            }
+            last = Some(shown);
+        }
+        // (It does reach it: the turn is held well short of what's asked.)
+        assert!(last.unwrap() < 1.0, "{last:?}");
     }
 }

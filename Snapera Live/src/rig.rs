@@ -948,9 +948,19 @@ fn pose_bones(
                 ]
             };
             let to_scene = |v: Vec3| place.transform_point(facing.inverse() * v);
-            Some(crate::collide::lean_share(&body_points.points, &rest, solids, to_scene, turns, &mut arm_memory.seated))
+            // (Which points: the avatar's own, what it wears, or both.)
+            let does = settings.collision;
+            let own = body_points.own.min(body_points.points.len());
+            let watched = match (does.body, does.worn) {
+                (true, true) => &body_points.points[..],
+                (true, false) => &body_points.points[..own],
+                (false, true) => &body_points.points[own..],
+                (false, false) => &[],
+            };
+            Some(crate::collide::lean_share(watched, &rest, solids, to_scene, turns, &mut arm_memory.seated))
         })
         .unwrap_or(1.0);
+    let share = arm_memory.ease_lean(share, time.delta_secs());
     let body = Quat::IDENTITY.slerp(body_wanted, share);
     let tracked_above = |name: BoneName| match name {
         BoneName::Spine => body,
@@ -1174,8 +1184,11 @@ fn pose_bones(
         finals.push((entity, q));
     }
     // Arms kept out of props (see `collide`).
+    let no_props = crate::collide::Solids::default();
+    let arm_solids = if settings.collision.arms { solids } else { &no_props };
+    let arm_body = body_shape.sdf.as_deref().filter(|_| settings.collision.arms_body);
     if let Some(root) = body_points.root
-        && (!solids.0.is_empty() || body_shape.sdf.is_some())
+        && (!arm_solids.0.is_empty() || arm_body.is_some())
         && let (Ok(place), Ok(avatar)) = (avatar_places.get(root), avatars.get(root))
     {
         let facing = avatar.facing;
@@ -1195,7 +1208,7 @@ fn pose_bones(
             let rests = places.0[index].filter(|p| p.root == root).map(|p| p.prop);
             // A hand the camera moves, not resting on its prop.
             let free = hands.0[index].weight > 0.0 && (rests.is_none() || resting[index].amount < 0.5);
-            crate::collide::keep_arm_out(side, &arm, &mut turns, to_scene, solids, rests, &sat_in, body_shape.sdf.as_deref(), free, arm_memory, dt);
+            crate::collide::keep_arm_out(side, &arm, &mut turns, to_scene, arm_solids, rests, &sat_in, arm_body, free, arm_memory, dt);
         }
         for (entity, q) in &mut finals {
             if let Ok((_, b, _)) = bones.get(*entity)

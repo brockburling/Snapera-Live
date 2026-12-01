@@ -6307,12 +6307,14 @@ dependencies = [
 
 [[package]]
 name = "snapera-create"
-version = "0.17.0"
+version = "0.21.0"
 dependencies = [
+ "base64 0.22.1",
  "bevy",
  "bevy_egui",
  "egui",
  "image",
+ "rfd",
  "serde",
  "serde_json",
  "sha2",
@@ -6327,7 +6329,7 @@ dependencies = [
 
 [[package]]
 name = "snapera-live"
-version = "1.2.2"
+version = "1.2.4"
 dependencies = [
  "ash",
  "bevy",

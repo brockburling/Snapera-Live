@@ -8,6 +8,32 @@ Until 0.10.0 Snapera was one app, with Create inside it; those entries are
 kept below. Create's own changes since then are in
 `../Snapera Create/CHANGELOG.md`.
 
+## 1.2.4
+
+- Collision gave up far too much free movement: an avatar sitting close to
+  its desk had its body counted as "about to hit the desk" nearly all the
+  time (in the test scene 58% of a lean was being held back), and arms were
+  pushed about by the chair around them. Collision is now four switches in
+  Settings, and only the gentle one is on to start with:
+  - Worn props stop at props (on): headphones and hats don't go through
+    the desk or monitor.
+  - Head and body stop at props (off).
+  - Arms and hands avoid props (off).
+  - Arms avoid the avatar's body (off).
+
+## 1.2.3
+
+- Collision, smoother:
+  - Fixed the snapping: leaning or turning far toward something thin (a
+    monitor's edge), the avatar could go through it one frame and be
+    thrown back upright the next. The way there is now walked without
+    stepping over anything, so it stops at the prop and stays.
+  - Coming off a prop glides back over about half a second instead of
+    jumping, and an elbow swings round quickly but no longer in one frame,
+    with a little slack so it doesn't shake at the edge.
+- A selected prop's arrows and circles stay inside the preview when the
+  prop itself is at or past its edge.
+
 ## 1.2.2
 
 - Sitting in a chair: the avatar leans about freely again. A prop it sits

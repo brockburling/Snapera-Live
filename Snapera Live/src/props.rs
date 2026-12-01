@@ -372,6 +372,17 @@ fn prop_gizmo(
                 })
                 .collect();
         }
+        // Kept in view: with the prop at or past the edge of the picture,
+        // its handles stay just inside it (and still move the prop).
+        let reach = [0.19 * size.y / size.x.max(1.0), 0.19];
+        let kept = [origin[0].clamp(reach[0], 1.0 - reach[0]), origin[1].clamp(reach[1], 1.0 - reach[1])];
+        let shift = [kept[0] - origin[0], kept[1] - origin[1]];
+        if shift != [0.0, 0.0] {
+            let moved = |p: &mut [f32; 2]| *p = [p[0] + shift[0], p[1] + shift[1]];
+            moved(&mut out.origin);
+            out.tips.iter_mut().for_each(moved);
+            out.rings.iter_mut().flatten().for_each(moved);
+        }
         if request.attaching {
             for bone in ATTACH_BONES {
                 if let Some(at) = bones.by_name.get(bone).and_then(|e| globals.get(*e).ok()).and_then(|g| project(g.translation())) {
