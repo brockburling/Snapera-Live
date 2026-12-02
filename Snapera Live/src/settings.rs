@@ -41,6 +41,8 @@ pub struct Settings {
     pub online: OnlineSettings,
     /// What is kept from passing through what.
     pub collision: CollisionSettings,
+    /// Where the window was (see `placement`).
+    pub window: WindowPlace,
     /// What each other avatar had when it was last used (its scene, pose
     /// and placement), by avatar name. The avatar in use has its own in
     /// `props`, `scene`, `pose` and `avatar`.
@@ -556,6 +558,10 @@ pub enum Upscaler {
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
 #[serde(default)]
 pub struct OutputSettings {
+    /// Raw camera: the output shows the webcam's own picture, not the
+    /// avatar. Not saved: the app always starts with the avatar.
+    #[serde(skip)]
+    pub raw_camera: bool,
     /// Resolution the avatar is rendered at, independent of the window size.
     pub width: u32,
     pub height: u32,
@@ -631,6 +637,7 @@ impl Default for OutputSettings {
             remind_camera_install: true,
             dlss_help_seen: false,
             controls_button: [0.02, 0.95],
+            raw_camera: false,
         }
     }
 }
@@ -1155,6 +1162,19 @@ impl Default for CollisionSettings {
     fn default() -> Self {
         Self { worn: true, body: false, arms: false, arms_body: false }
     }
+}
+
+/// The window's place and size on the desktop, in pixels (`placement`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WindowPlace {
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+    pub maximized: bool,
+    /// Whether a place has been saved at all (not before the first run).
+    pub known: bool,
 }
 
 /// Which features may use the internet. With one off, Snapera makes no

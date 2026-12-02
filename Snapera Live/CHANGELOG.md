@@ -8,6 +8,113 @@ Until 0.10.0 Snapera was one app, with Create inside it; those entries are
 kept below. Create's own changes since then are in
 `../Snapera Create/CHANGELOG.md`.
 
+## 1.4.0
+
+- First-launch setup: a full-window, one-question-a-page setup in place of
+  the small welcome card. Camera (with its picture), microphone (with a
+  level bar), where the avatar goes (Spout, Snapera Camera or the output
+  window, each with what's good and less good about it; Spout is the
+  recommended one for OBS), the look, what may go online, and the avatar to
+  start with, ending with where things are. Every choice is an ordinary
+  setting, "Skip setup" keeps what's chosen so far, and Settings has "Run
+  setup again".
+- The window's size and place are remembered, with the monitor it was on
+  and whether it was maximized. If that monitor is gone it opens in the
+  middle of the main one.
+- Sketchfab sign-in works: Snapera has its own Sketchfab app now, so
+  Browse can download Sketchfab's free models once you've signed in there
+  (Sketchfab only gives downloads to signed-in people).
+- Raw camera at the top is a switch now, and the avatar and its scene
+  aren't drawn at all while it's on.
+
+## 1.3.1
+
+- "Add avatar" and "Add prop" take the .zip a model was downloaded in: it's
+  unpacked (a zip inside it too, as Sketchfab wraps originals), the model
+  in it is found (.vrm, .glb, .gltf or .fbx) with its textures, and the
+  unpacked files are cleared away afterwards. A .rar or .7z inside says so.
+- Rigged FBX characters now tested with a real one. Fixed on the way:
+  face shapes named like "talk (a)" and "talk (o)" are the mouth, and a
+  lone "wink" is the blink; legs named "hip_L"/"knee_L" are found;
+  fingers counted from 0 ("index_0") are read right.
+- A converted character taller than 2.6 m (was 4 m) is brought to 1.5 m.
+
+## 1.3.0
+
+- FBX files can be added. "Add prop" takes a .fbx and keeps it as a .glb
+  (meshes, base colors and their textures: the ones inside the file, or
+  the picture files beside it). "Add avatar" takes a rigged .fbx and makes
+  it into a VRM like a .glb: bones, skin weights and face shapes with
+  their names. Read with the ufbx library (C code, built with the app).
+  Not carried over: animations, and textures other than the base color.
+  Tested with a model that has no skeleton; a rigged FBX hasn't been
+  through it yet.
+- A prop that can't be added says why in the library, not only in the log.
+
+## 1.2.9
+
+- Characters built with their arms down (most Sketchfab ones) had them
+  folded behind the back once made into an avatar: the app lowers arms
+  from straight out to the sides, and theirs were already down. Arms and
+  legs are now put straight (a T-pose) when a .glb or .gltf character is
+  made into a VRM. Characters added before this need adding again.
+
+## 1.2.8
+
+- "Raw camera" button at the top: the output shows your webcam's own
+  picture instead of the avatar (on the Snapera Camera, the OBS window and
+  Spout alike), filling the frame. Click again for the avatar. It's always
+  off when the app starts.
+- Browse, Avatars: Sketchfab was asked for rigged models in a way it
+  ignores, so characters with no skeleton were listed too. It's now asked
+  for models tagged "rigged". (That's the maker's own tag: a few without a
+  usable skeleton can still slip through, and they say so when added.)
+- "Add avatar" also takes a .gltf file with its files beside it (what
+  Sketchfab's "glTF" download unpacks to: pick the scene.gltf in the
+  folder). It's packed into one file and made into a VRM like a .glb.
+- Character Creator characters ("CC_Base_L_Upperarm") are recognized, and
+  their toes aren't mistaken for fingers.
+- Browse loads more results by itself as you scroll toward the end of the
+  list; no more clicking "Show more" each time (the button stays for when
+  a site has trouble).
+- Characters whose meshes sit under a scaled node (Sketchfab's centimeter
+  characters) loaded but were invisible. Skinned meshes are now always
+  drawn.
+- Face shapes that can't be told apart by name are left out when a
+  character is made into a VRM (a detailed one can carry hundreds).
+- A .glb that's really a zip, or a text glTF, says so instead of "not a
+  binary glTF".
+
+## 1.2.7
+
+- Browse starts on "Free", so everything shown can be downloaded here.
+  Before, it started on "Any", which also listed Sketchfab models that are
+  only for sale (no download button on their page). Pick "Any" or "Paid"
+  to see those.
+- Rigged characters downloaded from Sketchfab whose bones Sketchfab had
+  numbered ("Base_LeftArm_031") weren't recognized ("its skeleton isn't one
+  Snapera recognizes"). They are now.
+
+## 1.2.6
+
+- Browse: "From" is now a list of sites to tick. Untick one to leave it out
+  of every search (no Sketchfab, say), or click "only" beside one to search
+  just that site. What's left out is remembered.
+- Removing an avatar or prop from the library also removes the credit note
+  Browse saved beside it (both go to the Recycle Bin).
+
+## 1.2.5
+
+- Hands shook and reached toward the camera when they shouldn't: how far a
+  hand is from the camera was judged from one bone of the hand, which
+  changed a lot from frame to frame (in a test recording it jumped between
+  0.57 and 1.06 in two frames, where 1 is level with the face). It's now
+  judged from all 21 joints, about twice as steady, and the avatar's hand
+  follows it toward and away from the camera more gently than it follows
+  across and up and down.
+- Because hands now read a little nearer the camera than before, run
+  Tracking > Hand tracking > Calibrate once more.
+
 ## 1.2.4
 
 - Collision gave up far too much free movement: an avatar sitting close to

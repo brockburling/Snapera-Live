@@ -27,7 +27,22 @@ impl Plugin for AvatarPlugin {
         app.add_plugins(VrmPlugins)
             .add_plugins(HierarchyPropagatePlugin::<RenderLayers>::new(PostUpdate))
             .init_resource::<CurrentAvatar>()
-            .add_systems(Update, (flip_key, sync_output, place_avatar).chain());
+            .add_systems(Update, (flip_key, sync_output, place_avatar).chain())
+            .add_systems(Update, always_draw_skinned);
+    }
+}
+
+/// Meshes moved by a skeleton are always drawn. Whether a mesh is in view
+/// is judged from where its own node is, but a skinned mesh is drawn where
+/// its bones are: a character whose mesh nodes sit under a scaled node
+/// (Sketchfab's centimeter characters) was judged to be a speck on the
+/// floor, out of view, and never drawn at all.
+fn always_draw_skinned(
+    mut commands: Commands,
+    added: Query<Entity, (Added<bevy::mesh::skinning::SkinnedMesh>, Without<bevy::camera::visibility::NoFrustumCulling>)>,
+) {
+    for entity in &added {
+        commands.entity(entity).insert(bevy::camera::visibility::NoFrustumCulling);
     }
 }
 
@@ -344,7 +359,7 @@ mod tests {
 
     #[test]
     fn systems_have_no_conflicts() {
-        crate::system_check::assert_valid((flip_key, sync_output, place_avatar));
+        crate::system_check::assert_valid((flip_key, sync_output, place_avatar, always_draw_skinned));
     }
 
     #[test]

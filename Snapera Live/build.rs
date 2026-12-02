@@ -42,7 +42,8 @@ fn place_dlss_library() {
 /// lines; the README's building section lists them), or the same names set in the
 /// environment. Missing ones build as empty: those sites then can't be
 /// signed in to or searched.
-const SECRETS: [&str; 3] = ["SNAPERA_POLY_PIZZA_KEY", "SNAPERA_VROID_CLIENT_SECRET", "SNAPERA_YOUTUBE_CLIENT_SECRET"];
+const SECRETS: [&str; 4] =
+    ["SNAPERA_POLY_PIZZA_KEY", "SNAPERA_VROID_CLIENT_SECRET", "SNAPERA_YOUTUBE_CLIENT_SECRET", "SNAPERA_SKETCHFAB_CLIENT_SECRET"];
 
 fn pass_secrets() {
     let file = std::path::Path::new("../secrets.env");

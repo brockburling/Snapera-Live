@@ -64,6 +64,10 @@ pub struct Dialogs {
 /// Avatars that can be added: VRM, and rigged glTF characters (made into
 /// VRM on the way in, see `glb_avatar`).
 const AVATAR_EXT: [&str; 2] = ["vrm", "glb"];
+/// What "Add avatar" takes: also a `.gltf` with its files beside it.
+const ADD_AVATAR_EXT: [&str; 5] = ["vrm", "glb", "gltf", "fbx", "zip"];
+/// What "Add prop" takes: also FBX, made into a .glb on the way in.
+const ADD_PROP_EXT: [&str; 5] = ["glb", "gltf", "vrm", "fbx", "zip"];
 /// Avatars in the library: also those downloaded from VRoid Hub, which are
 /// kept locked (see `locked`).
 const LIBRARY_AVATAR_EXT: [&str; 2] = ["vrm", crate::locked::EXT];
@@ -356,8 +360,8 @@ impl Dialogs {
         let this = self.clone();
         std::thread::spawn(move || {
             let (title, name, exts): (&str, &str, &[&str]) = match kind {
-                Kind::Avatar => ("Add an avatar", "VRM avatar or rigged character", &AVATAR_EXT),
-                Kind::Prop => ("Add a prop", "3D model", &PROP_EXT),
+                Kind::Avatar => ("Add an avatar", "VRM avatar or rigged character", &ADD_AVATAR_EXT),
+                Kind::Prop => ("Add a prop", "3D model", &ADD_PROP_EXT),
             };
             let picked = rfd::FileDialog::new()
                 .set_title(title)
@@ -406,6 +410,15 @@ pub fn import(kind: Kind, source: &Path) -> std::io::Result<String> {
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .ok_or_else(|| std::io::Error::other("no file name"))?;
+
+    // FBX: made into a .glb (textures and all), which is what's kept.
+    if has_ext(source, &["fbx"]) {
+        let glb = crate::fbx_model::fbx_to_glb(source).map_err(std::io::Error::other)?;
+        let stem = source.file_stem().map_or_else(|| "model".to_owned(), |s| s.to_string_lossy().into_owned());
+        let name = free_name(&dir, &format!("{stem}.glb"));
+        std::fs::write(dir.join(&name), glb)?;
+        return Ok(format!("{prefix}{name}"));
+    }
 
     if has_ext(source, &["gltf"]) {
         let stem = source
@@ -457,7 +470,27 @@ fn finish_dialogs(
     };
     let mut notice = None;
     for (kind, path) in picked {
-        if kind == Kind::Avatar && has_ext(&path, &["glb"]) {
+        // A zip as it was downloaded: unpacked to a folder of its own (taken
+        // away again below), and the model inside is what's added.
+        let mut unpacked = None;
+        let path = if has_ext(&path, &["zip"]) {
+            match unpack(&path) {
+                Ok((folder, model)) => {
+                    info!("Unpacked {}: adding {}", path.display(), model.display());
+                    unpacked = Some(folder);
+                    model
+                }
+                Err(why) => {
+                    warn!("Could not add {}: {why}", path.display());
+                    notice = Some((false, format!("Couldn't use that zip: {why}.")));
+                    continue;
+                }
+            }
+        } else {
+            path
+        };
+        let _tidy = Tidy(unpacked);
+        if kind == Kind::Avatar && has_ext(&path, &["glb", "gltf", "fbx"]) {
             match import_character(&path) {
                 Ok((file, made)) => {
                     info!("Added {file} (made into a VRM: {made:?})");
@@ -482,17 +515,140 @@ fn finish_dialogs(
                     }
                 }
             }
-            Err(err) => warn!("Could not add {}: {err}", path.display()),
+            Err(err) => {
+                warn!("Could not add {}: {err}", path.display());
+                notice = Some((false, format!("Couldn't add that file: {err}.")));
+            }
         }
     }
     *library = scan();
     library.notice = notice;
 }
 
+/// Takes an unpacked zip's folder away again when the adding is done.
+struct Tidy(Option<PathBuf>);
+
+impl Drop for Tidy {
+    fn drop(&mut self) {
+        if let Some(folder) = self.0.take() {
+            let _ = std::fs::remove_dir_all(folder);
+        }
+    }
+}
+
+/// The most a zip may unpack to, and the most files in it.
+const ZIP_MOST_BYTES: u64 = 4 << 30;
+const ZIP_MOST_FILES: usize = 5000;
+
+/// Unpacks a downloaded zip into a new folder among the temporary files and
+/// finds the model in it: a .vrm before a .glb before a .gltf before a
+/// .fbx, the biggest of its kind. Sites wrap things differently (Sketchfab
+/// puts the original in a zip inside the zip), so a zip inside is unpacked
+/// too. Returns the folder (to take away afterwards) and the model's file.
+pub(crate) fn unpack(zip: &Path) -> Result<(PathBuf, PathBuf), String> {
+    static COUNT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let n = COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let folder = std::env::temp_dir().join(format!("snapera-unzip-{}-{n}", std::process::id()));
+    let stem = zip.file_stem().map_or_else(|| "model".to_owned(), |s| s.to_string_lossy().into_owned());
+    let into = folder.join(stem);
+    let result = (|| {
+        let mut left = ZIP_MOST_BYTES;
+        unpack_into(zip, &into, &mut left)?;
+        // Zips inside (one level: no zip bombs).
+        for inner in files_under(&into).into_iter().filter(|f| has_ext(f, &["zip"])) {
+            let beside = inner.with_extension("");
+            unpack_into(&inner, &beside, &mut left)?;
+        }
+        let files = files_under(&into);
+        for kind in ["vrm", "glb", "gltf", "fbx"] {
+            let best = files.iter().filter(|f| has_ext(f, &[kind])).max_by_key(|f| std::fs::metadata(f).map_or(0, |m| m.len()));
+            if let Some(best) = best {
+                return Ok(best.clone());
+            }
+        }
+        if files.iter().any(|f| has_ext(f, &["rar", "7z"])) {
+            return Err("the model inside is in a .rar or .7z archive, which Snapera can't open: unpack that one yourself and add the model file".to_owned());
+        }
+        Err("there's no model in it Snapera can use (.vrm, .glb, .gltf or .fbx)".to_owned())
+    })();
+    match result {
+        Ok(model) => Ok((folder, model)),
+        Err(why) => {
+            let _ = std::fs::remove_dir_all(&folder);
+            Err(why)
+        }
+    }
+}
+
+fn files_under(folder: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut todo = vec![folder.to_path_buf()];
+    while let Some(dir) = todo.pop() {
+        for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                todo.push(path);
+            } else {
+                out.push(path);
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+fn unpack_into(zip: &Path, into: &Path, left: &mut u64) -> Result<(), String> {
+    let file = std::fs::File::open(zip).map_err(|e| e.to_string())?;
+    let mut archive = zip::ZipArchive::new(std::io::BufReader::new(file)).map_err(|e| format!("it can't be read as a zip ({e})"))?;
+    if archive.len() > ZIP_MOST_FILES {
+        return Err("it has too many files in it".into());
+    }
+    for i in 0..archive.len() {
+        let mut entry = archive.by_index(i).map_err(|e| format!("it can't be read as a zip ({e})"))?;
+        // (Only names that stay inside the folder.)
+        let Some(name) = entry.enclosed_name() else { continue };
+        let to = into.join(name);
+        if entry.is_dir() {
+            continue;
+        }
+        if entry.size() > *left {
+            return Err("it unpacks to more than 4 GB".into());
+        }
+        if let Some(parent) = to.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        let mut out = std::fs::File::create(&to).map_err(|e| e.to_string())?;
+        // (The size a zip states can be a lie: count what's written.)
+        let written = std::io::copy(&mut std::io::Read::take(&mut entry, *left + 1), &mut out).map_err(|e| e.to_string())?;
+        if written > *left {
+            return Err("it unpacks to more than 4 GB".into());
+        }
+        *left -= written;
+    }
+    Ok(())
+}
+
 /// A rigged .glb character, made into a VRM in the avatars folder.
 pub fn import_character(source: &Path) -> Result<(String, crate::glb_avatar::Made), String> {
-    let bytes = std::fs::read(source).map_err(|e| e.to_string())?;
-    let stem = source.file_stem().map_or_else(|| "Character".to_owned(), |s| s.to_string_lossy().into_owned());
+    let gltf = has_ext(source, &["gltf"]);
+    let fbx = has_ext(source, &["fbx"]);
+    let bytes = if gltf {
+        crate::glb_avatar::gltf_to_glb(source)?
+    } else if fbx {
+        crate::fbx_model::fbx_to_glb(source)?
+    } else {
+        std::fs::read(source).map_err(|e| e.to_string())?
+    };
+    // (Sketchfab's are all called "scene.gltf": the folder has the name.)
+    let named = if gltf && source.file_stem().is_some_and(|s| s.eq_ignore_ascii_case("scene")) { source.parent().unwrap_or(source) } else { source };
+    let stem = named.file_stem().map_or_else(|| "Character".to_owned(), |s| s.to_string_lossy().into_owned());
+    // A .glb that's really something else: say what, not just "not glTF".
+    if !gltf && !fbx && bytes.starts_with(b"PK") {
+        return Err("it's a zip archive: unpack it first, then add the .glb or .gltf file inside".into());
+    }
+    if !gltf && !fbx && bytes.first() == Some(&b'{') {
+        return Err("it's a text glTF saved with the wrong ending: rename it to .gltf and keep it with the files it came with".into());
+    }
     save_character(&bytes, &stem, "")
 }
 
@@ -519,14 +675,28 @@ pub fn made_note(made: &crate::glb_avatar::Made) -> String {
     format!("Made it into a VRM avatar: {} bones, {face}.{legs}", made.bones)
 }
 
-/// Moves a library file (path inside `assets`) to the Recycle Bin.
+/// Moves a library file (path inside `assets`) to the Recycle Bin, and the
+/// credit note Browse saved beside it (`<file>.credit.txt`), if it has one.
 pub fn remove(file: &str) -> Result<(), String> {
     // Only files inside the library, never anything outside it.
     if file.contains("..") || Path::new(file).is_absolute() {
         return Err("not a library file".into());
     }
     let path = assets_dir().join(file);
-    trash::delete(&path).map_err(|err| err.to_string())
+    trash::delete(&path).map_err(|err| err.to_string())?;
+    if let Some(credit) = credit_beside(&path)
+        && let Err(err) = trash::delete(&credit)
+    {
+        warn!("Could not remove {}: {err}", credit.display());
+    }
+    Ok(())
+}
+
+/// The credit note saved beside a downloaded file, if there is one.
+fn credit_beside(path: &Path) -> Option<PathBuf> {
+    let name = path.file_name()?.to_str()?;
+    let credit = path.with_file_name(format!("{name}.credit.txt"));
+    credit.is_file().then_some(credit)
 }
 
 /// Opens the library folder (Documents\Snapera) in the system file manager.
@@ -553,6 +723,17 @@ mod tests {
     #[test]
     fn systems_have_no_conflicts() {
         crate::system_check::assert_valid((finish_dialogs, adopt_earlier_scenes));
+    }
+
+    #[test]
+    fn finds_the_credit_note_beside_a_file() {
+        let dir = std::env::temp_dir().join(format!("snapera-credit-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (avatar, other) = (dir.join("Hero.vrm"), dir.join("Other.vrm"));
+        std::fs::write(dir.join("Hero.vrm.credit.txt"), "By: someone").unwrap();
+        assert_eq!(credit_beside(&avatar), Some(dir.join("Hero.vrm.credit.txt")));
+        assert_eq!(credit_beside(&other), None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

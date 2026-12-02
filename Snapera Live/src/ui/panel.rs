@@ -479,6 +479,10 @@ impl NewSceneDraft {
 #[derive(Default)]
 pub struct PanelState {
     pub section: Section,
+    /// The setup's page, while it's shown (first launch, or run again).
+    pub wizard: Option<super::wizard::Page>,
+    /// (A test's `SNAPERA_WIZARD` page has been set.)
+    pub wizard_test_done: bool,
     /// The newer version whose notice was put away ("Later"), this run.
     pub update_hidden: Option<String>,
     pub browse: super::browse::BrowseUi,
@@ -562,7 +566,7 @@ const KEY_COLORS: [([u8; 3], &str); 5] = [
     ([255, 255, 255], "White"),
 ];
 
-const ACCENTS: [([u8; 3], &str); 7] = [
+pub(super) const ACCENTS: [([u8; 3], &str); 7] = [
     (ThemeSettings::ACCENT, "Ember"),
     ([255, 77, 109], "Rose"),
     ([182, 140, 255], "Iris"),
@@ -589,7 +593,9 @@ pub fn draw(
         return actions;
     }
     theme::paint_backdrop(ctx, &settings.theme);
-    first_launch(ctx, &l, settings);
+    if super::wizard::show(ctx, &l, settings, state, info, &mut actions) {
+        return actions;
+    }
 
     egui::TopBottomPanel::top("top")
         .frame(egui::Frame::NONE.inner_margin(egui::Margin::symmetric(18, 12)))
@@ -730,7 +736,7 @@ pub fn draw(
                             triggers_section(ui, &l, settings, state, info, &mut actions, Platform::YouTube);
                         }
                         Section::Settings => settings_section(ui, &l, settings, state, info, &mut actions),
-                        Section::Browse => super::browse::browse_section(ui, &l, &mut state.browse, info, &mut actions),
+                        Section::Browse => super::browse::browse_section(ui, &l, &mut state.browse, &mut settings.browse.without, info, &mut actions),
                     }
                     ui.add_space(14.0);
                 });
@@ -2367,6 +2373,16 @@ fn top_bar(
             }
             ui.label(RichText::new("Output to").color(l.text_dim));
             ui.add_space(6.0);
+            // Raw camera: the output is the webcam's own picture, and the
+            // avatar and its scene aren't drawn at all while it's on.
+            let tip = "Sends your webcam's own picture to the output instead of the avatar: the Snapera Camera, \
+                       the OBS window and Spout all show it, and the avatar and scene aren't drawn meanwhile. \
+                       It's always off when the app starts.";
+            toggle(ui, l, &mut settings.output.raw_camera).on_hover_text(tip);
+            let color = if settings.output.raw_camera { l.accent } else { l.text_dim };
+            ui.label(RichText::new("Raw camera").color(color)).on_hover_text(tip);
+            ui.add_space(10.0);
+            ui.add_space(6.0);
             // Fixed widths: the numbers change every second, the layout doesn't.
             chip_sized(
                 ui,
@@ -3232,10 +3248,10 @@ fn prop_library_card(
 
 /// Which files "+ Add" takes, and where to find them, under its card's title.
 /// What avatars can be, in Live (it also takes rigged characters).
-const AVATAR_FORMATS: &str = "VRM (.vrm), version 0.x or 1.0, or a rigged character (.glb)";
+const AVATAR_FORMATS: &str = "VRM (.vrm), version 0.x or 1.0, or a rigged character (.glb, .fbx, .gltf with its files, or the .zip it came in)";
 const AVATAR_NOTE: &str = "VRoid Studio, VRoid Hub, Open Source Avatars and most VTuber avatar shops (BOOTH, Gumroad) offer VRM. \
-A rigged .glb character (Mixamo, Sketchfab, games) is made into a VRM when added: its bones and face shapes are found by their names. \
-Other formats (FBX, PMX, Unity packages) need converting first, for example with Blender or UniVRM.";
+A rigged .glb or .fbx character (Mixamo, Sketchfab, games) is made into a VRM when added: its bones and face shapes are found by their names. \
+Other formats (PMX, Blender files, Unity packages) need converting first, for example with Blender or UniVRM.";
 
 fn formats_note(ui: &mut Ui, l: &Look, formats: &str, note: &str) {
     ui.horizontal_wrapped(|ui| {
@@ -4203,7 +4219,7 @@ fn camera_section(
     );
 }
 
-fn preview_image(ui: &mut Ui, l: &Look, mirror: bool, info: &PanelInfo) {
+pub(super) fn preview_image(ui: &mut Ui, l: &Look, mirror: bool, info: &PanelInfo) {
     match info.preview {
         Some((texture, size)) if size.x > 0.0 => {
             let w = ui.available_width();
@@ -4736,7 +4752,7 @@ fn voice_card(ui: &mut Ui, l: &Look, voice: &mut VoiceSettings, info: &PanelInfo
 }
 
 /// Loudness from -80 to 0 dB, with a line at the noise gate.
-fn voice_meter(ui: &mut Ui, l: &Look, db: f32, gate_db: f32, open: bool) {
+pub(super) fn voice_meter(ui: &mut Ui, l: &Look, db: f32, gate_db: f32, open: bool) {
     let h = (l.text_size * 0.75).round();
     let w = ui.available_width() - l.text_size * 4.2;
     let (rect, _) = ui.allocate_exact_size(Vec2::new(w.max(40.0), h), Sense::hover());
@@ -5346,6 +5362,7 @@ fn output_section(
     if reset {
         *output = OutputSettings {
             background: output.background,
+            raw_camera: output.raw_camera,
             ..OutputSettings::default()
         };
     }
@@ -5461,7 +5478,7 @@ fn output_section(
 
 /// The three online features, each with its switch, and one to turn them
 /// all off. (In Settings and on the first-launch card.)
-fn online_choices(ui: &mut Ui, l: &Look, online: &mut crate::settings::OnlineSettings) {
+pub(super) fn online_choices(ui: &mut Ui, l: &Look, online: &mut crate::settings::OnlineSettings) {
     let choice = |ui: &mut Ui, on: &mut bool, name: &str, what: &str| {
         ui.horizontal(|ui| {
             toggle(ui, l, on);
@@ -5517,37 +5534,6 @@ fn switched_off(ui: &mut Ui, l: &Look, name: &str, state: &mut PanelState) {
             }
         },
     );
-}
-
-/// The card at first launch: what may go online.
-fn first_launch(ctx: &Context, l: &Look, settings: &mut Settings) {
-    if settings.online.asked {
-        return;
-    }
-    egui::Window::new("Welcome to Snapera Live")
-        .collapsible(false)
-        .resizable(false)
-        .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
-        .default_width(l.text_size * 34.0)
-        .frame(egui::Frame::window(&ctx.style()).fill(ctx.style().visuals.window_fill.to_opaque()).inner_margin(egui::Margin::same(14)))
-        .show(ctx, |ui| {
-            ui.add(
-                egui::Label::new(
-                    RichText::new("Tracking and your avatar run entirely on this PC. These extras use the internet; choose which you want. You can change this any time in Settings.")
-                        .color(l.text_dim),
-                )
-                .wrap(),
-            );
-            ui.add_space(10.0);
-            online_choices(ui, l, &mut settings.online);
-            ui.add_space(10.0);
-            if primary_button(ui, l, "Continue").clicked() {
-                settings.online.asked = true;
-                if settings.online.updates {
-                    crate::updates::check();
-                }
-            }
-        });
 }
 
 /// Settings: what may go online, the sign-ins, the app's folders, the look.
@@ -5607,6 +5593,12 @@ fn settings_section(ui: &mut Ui, l: &Look, settings: &mut Settings, state: &mut 
                 }
                 if button(ui, l, "Open the logs folder").clicked() {
                     actions.push(Action::OpenLogsFolder);
+                }
+                if button(ui, l, "Run setup again")
+                    .on_hover_text("The first-launch setup: camera, microphone, output, look, online features, avatar")
+                    .clicked()
+                {
+                    state.wizard = Some(super::wizard::Page::Welcome);
                 }
             });
             ui.add_space(4.0);

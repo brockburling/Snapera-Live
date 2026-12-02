@@ -363,6 +363,8 @@ const SIDES: [Side; 2] = [Side::Left, Side::Right];
 /// How quickly an arm follows its hand, and how quickly the hand takes over
 /// from the pose and gives back to it (per second).
 const HAND_FOLLOW_RATE: f32 = 16.0;
+/// How much of that rate a hand's distance from the camera follows at.
+const HAND_DEPTH_SHARE: f32 = 0.4;
 const HAND_TAKE_RATE: f32 = 7.0;
 const HAND_RELEASE_RATE: f32 = 3.5;
 /// The fastest a hand turns (radians per second): two full turns a second.
@@ -419,7 +421,11 @@ fn ease_hand(shown: &mut ShownHand, hand: Option<&crate::hands::HandPose>, side:
     let curls = handrig::curls(&hand.joints, side);
     // Just appeared: start from where it is, not from where it last was.
     let k = if shown.weight < 0.02 { 1.0 } else { 1.0 - (-HAND_FOLLOW_RATE * dt).exp() };
-    shown.target += (target - shown.target) * k;
+    // Toward and away from the camera is the least sure part of what a
+    // webcam tells (it's judged from how big the hand looks), so it
+    // follows more slowly than across and up and down.
+    let k_depth = if shown.weight < 0.02 { 1.0 } else { 1.0 - (-HAND_FOLLOW_RATE * HAND_DEPTH_SHARE * dt).exp() };
+    shown.target += (target - shown.target) * Vec3::new(k, k, k_depth);
     shown.palm = if shown.weight < 0.02 { palm } else { handrig::turn_toward(shown.palm, palm, k, HAND_TURN_MOST * dt) };
     for (s, c) in shown.curls.iter_mut().flatten().zip(curls.iter().flatten()) {
         *s += (c - *s) * k;

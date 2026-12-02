@@ -10,6 +10,7 @@
 pub mod bodymap;
 pub mod browse;
 pub mod panel;
+pub mod wizard;
 pub use snapera_shared::look::{theme, widgets};
 
 use snapera_shared::link;
@@ -677,7 +678,12 @@ fn draw_panel(
     if edited != settings.0 {
         settings.0 = edited;
     }
-    let show_webcam = !panel.state.clean && panel.state.section == Section::Output;
+    // (The setup's camera page shows the webcam too.)
+    let show_webcam = !panel.state.clean
+        && match panel.state.wizard {
+            Some(page) => page == wizard::Page::Camera,
+            None => panel.state.section == Section::Output,
+        };
     if wanted.0 != show_webcam {
         wanted.0 = show_webcam;
     }

@@ -30,3 +30,7 @@
 /CLAUDE.md
 /Snapera Create/CLAUDE.md
 /secrets.env.example
+# The build helper for the AI coding sessions, and what it writes.
+/claude-build/
+/claude-build.cmd
+/claude-build.ps1

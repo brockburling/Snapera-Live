@@ -29,6 +29,86 @@ pub struct Made {
     pub scaled: f32,
 }
 
+/// A `.gltf` file with the files beside it (its `.bin` and its textures),
+/// as one binary glTF: what Sketchfab's "glTF" download unpacks to. A
+/// texture that's missing is left blank instead of stopping everything.
+pub fn gltf_to_glb(path: &std::path::Path) -> Result<Vec<u8>, String> {
+    let text = std::fs::read(path).map_err(|e| e.to_string())?;
+    let mut json: Value = serde_json::from_slice(&text).map_err(|e| format!("its .gltf file can't be read ({e})"))?;
+    let folder = path.parent().unwrap_or(std::path::Path::new("."));
+    // "%20" and the like, as links are written.
+    let beside = |uri: &str| -> Option<std::path::PathBuf> {
+        if uri.starts_with("data:") || uri.contains("..") {
+            return None;
+        }
+        let mut name = Vec::new();
+        let bytes = uri.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            let hex = (bytes[i] == b'%').then(|| uri.get(i + 1..i + 3).and_then(|h| u8::from_str_radix(h, 16).ok())).flatten();
+            match hex {
+                Some(b) => {
+                    name.push(b);
+                    i += 3;
+                }
+                None => {
+                    name.push(bytes[i]);
+                    i += 1;
+                }
+            }
+        }
+        Some(folder.join(String::from_utf8(name).ok()?))
+    };
+    let mut bin: Vec<u8> = Vec::new();
+    let pad = |bin: &mut Vec<u8>| {
+        while !bin.len().is_multiple_of(4) {
+            bin.push(0);
+        }
+    };
+    // Every buffer, one after the other, in one.
+    let mut starts = Vec::new();
+    for buffer in json["buffers"].as_array().cloned().unwrap_or_default() {
+        let uri = buffer["uri"].as_str().ok_or("it keeps its data in a way Snapera can't read")?;
+        let file = beside(uri).ok_or("it keeps its data in a way Snapera can't read")?;
+        let data = std::fs::read(&file)
+            .map_err(|_| format!("\"{}\" isn't beside it: keep the .gltf with the files it was downloaded with", file.file_name().unwrap_or_default().to_string_lossy()))?;
+        pad(&mut bin);
+        starts.push(bin.len());
+        bin.extend_from_slice(&data);
+    }
+    let mut views = json["bufferViews"].as_array().cloned().unwrap_or_default();
+    for view in &mut views {
+        let buffer = view["buffer"].as_u64().unwrap_or(0) as usize;
+        let start = starts.get(buffer).copied().ok_or("its .gltf file doesn't add up")?;
+        view["byteOffset"] = json!(start as u64 + view["byteOffset"].as_u64().unwrap_or(0));
+        view["buffer"] = json!(0);
+    }
+    // Textures move inside too.
+    // (A white 1 by 1 PNG.)
+    #[rustfmt::skip]
+    const BLANK_PNG: &[u8] = &[
+        137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1, 8, 6, 0, 0, 0, 31, 21, 196, 137, 0, 0, 0, 13, 73, 68, 65, 84, 120, 94, 99, 248, 255, 255, 255, 127, 0, 9, 251, 3, 253, 150, 25, 165, 5, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
+    ];
+    if let Some(images) = json["images"].as_array_mut() {
+        for image in images {
+            let Some(uri) = image["uri"].as_str().map(str::to_owned) else { continue };
+            let data = beside(&uri).and_then(|file| std::fs::read(file).ok()).unwrap_or_else(|| BLANK_PNG.to_vec());
+            let mime = if data.starts_with(&[0xFF, 0xD8]) { "image/jpeg" } else { "image/png" };
+            pad(&mut bin);
+            views.push(json!({ "buffer": 0, "byteOffset": bin.len(), "byteLength": data.len() }));
+            bin.extend_from_slice(&data);
+            *image = json!({ "bufferView": views.len() - 1, "mimeType": mime, "name": image["name"].clone() });
+        }
+    }
+    pad(&mut bin);
+    if bin.len() > u32::MAX as usize - (1 << 24) {
+        return Err("it's too big (over 4 GB)".into());
+    }
+    json["bufferViews"] = Value::Array(views);
+    json["buffers"] = json!([{ "byteLength": bin.len() }]);
+    Ok(GlbDoc { json, bin }.to_bytes())
+}
+
 /// The VRM file made from a rigged .glb character.
 pub fn to_vrm(glb: &[u8], name: &str, author: &str) -> Result<(Vec<u8>, Made), String> {
     let mut doc = GlbDoc::parse(glb)?;
@@ -38,7 +118,29 @@ pub fn to_vrm(glb: &[u8], name: &str, author: &str) -> Result<(Vec<u8>, Made), S
     }
     let bones = humanoid(&doc.json)?;
     let expressions = expressions(&doc.json);
+    // Face shapes none of which could be told apart by name (Sketchfab
+    // drops the names) can't be used, and there can be hundreds of them
+    // on every part of a detailed character: gigabytes on the graphics
+    // card for nothing. They're left out.
+    if expressions.is_empty() {
+        for mesh in doc.json["meshes"].as_array_mut().into_iter().flatten() {
+            if let Some(mesh) = mesh.as_object_mut() {
+                mesh.remove("weights");
+                for primitive in mesh.get_mut("primitives").and_then(Value::as_array_mut).into_iter().flatten() {
+                    if let Some(primitive) = primitive.as_object_mut() {
+                        primitive.remove("targets");
+                    }
+                }
+            }
+        }
+        for node in doc.json["nodes"].as_array_mut().into_iter().flatten() {
+            if let Some(node) = node.as_object_mut() {
+                node.remove("weights");
+            }
+        }
+    }
     let no_legs = !bones.contains_key("leftUpperLeg") || !bones.contains_key("rightUpperLeg");
+    straighten(&mut doc.json, &bones);
     let scaled = size_fix(&doc.json, &bones, no_legs);
     if scaled != 1.0 {
         wrap_in_scale(&mut doc.json, scaled);
@@ -135,7 +237,7 @@ fn world_matrices(json: &Value) -> Vec<Mat4> {
 
 /// The scale that makes a character in the wrong units (centimeters,
 /// millimeters, or tiny) person-sized: head to feet about 1.5 m, or hips to
-/// head about 0.65 m without legs. A character already between 0.4 and 4 m
+/// head about 0.65 m without legs. A character already between 0.4 and 2.6 m
 /// tall keeps its size (a chibi stays small).
 fn size_fix(json: &Value, bones: &HashMap<&'static str, usize>, no_legs: bool) -> f32 {
     let world = world_matrices(json);
@@ -147,9 +249,68 @@ fn size_fix(json: &Value, bones: &HashMap<&'static str, usize>, no_legs: bool) -
         y("head").filter(|_| feet.is_finite()).map(|h| (h - feet).abs())
     };
     match height {
-        Some(h) if h.is_finite() && h > 0.0 && !(0.4..=4.0).contains(&h) => 1.5 / h,
+        Some(h) if h.is_finite() && h > 0.0 && !(0.4..=2.6).contains(&h) => 1.5 / h,
         _ => 1.0,
     }
+}
+
+/// Puts the limbs the way a VRM avatar has them at rest (a T-pose): arms
+/// straight out to the sides, legs straight down. Many characters are
+/// built with their arms down or half down; the app's poses lower the
+/// arms from straight out, so such a character's arms ended up folded
+/// behind its back. Each bone is turned, from the shoulder and hip out, so
+/// it points along its limb's line; the mesh follows its bones. Returns
+/// how many bones were turned.
+fn straighten(json: &mut Value, bones: &HashMap<&'static str, usize>) -> usize {
+    let mut parent: Vec<Option<usize>> = vec![None; json["nodes"].as_array().map_or(0, Vec::len)];
+    for (i, node) in json["nodes"].as_array().into_iter().flatten().enumerate() {
+        for child in node["children"].as_array().into_iter().flatten() {
+            if let Some(c) = child.as_u64().map(|c| c as usize).filter(|&c| c < parent.len()) {
+                parent[c] = Some(i);
+            }
+        }
+    }
+    let at = |world: &[Mat4], bone: &str| bones.get(bone).and_then(|&n| world.get(n)).map(|m| m.w_axis.truncate());
+    let world = world_matrices(json);
+    let Some(hips) = at(&world, "hips") else { return 0 };
+    let mut turned = 0;
+    for side in ["left", "right"] {
+        let name = |bone: &str| format!("{side}{bone}");
+        // Which way is out to this side: where its arm already is.
+        let Some(out) = at(&world, &name("UpperArm")).map(|p| Vec3::X * (p.x - hips.x).signum()) else { continue };
+        let finger = ["MiddleProximal", "IndexProximal", "RingProximal"].into_iter().map(name).find(|b| bones.contains_key(b.as_str()));
+        let mut chain: Vec<(String, String, Vec3)> = vec![
+            (name("UpperArm"), name("LowerArm"), out),
+            (name("LowerArm"), name("Hand"), out),
+            (name("UpperLeg"), name("LowerLeg"), Vec3::NEG_Y),
+            (name("LowerLeg"), name("Foot"), Vec3::NEG_Y),
+        ];
+        if let Some(finger) = finger {
+            chain.insert(2, (name("Hand"), finger, out));
+        }
+        for (bone, next, toward) in chain {
+            // (Afresh each time: turning a bone moves everything below it.)
+            let world = world_matrices(json);
+            let (Some(from), Some(to), Some(&node)) = (at(&world, &bone), at(&world, &next), bones.get(bone.as_str())) else { continue };
+            let Some(now) = (to - from).try_normalize() else { continue };
+            // Close enough is left alone (most T-poses aren't exact).
+            if now.angle_between(toward) < 4f32.to_radians() {
+                continue;
+            }
+            let turn = Quat::from_rotation_arc(now, toward);
+            let above = parent.get(node).copied().flatten().and_then(|p| world.get(p)).copied().unwrap_or(Mat4::IDENTITY);
+            let (_, above_turn, _) = above.to_scale_rotation_translation();
+            let (scale, own, place) = above.inverse().mul_mat4(&world[node]).to_scale_rotation_translation();
+            let own = (above_turn.inverse() * turn * above_turn * own).normalize();
+            let Some(n) = json["nodes"][node].as_object_mut() else { continue };
+            n.remove("matrix");
+            n.insert("translation".into(), json!(place.to_array()));
+            n.insert("rotation".into(), json!(own.to_array()));
+            n.insert("scale".into(), json!(scale.to_array()));
+            turned += 1;
+        }
+    }
+    turned
 }
 
 /// Puts the scene's top nodes under a new node of that scale.
@@ -199,8 +360,8 @@ fn parts(name: &str) -> (Vec<String>, Option<Side>) {
         words.push(word);
     }
     // Whatever an exporter put in front.
-    const NOISE: [&str; 14] =
-        ["mixamorig", "mixamo", "bip", "bip01", "bip001", "def", "org", "mch", "j", "armature", "jnt", "joint", "bone", "cc"];
+    const NOISE: [&str; 15] =
+        ["mixamorig", "mixamo", "bip", "bip01", "bip001", "def", "org", "mch", "j", "armature", "jnt", "joint", "bone", "cc", "base"];
     let mut side = None;
     let mut kept = Vec::new();
     for w in words {
@@ -270,6 +431,10 @@ fn bone_of(words: &[String], side: Option<Side>, knee_style: bool) -> Option<Str
     let sided = |bone: &str| -> Option<String> {
         side.map(|s| format!("{}{}", if s == Side::Left { "left" } else { "right" }, bone))
     };
+    // (Character Creator names toes like fingers: "L_PinkyToe1".)
+    if has("toe") && finger(words).is_some() {
+        return None;
+    }
     if let Some((f, joint)) = finger(words) {
         let part = match (f, joint) {
             ("Thumb", 1) => "Metacarpal",
@@ -282,6 +447,8 @@ fn bone_of(words: &[String], side: Option<Side>, knee_style: bool) -> Option<Str
         return sided(&format!("{f}{part}"));
     }
     let bone = match joined.as_str() {
+        // ("bip_hip_L": a hip with a side is the top of that leg.)
+        "hip" if side.is_some() => "UpperLeg",
         "hips" | "hip" | "pelvis" => return Some("hips".into()),
         "neck" | "neck1" | "neck01" => return Some("neck".into()),
         "head" => return Some("head".into()),
@@ -342,11 +509,40 @@ fn humanoid(json: &Value) -> Result<HashMap<&'static str, usize>, String> {
         }
         d
     };
+    // Sketchfab's own files number every bone at the end of its name
+    // ("Base_LeftArm_031"): when nearly all of them have such a number,
+    // it isn't part of the name.
+    let name_of = |j: usize| nodes[j]["name"].as_str().unwrap_or("");
+    fn numbered(name: &str) -> Option<&str> {
+        let (front, n) = name.rsplit_once('_')?;
+        (!front.is_empty() && !n.is_empty() && n.chars().all(|c| c.is_ascii_digit())).then_some(front)
+    }
+    let all_numbered = joints.iter().filter(|&&j| numbered(name_of(j)).is_some()).count() * 10 >= joints.len() * 8;
     let named: Vec<(usize, Vec<String>, Option<Side>)> = joints
         .iter()
         .map(|&j| {
-            let (words, side) = parts(nodes[j]["name"].as_str().unwrap_or(""));
+            let name = name_of(j);
+            let name = if all_numbered { numbered(name).unwrap_or(name) } else { name };
+            let (words, side) = parts(name);
             (j, words, side)
+        })
+        .collect();
+    // Fingers counted from 0 ("index_0", "index_1", "index_2") are the same
+    // three joints as ones counted from 1.
+    let is_finger = |w: &[String]| w.iter().any(|x| ["thumb", "index", "pointer", "middle", "mid", "ring", "little", "pinky", "pinkie"].contains(&x.as_str()));
+    let last_number = |w: &[String]| w.iter().rposition(|x| x.parse::<usize>().is_ok());
+    let from_zero = named.iter().any(|(_, w, _)| is_finger(w) && last_number(w).is_some_and(|at| w[at].parse::<usize>() == Ok(0)));
+    let named: Vec<(usize, Vec<String>, Option<Side>)> = named
+        .into_iter()
+        .map(|(j, mut w, side)| {
+            if from_zero
+                && is_finger(&w)
+                && let Some(at) = last_number(&w)
+                && let Ok(n) = w[at].parse::<usize>()
+            {
+                w[at] = (n + 1).to_string();
+            }
+            (j, w, side)
         })
         .collect();
     let knee_style = named.iter().any(|(_, w, _)| w.iter().any(|x| x == "knee"));
@@ -404,6 +600,22 @@ fn expression_of(name: &str) -> Option<&'static str> {
     let n: String = name.chars().filter(char::is_ascii_alphanumeric).collect::<String>().to_lowercase();
     let exact = |list: &[&str]| list.iter().any(|w| n == *w);
     let ends = |list: &[&str]| list.iter().any(|w| n.ends_with(w));
+    // "talk (a)", "mouth_o", "vowel E": a word for speaking and one vowel.
+    let spoken = ["talk", "mouth", "vowel", "viseme", "say", "speak", "lip", "lips"].iter().find_map(|w| n.strip_prefix(w));
+    if let Some(vowel) = spoken {
+        match vowel {
+            "a" | "aa" | "ah" => return Some("aa"),
+            "i" | "ih" => return Some("ih"),
+            "u" | "ou" => return Some("ou"),
+            "e" | "ee" | "eh" => return Some("ee"),
+            "o" | "oh" => return Some("oh"),
+            _ => {}
+        }
+    }
+    // (A lone "wink" is the only way such a face closes an eye.)
+    if n == "wink" {
+        return Some("blink");
+    }
     if ends(&["vrcvaa", "jawopen", "mouthopen", "fclmtha"]) || exact(&["a", "aa", "vaa"]) {
         Some("aa")
     } else if ends(&["vrcvih", "fclmthi"]) || exact(&["i", "ih", "vih"]) {
@@ -503,6 +715,109 @@ mod tests {
     }
 
     #[test]
+    fn reads_bones_sketchfab_has_numbered() {
+        let names = ["_rootJoint", "Base_Reference_01", "Base_Hips_02", "Base_LeftUpLeg_06", "Base_LeftLeg_07", "Base_LeftFoot_08",
+            "Base_LeftToeBase_09", "Base_Spine_013", "Base_Spine1_014", "Base_CapeLeft1_015", "Base_LeftShoulder_030",
+            "Base_LeftArm_031", "Base_LeftForeArm_032", "Base_LeftHand_033", "Base_LeftHandIndex1_034", "Base_LeftHandIndex2_035",
+            "Base_LeftHandThumb1_038", "Base_Neck_041", "Base_Head_042", "VFX_Socket_Eye_L_044", "Base_RightArm_046",
+            "Base_RightForeArm_047", "Base_RightHand_048"];
+        let bones = humanoid(&character(&names, &[])).unwrap();
+        let at = |b: &str| bones.get(b).copied();
+        assert_eq!((at("hips"), at("spine"), at("chest"), at("neck"), at("head")), (Some(2), Some(7), Some(8), Some(17), Some(18)));
+        assert_eq!((at("leftUpperArm"), at("leftLowerArm"), at("leftHand")), (Some(11), Some(12), Some(13)));
+        assert_eq!((at("leftUpperLeg"), at("leftLowerLeg"), at("leftToes")), (Some(3), Some(4), Some(6)));
+        assert_eq!((at("leftIndexProximal"), at("leftIndexIntermediate"), at("leftThumbMetacarpal")), (Some(14), Some(15), Some(16)));
+        assert_eq!(at("leftEye"), None, "a socket is a helper");
+    }
+
+    #[test]
+    fn reads_character_creator_bones() {
+        let names = ["CC_Base_BoneRoot_114", "CC_Base_Hip_113", "CC_Base_Pelvis_32", "CC_Base_L_Thigh_16", "CC_Base_L_Calf_13",
+            "CC_Base_L_Foot_9", "CC_Base_L_ToeBase_8", "CC_Base_L_PinkyToe1_3", "CC_Base_L_KneeShareBone_12", "CC_Base_Waist_112",
+            "CC_Base_Spine01_111", "CC_Base_Spine02_110", "CC_Base_NeckTwist01_57", "CC_Base_Head_55", "CC_Base_L_Eye_39",
+            "CC_Base_L_Clavicle_81", "CC_Base_L_Upperarm_80", "CC_Base_L_Forearm_77", "CC_Base_L_ForearmTwist01_59",
+            "CC_Base_L_Hand_76", "CC_Base_L_Pinky1_63", "CC_Base_L_Mid2_68", "CC_Base_R_Upperarm_108", "CC_Base_R_Forearm_105",
+            "CC_Base_R_Hand_104"];
+        let bones = humanoid(&character(&names, &[])).unwrap();
+        let at = |b: &str| bones.get(b).copied();
+        assert_eq!((at("hips"), at("spine"), at("chest"), at("upperChest"), at("head")), (Some(1), Some(9), Some(10), Some(11), Some(13)));
+        assert_eq!((at("leftUpperLeg"), at("leftLowerLeg"), at("leftFoot"), at("leftToes")), (Some(3), Some(4), Some(5), Some(6)));
+        assert_eq!((at("leftShoulder"), at("leftUpperArm"), at("leftLowerArm"), at("leftHand")), (Some(15), Some(16), Some(17), Some(19)));
+        assert_eq!(at("leftLittleProximal"), Some(20), "the hand's little finger, not the little toe");
+        assert_eq!((at("leftMiddleIntermediate"), at("leftEye")), (Some(21), Some(14)));
+    }
+
+    #[test]
+    fn packs_a_gltf_and_its_files_into_one() {
+        let dir = std::env::temp_dir().join(format!("snapera-gltf-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("textures")).unwrap();
+        std::fs::write(dir.join("scene.bin"), [1u8, 2, 3, 4, 5, 6]).unwrap();
+        std::fs::write(dir.join("textures").join("my skin.jpeg"), [0xFFu8, 0xD8, 0xFF, 9, 9]).unwrap();
+        let gltf = json!({
+            "asset": { "version": "2.0" },
+            "buffers": [{ "byteLength": 6, "uri": "scene.bin" }],
+            "bufferViews": [{ "buffer": 0, "byteOffset": 2, "byteLength": 4 }],
+            "images": [{ "uri": "textures/my%20skin.jpeg" }, { "uri": "textures/gone.png" }],
+        });
+        std::fs::write(dir.join("scene.gltf"), serde_json::to_vec(&gltf).unwrap()).unwrap();
+        let doc = GlbDoc::parse(&gltf_to_glb(&dir.join("scene.gltf")).unwrap()).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(doc.json["buffers"].as_array().unwrap().len(), 1);
+        assert_eq!(&doc.bin[2..6], &[3, 4, 5, 6]);
+        let image = &doc.json["images"][0];
+        assert_eq!(image["mimeType"], "image/jpeg");
+        let view = &doc.json["bufferViews"][image["bufferView"].as_u64().unwrap() as usize];
+        let at = view["byteOffset"].as_u64().unwrap() as usize;
+        assert_eq!(&doc.bin[at..at + 5], &[0xFF, 0xD8, 0xFF, 9, 9]);
+        // The missing texture is a blank picture, not an error.
+        assert_eq!(doc.json["images"][1]["mimeType"], "image/png");
+        let view = &doc.json["bufferViews"][doc.json["images"][1]["bufferView"].as_u64().unwrap() as usize];
+        let (at, len) = (view["byteOffset"].as_u64().unwrap() as usize, view["byteLength"].as_u64().unwrap() as usize);
+        assert_eq!(image::load_from_memory(&doc.bin[at..at + len]).unwrap().width(), 1);
+        assert!(doc.json["images"][1]["uri"].is_null());
+    }
+
+    #[test]
+    fn arms_built_down_are_put_straight_out() {
+        // Hips, a left arm hanging down and a little forward, bent at the
+        // elbow, under a node that scales everything (centimeters).
+        let mut doc = json!({
+            "scenes": [{ "nodes": [0] }],
+            "nodes": [
+                { "name": "Armature", "scale": [0.01, 0.01, 0.01], "children": [1] },
+                { "name": "Hips", "translation": [0.0, 100.0, 0.0], "children": [2] },
+                { "name": "LeftArm", "translation": [20.0, 40.0, 0.0], "rotation": [0.0, 0.0, 0.3826834, 0.9238795], "children": [3] },
+                { "name": "LeftForeArm", "translation": [0.0, -25.0, 5.0], "rotation": [0.2588190, 0.0, 0.0, 0.9659258], "children": [4] },
+                { "name": "LeftHand", "translation": [0.0, -25.0, 0.0] },
+            ],
+        });
+        let bones: HashMap<&'static str, usize> = [("hips", 1), ("leftUpperArm", 2), ("leftLowerArm", 3), ("leftHand", 4)].into();
+        assert_eq!(straighten(&mut doc, &bones), 2);
+        let world = world_matrices(&doc);
+        let at = |n: usize| world[n].w_axis.truncate();
+        // Shoulder where it was; elbow and wrist straight out to its side,
+        // each bone as long as before.
+        assert!(at(2).distance(Vec3::new(0.2, 1.4, 0.0)) < 1e-4);
+        let upper = (25.0f32 * 25.0 + 5.0 * 5.0).sqrt() * 0.01;
+        assert!(at(3).distance(at(2) + Vec3::X * upper) < 1e-4, "{:?}", at(3));
+        assert!(at(4).distance(at(3) + Vec3::X * 0.25) < 1e-4, "{:?}", at(4));
+        // Already straight: nothing more to turn.
+        assert_eq!(straighten(&mut doc, &bones), 0);
+    }
+
+    #[test]
+    fn reads_bones_with_hips_for_legs_and_fingers_from_zero() {
+        let names = ["bip_pelvis", "bip_hip_L", "bip_knee_L", "bip_foot_L", "bip_toe_L", "bip_spine_0", "bip_spine_1", "bip_neck",
+            "bip_head", "bip_collar_L", "bip_upperArm_L", "bip_lowerArm_L", "bip_hand_L", "bip_index_0_L", "bip_index_1_L",
+            "bip_index_2_L", "bip_thumb_0_L", "bip_upperArm_R", "bip_lowerArm_R", "bip_hand_R"];
+        let bones = humanoid(&character(&names, &[])).unwrap();
+        let at = |b: &str| bones.get(b).copied();
+        assert_eq!((at("hips"), at("leftUpperLeg"), at("leftLowerLeg"), at("leftFoot")), (Some(0), Some(1), Some(2), Some(3)));
+        assert_eq!((at("leftIndexProximal"), at("leftIndexIntermediate"), at("leftIndexDistal")), (Some(13), Some(14), Some(15)));
+        assert_eq!(at("leftThumbMetacarpal"), Some(16));
+    }
+
+    #[test]
     fn reads_vrchat_unreal_and_blender_names() {
         let vrchat = ["Hips", "Spine", "Chest", "Neck", "Head", "Left shoulder", "Left arm", "Left elbow", "Left wrist",
             "Right shoulder", "Right arm", "Right elbow", "Right wrist", "Left leg", "Left knee", "Left ankle", "Thumb1_L"];
@@ -570,10 +885,11 @@ mod tests {
         let dir = std::path::PathBuf::from(std::env::var("SNAPERA_GLB_SAMPLES").expect("SNAPERA_GLB_SAMPLES"));
         for entry in std::fs::read_dir(&dir).unwrap().flatten() {
             let path = entry.path();
-            if path.extension().is_none_or(|e| e != "glb") {
+            let gltf = path.extension().is_some_and(|e| e == "gltf");
+            if !gltf && path.extension().is_none_or(|e| e != "glb") {
                 continue;
             }
-            let bytes = std::fs::read(&path).unwrap();
+            let bytes = if gltf { gltf_to_glb(&path).unwrap() } else { std::fs::read(&path).unwrap() };
             match to_vrm(&bytes, "Test", "") {
                 Ok((vrm, made)) => {
                     println!("{}: {made:?}", path.display());
@@ -596,6 +912,8 @@ mod tests {
     #[test]
     fn finds_face_shapes_by_name() {
         assert_eq!(expression_of("vrc.v_aa"), Some("aa"));
+        assert_eq!((expression_of("talk (a)"), expression_of("talk (o)"), expression_of("Mouth_E")), (Some("aa"), Some("oh"), Some("ee")));
+        assert_eq!((expression_of("wink"), expression_of("cute"), expression_of("mouthSmile")), (Some("blink"), None, None));
         assert_eq!(expression_of("blendShape1.jawOpen"), Some("aa"));
         assert_eq!(expression_of("A"), Some("aa"));
         assert_eq!(expression_of("Fcl_MTH_O"), Some("oh"));

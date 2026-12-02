@@ -48,10 +48,52 @@ Copy-Item (Join-Path $root 'assets\fonts\OFL-Manrope.txt') (Join-Path $licenses 
 
 Compress-Archive -Path (Join-Path $out '*') -DestinationPath $zip -CompressionLevel Optimal
 $size = [math]::Round((Get-Item $zip).Length / 1MB, 1)
+
+# The installer (packaging\installer.iss), if Inno Setup is on this PC: a
+# setup program that installs to Program Files\Snapera\Snapera Live and
+# updates an older version in place, zipped for uploading.
+$setup = Join-Path $dist "Snapera-Live-$version-setup.exe"
+$setupZip = Join-Path $dist "Snapera-Live-$version-windows-setup.zip"
+$iscc = @(
+    (Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6\ISCC.exe'),
+    (Join-Path $env:ProgramFiles 'Inno Setup 6\ISCC.exe'),
+    (Join-Path $env:LOCALAPPDATA 'Programs\Inno Setup 6\ISCC.exe')
+) | Where-Object { Test-Path $_ } | Select-Object -First 1
+if (-not $iscc) { $found = Get-Command ISCC.exe -ErrorAction SilentlyContinue; if ($found) { $iscc = $found.Source } }
+$made = $false
+if ($iscc) {
+    if (Test-Path $setup) {
+        try { Remove-Item -Force $setup }
+        catch { throw "The last installer ($setup) is open: close its setup window, then run package.cmd again" }
+    }
+    if (Test-Path $setupZip) { Remove-Item -Force $setupZip }
+    & $iscc /Qp "/DAppVersion=$version" (Join-Path $PSScriptRoot 'installer.iss')
+    if ($LASTEXITCODE -ne 0) { throw "Inno Setup couldn't make the installer (see its message above)" }
+    Compress-Archive -Path $setup -DestinationPath $setupZip -CompressionLevel Optimal
+    $made = $true
+}
+
 Write-Host ''
 Write-Host "Done: Snapera Live $version"
-Write-Host "  Folder: $out"
-Write-Host "  Zip:    $zip ($size MB)"
 Write-Host ''
-Write-Host 'Upload the zip on itch.io (Edit game -> Uploads, tick Windows), or push the folder with butler:'
-Write-Host "  butler push `"$out`" brockzilla/snaperalive:windows --userversion $version"
+Write-Host 'To run it yourself (the release build, as players get it):'
+Write-Host "  $out\Snapera Live.exe"
+Write-Host ''
+Write-Host 'To upload:'
+Write-Host "  $zip ($size MB)"
+Write-Host '      the no-install version: unzip and run'
+if ($made) {
+    $setupSize = [math]::Round((Get-Item $setupZip).Length / 1MB, 1)
+    $exeSize = [math]::Round((Get-Item $setup).Length / 1MB, 1)
+    Write-Host "  $setupZip ($setupSize MB)"
+    Write-Host '      the installer, zipped (itch.io)'
+    Write-Host "  $setup ($exeSize MB)"
+    Write-Host '      the installer itself (GitHub takes it as it is)'
+} else {
+    Write-Host '  No installer was made: Inno Setup 6 is not on this PC. Get it with:'
+    Write-Host '      winget install JRSoftware.InnoSetup'
+}
+Write-Host ''
+Write-Host 'itch.io: Edit game -> Uploads. Upload the zips and tick Windows on each.'
+Write-Host "GitHub:  Releases -> Draft a new release, tag v$version (the app's update check"
+Write-Host '         looks for that tag), and attach the installer and the no-install zip.'

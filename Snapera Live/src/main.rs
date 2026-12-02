@@ -38,6 +38,7 @@ mod fsr_sdk;
 mod grip;
 mod handrig;
 mod hands;
+mod fbx_model;
 mod glb_avatar;
 mod library;
 mod collide;
@@ -47,7 +48,9 @@ mod mic;
 mod output;
 mod perf;
 mod persist;
+mod placement;
 mod preview;
+mod rawcam;
 mod props;
 mod realmouse;
 mod rig;
@@ -143,6 +146,7 @@ fn main() {
     splash::stage("Starting the graphics…", 0.3);
     // Hidden behind the splash until the avatar and props are in (`splash`).
     let mut window = output::main_window(&settings.output);
+    placement::at_start(&mut window, &settings.window);
     window.visible = !splash::hide_main_window();
     let mut app = App::new();
     dlss::before_plugins(&mut app);
@@ -178,7 +182,7 @@ fn main() {
         .insert_resource(shared)
         .insert_resource(capture)
         .insert_resource(rig::Tracking(tracker))
-        .add_plugins((logfile::LogFilePlugin, splash::SplashPlugin, browse_preview::BrowsePreviewPlugin))
+        .add_plugins((logfile::LogFilePlugin, splash::SplashPlugin, browse_preview::BrowsePreviewPlugin, rawcam::RawCameraPlugin, placement::PlacementPlugin))
         .add_plugins((
             persist::PersistPlugin,
             output::OutputPlugin,

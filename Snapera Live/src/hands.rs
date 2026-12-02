@@ -331,17 +331,22 @@ const FACE_WIDTH_M: f32 = 0.15;
 fn to_pose(hand: &Found, face: FaceBox) -> HandPose {
     let wrist = hand.image[WRIST];
     let face_width = face.width.max(1.0);
-    // Pixels per metre at the hand: a bone's length in the picture against
-    // its real length. Bones pointing at the camera look short, so the
-    // longest-looking one tells the truth.
-    let mut pixels_per_m: f32 = 0.0;
-    for (a, b) in [(WRIST, INDEX_MCP), (WRIST, MIDDLE_MCP), (WRIST, PINKY_MCP), (INDEX_MCP, PINKY_MCP)] {
-        let seen = (hand.image[a][0] - hand.image[b][0]).hypot(hand.image[a][1] - hand.image[b][1]);
-        let real = (0..3).map(|k| (hand.world[a][k] - hand.world[b][k]).powi(2)).sum::<f32>().sqrt();
-        if real > 0.02 {
-            pixels_per_m = pixels_per_m.max(seen / real);
-        }
-    }
+    // Pixels per metre at the hand: how spread out all its joints are in
+    // the picture against how spread out they are in metres, seen the same
+    // way on (the model's joints in metres are turned as the hand is, so
+    // their own x and y are what the picture shows). All 21 joints count,
+    // so one badly placed joint barely moves it.
+    let middle = |of: &dyn Fn(usize) -> [f32; 2]| {
+        let sum = (0..JOINTS).map(of).fold([0.0, 0.0], |a, p| [a[0] + p[0], a[1] + p[1]]);
+        [sum[0] / JOINTS as f32, sum[1] / JOINTS as f32]
+    };
+    let spread = |of: &dyn Fn(usize) -> [f32; 2]| {
+        let m = middle(of);
+        (0..JOINTS).map(|i| (of(i)[0] - m[0]).powi(2) + (of(i)[1] - m[1]).powi(2)).sum::<f32>()
+    };
+    let seen = spread(&|i| [hand.image[i][0], hand.image[i][1]]);
+    let real = spread(&|i| [hand.world[i][0], hand.world[i][1]]);
+    let pixels_per_m = if real > 1e-5 { (seen / real).sqrt() } else { 0.0 };
     let face_pixels_per_m = face_width / FACE_WIDTH_M;
     let depth = if pixels_per_m > 1.0 { (face_pixels_per_m / pixels_per_m).clamp(0.3, 2.0) } else { 1.0 };
     HandPose {
@@ -439,6 +444,27 @@ mod tests {
         // Twice as big in the picture: half as far from the camera.
         let near = to_pose(&flat_hand(2000.0, (470.0, 350.0)), face);
         assert!((near.depth - 0.5).abs() < 0.02, "{}", near.depth);
+    }
+
+    /// Over a folder of frames: `HAND_TEST_FRAMES=dir cargo test hands -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn follows_hands_over_frames() {
+        let dir = std::env::var("HAND_TEST_FRAMES").expect("HAND_TEST_FRAMES");
+        let mut files: Vec<_> = std::fs::read_dir(dir).expect("dir").flatten().map(|e| e.path()).collect();
+        files.sort();
+        let mut tracker = HandTracker::new().expect("models");
+        let face = FaceBox { cx: 438.0, cy: 195.0, width: 200.0 };
+        for (n, path) in files.iter().enumerate() {
+            let image = image::open(path).expect("image").to_rgb8();
+            let frame = SmallFrame::for_test(image.width() as usize, image.height() as usize, image.into_raw());
+            let out = tracker.process(&frame, face, true).expect("process");
+            let show = |h: &Option<HandPose>| match h {
+                Some(h) => format!("{:6.2} {:6.2} {:5.2}", h.offset[0], h.offset[1], h.depth),
+                None => "     -      -     -".to_string(),
+            };
+            println!("F {n:4} | {} | {}", show(&out[0]), show(&out[1]));
+        }
     }
 
     /// With a real picture: `HAND_TEST_IMAGE=photo.png cargo test hands -- --ignored --nocapture`

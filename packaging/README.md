@@ -11,6 +11,22 @@ install nothing), then makes:
 
 The first run is a full build (slow); later ones only rebuild what changed.
 
+## The installer
+
+With Inno Setup 6 on this PC (`winget install JRSoftware.InnoSetup`),
+`package.cmd` also makes `dist\Snapera-Live-<version>-setup.exe` from
+`installer.iss`, and `dist\Snapera-Live-<version>-windows-setup.zip` with
+it inside (what to upload for people who want an installer).
+
+- Installs to `Program Files\Snapera\Snapera Live`, with a Snapera group
+  in the Start menu (other Snapera apps go beside it).
+- A newer setup installs over the older version (the script's `AppId`
+  must never change).
+- Offers the Snapera Camera on Windows 11 (it runs the program with
+  `--install-camera`), and takes it out again when uninstalling.
+- Settings (`%APPDATA%\Snapera Live`) and the library
+  (`Documents\Snapera`) are never touched, by installing or uninstalling.
+
 ## What goes in
 
 | | |

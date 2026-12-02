@@ -91,7 +91,8 @@ fn upload_latest_frame(
 ) {
     let newest = shared.lock().latest.take();
     if let Some(frame) = &newest
-        && wanted.0
+        // (Raw camera puts this same picture in the output.)
+        && (wanted.0 || settings.output.raw_camera)
         && frame.width > 0
         && frame.height > 0
     {

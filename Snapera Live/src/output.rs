@@ -250,7 +250,8 @@ pub(crate) fn apply_output(
     let c = &settings.cutouts;
     let cutouts_shown = c.enabled && (c.eyes || c.mouth);
     for (mut camera, mut transform, mut projection, overlay) in &mut cameras {
-        let active = !overlay || cutouts_shown;
+        // (Raw camera: the webcam's picture is the output, see `rawcam`.)
+        let active = (!overlay || cutouts_shown) && !o.raw_camera;
         if camera.is_active != active {
             camera.is_active = active;
         }

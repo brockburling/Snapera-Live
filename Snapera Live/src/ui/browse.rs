@@ -26,13 +26,8 @@ pub struct BrowseUi {
     all_sign_ins: bool,
     /// The item in the preview.
     pub selected: Option<Item>,
-}
-
-/// Which site a filter shows: `None` is all of them.
-#[derive(Clone, Copy, PartialEq)]
-enum SiteChoice {
-    All,
-    One(Site),
+    /// How long the list was when more results were last asked for.
+    more_asked_at: Option<usize>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -41,8 +36,12 @@ enum KindChoice {
     One(Kind),
 }
 
-pub fn browse_section(ui: &mut Ui, l: &Look, state: &mut BrowseUi, info: &PanelInfo, actions: &mut Vec<Action>) {
+pub fn browse_section(ui: &mut Ui, l: &Look, state: &mut BrowseUi, without: &mut Vec<Site>, info: &PanelInfo, actions: &mut Vec<Action>) {
     let view = &info.browse;
+    // (The sites left out are remembered in the settings.)
+    if state.query.without != *without {
+        state.query.without = without.clone();
+    }
     // The first look searches by itself (what's popular).
     if !view.searched && !view.searching {
         actions.push(Action::BrowseSearch(state.query.clone()));
@@ -88,28 +87,40 @@ pub fn browse_section(ui: &mut Ui, l: &Look, state: &mut BrowseUi, info: &PanelI
                 }
             });
             row(ui, l, "From", |ui| {
-                let mut site = q.site.map_or(SiteChoice::All, SiteChoice::One);
-                let options = [
-                    (SiteChoice::All, "All sites"),
-                    (SiteChoice::One(Site::PolyHaven), "Poly Haven"),
-                    (SiteChoice::One(Site::PolyPizza), "Poly Pizza"),
-                    (SiteChoice::One(Site::OpenAvatars), "Open Source Avatars"),
-                    (SiteChoice::One(Site::Sketchfab), "Sketchfab"),
-                    (SiteChoice::One(Site::VroidHub), "VRoid Hub"),
-                ];
-                let before = site;
-                egui::ComboBox::from_id_salt("browse_site")
-                    .selected_text(options.iter().find(|(c, _)| *c == site).map_or("All sites", |(_, n)| *n))
-                    .show_ui(ui, |ui| {
-                        for (choice, name) in options {
-                            ui.selectable_value(&mut site, choice, name);
-                        }
-                    });
-                if site != before {
-                    q.site = match site {
-                        SiteChoice::All => None,
-                        SiteChoice::One(s) => Some(s),
-                    };
+                // Tick the sites to search; "only" leaves just that one.
+                let before = without.clone();
+                let on: Vec<Site> = Site::ALL.into_iter().filter(|s| !without.contains(s)).collect();
+                let shown = match (on.as_slice(), without.as_slice()) {
+                    (_, []) => "All sites".to_string(),
+                    ([], _) => "No sites".to_string(),
+                    ([one], _) => format!("Only {}", one.name()),
+                    (_, [one]) => format!("All but {}", one.name()),
+                    (some, _) => format!("{} of {} sites", some.len(), Site::ALL.len()),
+                };
+                egui::ComboBox::from_id_salt("browse_site").selected_text(shown).width(190.0).show_ui(ui, |ui| {
+                    if ui.selectable_label(without.is_empty(), "All sites").clicked() {
+                        without.clear();
+                    }
+                    ui.separator();
+                    for site in Site::ALL {
+                        ui.horizontal(|ui| {
+                            let mut searched = !without.contains(&site);
+                            if ui.checkbox(&mut searched, site.name()).changed() {
+                                without.retain(|s| *s != site);
+                                if !searched {
+                                    without.push(site);
+                                }
+                            }
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if ui.small_button("only").on_hover_text("Search this site and no other").clicked() {
+                                    *without = Site::ALL.into_iter().filter(|s| *s != site).collect();
+                                }
+                            });
+                        });
+                    }
+                });
+                if *without != before {
+                    q.without = without.clone();
                     state.dirty = true;
                 }
             });
@@ -184,10 +195,25 @@ pub fn browse_section(ui: &mut Ui, l: &Look, state: &mut BrowseUi, info: &PanelI
         ui.label(RichText::new("Nothing here yet. Try other words or filters.").color(l.text_faint));
     }
     tiles(ui, l, state, info, actions);
+    // More results come by themselves as the end of the list nears (once
+    // for each length of the list, so a site with nothing new to give isn't
+    // asked over and over; the button is still there for that).
+    if state.more_asked_at.is_some_and(|n| n > view.items.len()) {
+        state.more_asked_at = None;
+    }
     if view.can_more {
         ui.add_space(6.0);
+        let near_the_end = ui.clip_rect().expand2(Vec2::new(0.0, 900.0)).contains(ui.cursor().min);
+        let asked = state.more_asked_at == Some(view.items.len());
+        if near_the_end && !asked && !view.searching && view.problems.is_empty() && !view.items.is_empty() {
+            state.more_asked_at = Some(view.items.len());
+            actions.push(Action::BrowseMore);
+        }
         ui.vertical_centered(|ui| {
-            if button(ui, l, "Show more").clicked() {
+            if view.searching {
+                ui.spinner();
+            } else if button(ui, l, "Show more").clicked() {
+                state.more_asked_at = Some(view.items.len());
                 actions.push(Action::BrowseMore);
             }
         });

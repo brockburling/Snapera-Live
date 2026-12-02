@@ -83,6 +83,18 @@
 
 ## Next (after 1.0)
 
+Asked for on 2026-12-02, first of all: a **First-run wizard** (webcam,
+microphone, output with pros and cons and a recommendation, look, online
+switches, where to find avatars and props; as plain as possible), then a
+real **installer** (into Program Files\Snapera\Snapera Live, with room for
+other Snapera apps; a new version installs over the old one). Raw camera
+should also stop the avatar and scene while it's on.
+
+Agreed on 2026-11-30/12-02, ahead of the list below: converted characters' rest
+pose (done, 1.2.9), FBX and zip import (done, 1.3.0-1.3.1), then the
+face-shape mapping editor (next). The README's Roadmap section is the
+public version of this list: keep the two in step.
+
 Asked for by the user on 2026-11-30, after the first Reddit feedback. In
 this order:
 

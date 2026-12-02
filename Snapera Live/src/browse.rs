@@ -26,10 +26,10 @@ use serde_json::Value;
 use crate::browse_api::{self as api, Item, More, Query, Site};
 use crate::persist::AppSettings;
 
-/// Snapera's own sign-in apps on Sketchfab and VRoid Hub (empty until
-/// they're registered; a user's settings can name their own).
-const SKETCHFAB_CLIENT_ID: &str = "";
-const SKETCHFAB_CLIENT_SECRET: &str = "";
+/// Snapera's own sign-in apps on Sketchfab and VRoid Hub (a user's
+/// settings can name their own). The IDs are public; the secrets are not.
+const SKETCHFAB_CLIENT_ID: &str = "L7rXOOUYTcmxDYZylHfp7DP8BRaiVnztKsF2EVWt";
+const SKETCHFAB_CLIENT_SECRET: &str = env!("SNAPERA_SKETCHFAB_CLIENT_SECRET");
 const VROID_CLIENT_ID: &str = "rUQhJqwuWsA0_edCBrLg3tHqUqA8syGqxok54UIfYXI";
 /// Poly Pizza's key for this app (one key, no sign-in), and the VRoid Hub
 /// app's secret: from `secrets.env` when built (see build.rs), not in git.
@@ -82,6 +82,8 @@ impl std::fmt::Debug for SiteAccount {
 pub struct BrowseSettings {
     pub sketchfab: SiteAccount,
     pub vroidhub: SiteAccount,
+    /// Sites left out of Browse searches.
+    pub without: Vec<Site>,
 }
 
 impl BrowseSettings {
@@ -1271,7 +1273,7 @@ mod tests {
             }
         });
         let browse = Browse::default();
-        let query = Query { site: Some(Site::PolyHaven), ..Query::default() };
+        let query = Query { without: Site::ALL.into_iter().filter(|s| *s != Site::PolyHaven).collect(), ..Query::default() };
         browse.search(query, false, &BrowseSettings::default());
         let until = Instant::now() + Duration::from_secs(10);
         loop {

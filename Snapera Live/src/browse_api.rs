@@ -7,7 +7,7 @@
 use serde_json::Value;
 
 /// Where something comes from.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
 pub enum Site {
     PolyHaven,
     PolyPizza,
@@ -60,8 +60,9 @@ pub enum Kind {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum Price {
-    #[default]
     Any,
+    /// To start with: everything shown can be downloaded here.
+    #[default]
     Free,
     Paid,
 }
@@ -159,8 +160,8 @@ impl PropKind {
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct Query {
     pub text: String,
-    /// Only this site (`None`: all).
-    pub site: Option<Site>,
+    /// Sites left out of the search (none: all of them are asked).
+    pub without: Vec<Site>,
     pub kind: Option<Kind>,
     pub price: Price,
     pub prop_kind: PropKind,
@@ -174,7 +175,7 @@ impl Query {
     pub fn sites(&self) -> Vec<Site> {
         Site::ALL
             .into_iter()
-            .filter(|s| self.site.is_none_or(|only| only == *s) && s.has(self.kind))
+            .filter(|s| !self.without.contains(s) && s.has(self.kind))
             .filter(|s| !(self.face_only && self.kind == Some(Kind::Avatar) && s.converts()))
             // (These are free only.)
             .filter(|s| !(s.free_only() && self.price == Price::Paid))
@@ -314,7 +315,10 @@ pub const SKETCHFAB_TOKEN: &str = "https://sketchfab.com/oauth2/token/";
 pub fn sketchfab_searches(query: &Query, cursor: Option<&str>) -> Vec<String> {
     let mut base = format!("{SKETCHFAB_API}/search?type=models&count={PAGE}&q={}", url_part(&query.text));
     if query.kind == Some(Kind::Avatar) {
-        base.push_str("&rigged=true&categories=characters-creatures");
+        // Only models their makers tagged "rigged": the search has no
+        // filter of its own for a skeleton (a `rigged` parameter is
+        // ignored), and without one most characters are statues.
+        base.push_str("&tags=rigged&categories=characters-creatures");
     } else if let Some(category) = query.prop_kind.sketchfab() {
         base.push_str(&format!("&categories={category}"));
     }
@@ -653,7 +657,7 @@ mod tests {
     use serde_json::json;
 
     fn query(text: &str) -> Query {
-        Query { text: text.into(), ..Query::default() }
+        Query { text: text.into(), price: Price::Any, ..Query::default() }
     }
 
     #[test]
@@ -665,8 +669,10 @@ mod tests {
         assert_eq!(with_faces.sites(), vec![Site::OpenAvatars, Site::VroidHub]);
         let paid_props = Query { kind: Some(Kind::Prop), price: Price::Paid, ..query("") };
         assert_eq!(paid_props.sites(), vec![Site::Sketchfab]);
-        let only = Query { site: Some(Site::PolyHaven), kind: Some(Kind::Avatar), ..query("") };
+        let only = Query { without: Site::ALL.into_iter().filter(|s| *s != Site::PolyHaven).collect(), kind: Some(Kind::Avatar), ..query("") };
         assert!(only.sites().is_empty());
+        let no_sketchfab = Query { without: vec![Site::Sketchfab], ..avatars.clone() };
+        assert_eq!(no_sketchfab.sites(), vec![Site::PolyPizza, Site::OpenAvatars, Site::VroidHub]);
     }
 
     #[test]
@@ -775,7 +781,7 @@ mod tests {
         assert_eq!(items.iter().map(|i| (i.name.as_str(), i.kind)).collect::<Vec<_>>(), [("Man", Kind::Avatar)]);
         let avatars = Query { kind: Some(Kind::Avatar), ..query("") };
         assert!(poly_pizza_search(&avatars, 0).contains("/search/character?"));
-        assert!(sketchfab_searches(&avatars, None)[0].contains("&rigged=true&categories=characters-creatures"));
+        assert!(sketchfab_searches(&avatars, None)[0].contains("&tags=rigged&categories=characters-creatures"));
     }
 
     #[test]
