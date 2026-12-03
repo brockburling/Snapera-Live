@@ -43,6 +43,9 @@ pub struct KickSettings {
     pub channel: String,
     /// Its chat room's number, once known (asked of Kick, or typed in).
     pub chatroom: u64,
+    /// The channel's own number (follows are told on its feed, not the
+    /// chat room's), once known.
+    pub channel_id: u64,
     pub connect_at_start: bool,
 }
 
@@ -65,7 +68,7 @@ struct Shared {
     /// newest stops.
     run: AtomicU64,
     /// A chat room number found for the settings to keep.
-    found: Mutex<Option<(String, u64)>>,
+    found: Mutex<Option<(String, u64, u64)>>,
 }
 
 #[derive(Resource, Clone, Default)]
@@ -93,10 +96,10 @@ impl Kick {
             return;
         }
         self.set(mine, Status::Starting);
-        let (kick, chatroom) = (self.clone(), settings.chatroom);
+        let (kick, chatroom, channel_id) = (self.clone(), settings.chatroom, settings.channel_id);
         std::thread::Builder::new()
             .name("kick".into())
-            .spawn(move || kick.run(mine, &channel, chatroom, &events))
+            .spawn(move || kick.run(mine, &channel, (chatroom, channel_id), &events))
             .ok();
     }
 
@@ -109,16 +112,23 @@ impl Kick {
         self.0.run.load(Ordering::Relaxed) != mine
     }
 
-    fn run(&self, mine: u64, channel: &str, known: u64, events: &StreamEvents) {
-        let chatroom = if known != 0 {
+    fn run(&self, mine: u64, channel: &str, known: (u64, u64), events: &StreamEvents) {
+        let (chatroom, channel_id) = if known.0 != 0 && known.1 != 0 {
             known
         } else {
             match find_chatroom(channel) {
-                Ok(id) => {
+                Ok((room, id)) => {
+                    // (A chat room number typed in by hand is kept.)
+                    let room = if known.0 != 0 { known.0 } else { room };
                     if let Ok(mut found) = self.0.found.lock() {
-                        *found = Some((channel.to_owned(), id));
+                        *found = Some((channel.to_owned(), room, id));
                     }
-                    id
+                    (room, id)
+                }
+                // Chat alone, with a chat room number that's known.
+                Err(why) if known.0 != 0 => {
+                    warn!("Kick: {why}; follows won't be heard");
+                    known
                 }
                 Err(why) => {
                     warn!("Kick: {why}");
@@ -129,7 +139,7 @@ impl Kick {
         };
         let mut failures = 0u32;
         while !self.stopped(mine) {
-            match self.listen(mine, channel, chatroom, events) {
+            match self.listen(mine, channel, (chatroom, channel_id), events) {
                 Ok(()) => return,
                 Err(why) => {
                     failures += 1;
@@ -148,7 +158,7 @@ impl Kick {
     }
 
     /// Listens until stopped (`Ok`) or the connection is lost (`Err`).
-    fn listen(&self, mine: u64, channel: &str, chatroom: u64, events: &StreamEvents) -> Result<(), String> {
+    fn listen(&self, mine: u64, channel: &str, (chatroom, channel_id): (u64, u64), events: &StreamEvents) -> Result<(), String> {
         let (mut socket, _) = tungstenite::connect(FEED).map_err(|e| format!("couldn't connect ({e})"))?;
         // Short waits, so a stop is noticed.
         let wait = Some(Duration::from_millis(500));
@@ -158,7 +168,9 @@ impl Kick {
             _ => Ok(()),
         };
         set.map_err(|e| e.to_string())?;
-        socket.send(Message::text(subscribe(chatroom))).map_err(|e| format!("couldn't subscribe ({e})"))?;
+        for feed in feeds(chatroom, channel_id) {
+            socket.send(Message::text(subscribe(&feed))).map_err(|e| format!("couldn't subscribe ({e})"))?;
+        }
         let mut last_heard = Instant::now();
         loop {
             if self.stopped(mine) {
@@ -184,7 +196,8 @@ impl Kick {
                 Heard::Ping => {
                     socket.send(Message::text(r#"{"event":"pusher:pong","data":{}}"#)).map_err(|e| e.to_string())?;
                 }
-                Heard::Subscribed => {
+                Heard::Subscribed(false) => {}
+                Heard::Subscribed(true) => {
                     info!("Kick: listening to {channel}'s chat");
                     self.set(mine, Status::Connected { channel: channel.to_owned() });
                 }
@@ -207,15 +220,26 @@ pub fn channel_name(typed: &str) -> String {
     name.trim_start_matches('@').to_lowercase()
 }
 
-fn subscribe(chatroom: u64) -> String {
-    serde_json::json!({ "event": "pusher:subscribe", "data": { "auth": "", "channel": format!("chatrooms.{chatroom}.v2") } }).to_string()
+/// The feeds listened to: the chat room's (chat, subs, gifted subs) and,
+/// when the channel's number is known, the channel's (follows).
+fn feeds(chatroom: u64, channel_id: u64) -> Vec<String> {
+    let mut feeds = vec![format!("chatrooms.{chatroom}.v2")];
+    if channel_id != 0 {
+        feeds.push(format!("channel.{channel_id}"));
+    }
+    feeds
+}
+
+fn subscribe(feed: &str) -> String {
+    serde_json::json!({ "event": "pusher:subscribe", "data": { "auth": "", "channel": feed } }).to_string()
 }
 
 /// What a message on the feed is.
 #[derive(Debug, PartialEq)]
 enum Heard {
     Ping,
-    Subscribed,
+    /// Listening to a feed (`true`: the chat room's).
+    Subscribed(bool),
     Refused(String),
     Chat(StreamEvent),
     Other,
@@ -230,7 +254,7 @@ fn heard(text: &str) -> Heard {
     };
     match message["event"].as_str().unwrap_or("") {
         "pusher:ping" => Heard::Ping,
-        "pusher_internal:subscription_succeeded" => Heard::Subscribed,
+        "pusher_internal:subscription_succeeded" => Heard::Subscribed(message["channel"].as_str().is_none_or(|c| c.starts_with("chatrooms."))),
         "pusher:error" | "pusher:subscription_error" => {
             let data = data();
             Heard::Refused(format!("Kick refused ({})", data["message"].as_str().unwrap_or("no reason given")))
@@ -248,19 +272,36 @@ fn heard(text: &str) -> Heard {
             };
             Heard::Chat(StreamEvent::KickChat { user: user.to_owned(), text: text.to_owned(), roles })
         }
+        // (These three are as Kick's own page is seen to get them; Kick
+        // doesn't write them down anywhere.)
+        "App\\Events\\SubscriptionEvent" => {
+            let data = data();
+            Heard::Chat(StreamEvent::KickSub { user: data["username"].as_str().unwrap_or("Someone").to_owned() })
+        }
+        "App\\Events\\GiftedSubscriptionsEvent" => {
+            let data = data();
+            let count = data["gifted_usernames"].as_array().map_or(1, Vec::len).max(1) as u32;
+            Heard::Chat(StreamEvent::KickGift { user: data["gifter_username"].as_str().unwrap_or("Someone").to_owned(), count })
+        }
+        "App\\Events\\FollowersUpdated" => {
+            // (Told for unfollows too, and without a name.)
+            if data()["followed"].as_bool() == Some(false) { Heard::Other } else { Heard::Chat(StreamEvent::KickFollow) }
+        }
         _ => Heard::Other,
     }
 }
 
 /// The chat room number in Kick's answer about a channel.
-fn chatroom_in(answer: &Value) -> Option<u64> {
-    answer["chatroom"]["id"].as_u64().filter(|id| *id != 0)
+fn chatroom_in(answer: &Value) -> Option<(u64, u64)> {
+    let room = answer["chatroom"]["id"].as_u64().filter(|id| *id != 0)?;
+    let channel = answer["chatroom"]["channel_id"].as_u64().or_else(|| answer["id"].as_u64()).unwrap_or(0);
+    Some((room, channel))
 }
 
 /// Asks Kick for a channel's chat room number. Kick's front door turns
 /// some programs away by how they connect, so if the first way is refused
 /// the same question is asked with Windows' own `curl`.
-fn find_chatroom(channel: &str) -> Result<u64, String> {
+fn find_chatroom(channel: &str) -> Result<(u64, u64), String> {
     let url = format!("https://kick.com/api/v2/channels/{channel}");
     let direct = ureq::AgentBuilder::new()
         .timeout(Duration::from_secs(15))
@@ -296,9 +337,10 @@ fn find_chatroom(channel: &str) -> Result<u64, String> {
 
 /// Keeps a chat room number that was found, so it isn't asked for again.
 fn keep_chatroom(kick: Res<Kick>, mut settings: ResMut<AppSettings>) {
-    let Some((channel, id)) = kick.0.found.lock().ok().and_then(|mut f| f.take()) else { return };
-    if channel_name(&settings.kick.channel) == channel && settings.kick.chatroom != id {
-        settings.kick.chatroom = id;
+    let Some((channel, room, id)) = kick.0.found.lock().ok().and_then(|mut f| f.take()) else { return };
+    if channel_name(&settings.kick.channel) == channel && (settings.kick.chatroom != room || settings.kick.channel_id != id) {
+        settings.kick.chatroom = room;
+        settings.kick.channel_id = id;
     }
 }
 
@@ -333,7 +375,15 @@ mod tests {
     #[test]
     fn hears_chat_and_the_feeds_own_messages() {
         assert_eq!(heard(r#"{"event":"pusher:ping","data":{}}"#), Heard::Ping);
-        assert_eq!(heard(r#"{"event":"pusher_internal:subscription_succeeded","data":"{}","channel":"chatrooms.5.v2"}"#), Heard::Subscribed);
+        assert_eq!(heard(r#"{"event":"pusher_internal:subscription_succeeded","data":"{}","channel":"chatrooms.5.v2"}"#), Heard::Subscribed(true));
+        assert_eq!(heard(r#"{"event":"pusher_internal:subscription_succeeded","data":"{}","channel":"channel.9"}"#), Heard::Subscribed(false));
+        let sub = json!({ "event": "App\\Events\\SubscriptionEvent", "data": json!({ "chatroom_id": 5, "username": "ann", "months": 2 }).to_string() });
+        assert_eq!(heard(&sub.to_string()), Heard::Chat(StreamEvent::KickSub { user: "ann".into() }));
+        let gift = json!({ "event": "App\\Events\\GiftedSubscriptionsEvent", "data": json!({ "gifted_usernames": ["a", "b", "c"], "gifter_username": "bo" }).to_string() });
+        assert_eq!(heard(&gift.to_string()), Heard::Chat(StreamEvent::KickGift { user: "bo".into(), count: 3 }));
+        let follow = |followed: bool| json!({ "event": "App\\Events\\FollowersUpdated", "data": json!({ "followersCount": 7, "followed": followed }).to_string() }).to_string();
+        assert_eq!(heard(&follow(true)), Heard::Chat(StreamEvent::KickFollow));
+        assert_eq!(heard(&follow(false)), Heard::Other);
         assert_eq!(heard(r#"{"event":"pusher:connection_established","data":"{\"socket_id\":\"1.2\"}"}"#), Heard::Other);
         assert_eq!(heard("not json"), Heard::Other);
         // A chat message: its data is JSON inside a string.
@@ -351,9 +401,11 @@ mod tests {
 
     #[test]
     fn finds_the_chat_room_in_kicks_answer() {
-        assert_eq!(chatroom_in(&json!({ "id": 668, "slug": "x", "chatroom": { "id": 668 } })), Some(668));
+        assert_eq!(chatroom_in(&json!({ "id": 670, "slug": "x", "chatroom": { "id": 668 } })), Some((668, 670)));
+        assert_eq!(chatroom_in(&json!({ "id": 1, "chatroom": { "id": 668, "channel_id": 671 } })), Some((668, 671)));
         assert_eq!(chatroom_in(&json!({ "message": "Not found" })), None);
-        assert!(subscribe(668).contains("chatrooms.668.v2"));
+        assert!(subscribe(&feeds(668, 0)[0]).contains("chatrooms.668.v2"));
+        assert_eq!(feeds(668, 9), ["chatrooms.668.v2", "channel.9"]);
     }
 
     #[test]

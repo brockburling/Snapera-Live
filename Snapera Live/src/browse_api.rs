@@ -17,6 +17,15 @@ pub enum Site {
 }
 
 impl Site {
+    /// The kind of file a download from it is.
+    pub fn file_kind(self) -> &'static str {
+        match self {
+            Self::PolyHaven | Self::Sketchfab => "glTF",
+            Self::PolyPizza => "GLB",
+            Self::OpenAvatars | Self::VroidHub => "VRM",
+        }
+    }
+
     pub const ALL: [Site; 5] = [Site::PolyHaven, Site::PolyPizza, Site::OpenAvatars, Site::Sketchfab, Site::VroidHub];
 
     pub fn name(self) -> &'static str {
@@ -171,6 +180,10 @@ pub struct Query {
     /// Sketchfab avatars: every character tagged "rigged", not only those
     /// tagged as made for avatars (see `SKETCHFAB_AVATAR_TAGS`).
     pub sketchfab_all: bool,
+    /// Sketchfab avatars: only those with an animation.
+    pub sketchfab_animated: bool,
+    /// With `face_only`: show the ones known to have no face all the same.
+    pub show_faceless: bool,
 }
 
 impl Query {
@@ -179,7 +192,9 @@ impl Query {
         Site::ALL
             .into_iter()
             .filter(|s| !self.without.contains(s) && s.has(self.kind))
-            .filter(|s| !(self.face_only && self.kind == Some(Kind::Avatar) && s.converts()))
+            // (With faces only: Sketchfab is asked for its characters tagged
+            // as having them; Poly Pizza's have none.)
+            .filter(|s| !(self.face_only && self.kind == Some(Kind::Avatar) && s.converts() && *s != Site::Sketchfab))
             // (These are free only.)
             .filter(|s| !(s.free_only() && self.price == Price::Paid))
             .collect()
@@ -322,7 +337,13 @@ pub const SKETCHFAB_TOKEN: &str = "https://sketchfab.com/oauth2/token/";
 /// always. (Seen in its results, December 2026: "rigged" alone brings
 /// statues with one bone, creatures and props; "humanoid" brings heads and
 /// trees.)
-pub const SKETCHFAB_AVATAR_TAGS: [&str; 4] = ["mixamo", "vrchat", "vrm", "vroid"];
+pub const SKETCHFAB_AVATAR_TAGS: [&str; 5] = ["mixamo", "vrchat", "vrm", "vroid", "mmd"];
+
+/// The tags that say a Sketchfab character's face can move: tagged for
+/// its face shapes by name. ("vrchat", "vrm" and "vroid" were among
+/// them and brought too many without: December 2026.) A promise by its maker, not a
+/// check: what a character has is only known once it's downloaded.
+pub const SKETCHFAB_FACE_TAGS: [&str; 5] = ["blendshapes", "shapekeys", "arkit", "visemes", "facial-rig"];
 
 /// Sketchfab searches for the query: free (downloadable) and/or for sale.
 /// For avatars one search per tag (the search takes one tag at a time);
@@ -334,9 +355,16 @@ pub fn sketchfab_searches(query: &Query, cursor: Option<&str>) -> Vec<String> {
         // Only models their makers tagged: the search has no filter of
         // its own for a skeleton (a `rigged` parameter is ignored), and
         // without one most characters are statues.
-        let tags: &[&str] = if query.sketchfab_all { &["rigged"] } else { &SKETCHFAB_AVATAR_TAGS };
+        let tags: &[&str] = if query.face_only {
+            &SKETCHFAB_FACE_TAGS
+        } else if query.sketchfab_all {
+            &["rigged"]
+        } else {
+            &SKETCHFAB_AVATAR_TAGS
+        };
         for tag in tags {
-            bases.push(format!("{start}&tags={tag}&categories=characters-creatures"));
+            let animated = if query.sketchfab_animated { "&animated=true" } else { "" };
+            bases.push(format!("{start}&tags={tag}&categories=characters-creatures{animated}"));
         }
     } else if let Some(category) = query.prop_kind.sketchfab() {
         bases.push(format!("{start}&categories={category}"));
@@ -748,7 +776,9 @@ mod tests {
         let avatars = Query { kind: Some(Kind::Avatar), ..query("") };
         assert_eq!(avatars.sites(), vec![Site::PolyPizza, Site::OpenAvatars, Site::Sketchfab, Site::VroidHub]);
         let with_faces = Query { face_only: true, ..avatars.clone() };
-        assert_eq!(with_faces.sites(), vec![Site::OpenAvatars, Site::VroidHub]);
+        assert_eq!(with_faces.sites(), vec![Site::OpenAvatars, Site::Sketchfab, Site::VroidHub]);
+        assert!(sketchfab_searches(&with_faces, None).iter().any(|u| u.contains("&tags=blendshapes")));
+        assert!(!sketchfab_searches(&with_faces, None).iter().any(|u| u.contains("&tags=mixamo")));
         let paid_props = Query { kind: Some(Kind::Prop), price: Price::Paid, ..query("") };
         assert_eq!(paid_props.sites(), vec![Site::Sketchfab]);
         let only = Query { without: Site::ALL.into_iter().filter(|s| *s != Site::PolyHaven).collect(), kind: Some(Kind::Avatar), ..query("") };

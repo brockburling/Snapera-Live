@@ -84,8 +84,7 @@ pub struct AvatarState {
     /// How it follows you (mouth, blinks, hands' reach…).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tracking: Option<AvatarTracking>,
-    /// Its triggers (1.8 on; none for avatars kept before: they take the
-    /// ones in use when they're next picked).
+    /// Its triggers (1.8 on).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub triggers: Option<Vec<crate::triggers::Trigger>>,
 }
@@ -1127,11 +1126,9 @@ impl Settings {
         if let Some(tracking) = next.tracking {
             tracking.apply(&mut self.tracking);
         }
-        // Its own triggers; one that never had any starts with the ones
-        // in use (so nothing is lost the first time).
-        if let Some(triggers) = next.triggers {
-            self.triggers = triggers;
-        }
+        // Its own triggers: a trigger belongs to the avatar it was made
+        // on, and one with none has none (they can be imported).
+        self.triggers = next.triggers.unwrap_or_default();
         self.avatar_states.insert(old, previous);
     }
 

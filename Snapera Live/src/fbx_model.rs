@@ -27,14 +27,14 @@ use snapera_shared::edits::GlbDoc;
 
 /// The data chunk being built, and the views and accessors into it.
 #[derive(Default)]
-struct Pack {
-    bin: Vec<u8>,
-    views: Vec<Value>,
-    accessors: Vec<Value>,
+pub(crate) struct Pack {
+    pub(crate) bin: Vec<u8>,
+    pub(crate) views: Vec<Value>,
+    pub(crate) accessors: Vec<Value>,
 }
 
 impl Pack {
-    fn view(&mut self, bytes: &[u8], target: Option<u32>) -> usize {
+    pub(crate) fn view(&mut self, bytes: &[u8], target: Option<u32>) -> usize {
         while !self.bin.len().is_multiple_of(4) {
             self.bin.push(0);
         }
@@ -49,7 +49,7 @@ impl Pack {
 
     /// Floats, `width` to an item ("VEC3": 3). `bounds`: with the least and
     /// most of each part (positions need them).
-    fn floats(&mut self, values: &[f32], width: usize, kind: &str, bounds: bool) -> usize {
+    pub(crate) fn floats(&mut self, values: &[f32], width: usize, kind: &str, bounds: bool) -> usize {
         let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
         let view = self.view(&bytes, (width <= 4).then_some(34962));
         let mut accessor = json!({ "bufferView": view, "componentType": 5126, "count": values.len() / width, "type": kind });
@@ -69,14 +69,14 @@ impl Pack {
         self.accessors.len() - 1
     }
 
-    fn indices(&mut self, values: &[u32]) -> usize {
+    pub(crate) fn indices(&mut self, values: &[u32]) -> usize {
         let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
         let view = self.view(&bytes, Some(34963));
         self.accessors.push(json!({ "bufferView": view, "componentType": 5125, "count": values.len(), "type": "SCALAR" }));
         self.accessors.len() - 1
     }
 
-    fn joints(&mut self, values: &[u16]) -> usize {
+    pub(crate) fn joints(&mut self, values: &[u16]) -> usize {
         let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
         let view = self.view(&bytes, Some(34962));
         self.accessors.push(json!({ "bufferView": view, "componentType": 5123, "count": values.len() / 4, "type": "VEC4" }));
@@ -174,6 +174,32 @@ fn is_picture(data: &[u8]) -> bool {
     data.starts_with(b"\x89PNG") || data.starts_with(&[0xFF, 0xD8, 0xFF])
 }
 
+/// Whether a picture's name says it isn't a color picture (a normal map,
+/// a glow, a mask).
+fn of_another_kind(name: &str) -> bool {
+    let stem = name.rsplit_once('.').map_or(name, |(stem, _)| stem);
+    OTHER_WORDS.iter().chain(&["emissive", "emission", "specular", "spec", "opacity", "mask", "bump", "gloss"]).any(|word| stem.ends_with(word))
+}
+
+/// How a color picture's see-through parts are to be drawn: "BLEND" when
+/// much of it is half see-through (soft edges), "MASK" when it only has
+/// holes, nothing when it has none to speak of (or all of it is: some
+/// keep other things in that channel).
+pub(crate) fn alpha_mode(data: &[u8]) -> Option<&'static str> {
+    let picture = image::load_from_memory(data).ok()?;
+    if !picture.color().has_alpha() {
+        return None;
+    }
+    let picture = picture.thumbnail(256, 256).into_rgba8();
+    let total = picture.pixels().len().max(1) as f32;
+    let clear = picture.pixels().filter(|p| p.0[3] < 128).count() as f32 / total;
+    let soft = picture.pixels().filter(|p| (16..240).contains(&p.0[3])).count() as f32 / total;
+    if !(0.02..=0.98).contains(&clear) && soft < 0.02 {
+        return None;
+    }
+    Some(if soft >= 0.02 { "BLEND" } else { "MASK" })
+}
+
 /// A texture's picture: from inside the FBX, or the file it names, looked
 /// for near the FBX (FBX files carry the path on their maker's computer).
 /// `of_other`: the texture is another of the material's pictures, and the
@@ -214,6 +240,8 @@ pub fn fbx_to_glb(path: &Path) -> Result<Vec<u8>, String> {
     let mut textures: Vec<Value> = Vec::new();
     let mut image_of: HashMap<u32, Option<usize>> = HashMap::new();
     let mut materials: Vec<Value> = Vec::new();
+    // Per texture made: how its picture's see-through parts are drawn.
+    let mut see_through: Vec<Option<&'static str>> = Vec::new();
     for material in scene.materials.iter() {
         let color = &material.pbr.base_color;
         let factor = if material.pbr.base_factor.has_value { material.pbr.base_factor.value_vec4.x as f32 } else { 1.0 };
@@ -230,6 +258,7 @@ pub fn fbx_to_glb(path: &Path) -> Result<Vec<u8>, String> {
             let view = pack.view(&data, None);
             images.push(json!({ "bufferView": view, "mimeType": mime }));
             textures.push(json!({ "source": images.len() - 1 }));
+            see_through.push(alpha_mode(&data));
             textures.len() - 1
         };
         let mut image = None;
@@ -249,6 +278,11 @@ pub fn fbx_to_glb(path: &Path) -> Result<Vec<u8>, String> {
         }
         let name = &*material.element.name;
         let mut made = json!({ "name": name, "pbrMetallicRoughness": pbr, "doubleSided": true });
+        // A picture with holes in it (painted-on eyes, lashes) is drawn
+        // with them: FBX doesn't say so either.
+        if let Some(mode) = image.and_then(|i| see_through.get(i).copied().flatten()) {
+            made["alphaMode"] = json!(mode);
+        }
         // Glass: FBX has no one way of saying "see-through", and what it
         // has rarely survives; a material called glass is taken at its
         // word.
@@ -258,6 +292,10 @@ pub fn fbx_to_glb(path: &Path) -> Result<Vec<u8>, String> {
         }
         materials.push(made);
     }
+
+    // Per material: the room its faces enclose, and the same counted
+    // without regard to which side they face.
+    let mut enclosed: HashMap<usize, (f32, f32)> = HashMap::new();
 
     // Nodes, numbered as ufbx numbers them.
     let mut nodes: Vec<Value> = scene
@@ -403,6 +441,25 @@ pub fn fbx_to_glb(path: &Path) -> Result<Vec<u8>, String> {
             let mut primitive = json!({ "attributes": attributes, "indices": pack.indices(&indices), "mode": 4 });
             if let Some(material) = material.filter(|m| *m < materials.len()) {
                 primitive["material"] = json!(material);
+                // How much room its faces enclose, counted with the side
+                // they face: an outline shell (a copy of the body, a
+                // little bigger, facing inward) comes out below zero.
+                let at = |i: u32| {
+                    let i = i as usize * 3;
+                    bevy::math::Vec3::new(positions[i], positions[i + 1], positions[i + 2])
+                };
+                let (mut low, mut high) = (bevy::math::Vec3::MAX, bevy::math::Vec3::MIN);
+                for i in 0..points.len() as u32 {
+                    low = low.min(at(i));
+                    high = high.max(at(i));
+                }
+                let middle = (low + high) / 2.0;
+                let rooms = indices.chunks_exact(3).map(|t| (at(t[0]) - middle).dot((at(t[1]) - middle).cross(at(t[2]) - middle)) / 6.0);
+                let entry = enclosed.entry(material).or_insert((0.0f32, 0.0f32));
+                for room in rooms {
+                    entry.0 += room;
+                    entry.1 += room.abs();
+                }
             }
             if !shapes.is_empty() {
                 let targets: Vec<Value> = shapes
@@ -438,6 +495,50 @@ pub fn fbx_to_glb(path: &Path) -> Result<Vec<u8>, String> {
     }
     if pack.bin.len() > u32::MAX as usize - (1 << 24) {
         return Err("it's too big (over 4 GB)".into());
+    }
+
+    // Outline shells are drawn from the inside only, as they're meant to
+    // be (from both sides they hide the whole character), and black when
+    // they have no picture: FBX doesn't keep the color they were given.
+    let mut bare: Vec<usize> = Vec::new();
+    for (material, (room, around)) in enclosed {
+        let Some(made) = materials.get_mut(material) else { continue };
+        let pictured = !made["pbrMetallicRoughness"]["baseColorTexture"].is_null();
+        if room < -0.2 * around {
+            made["doubleSided"] = json!(false);
+            if !pictured {
+                made["pbrMetallicRoughness"] = json!({ "baseColorFactor": [0.0, 0.0, 0.0, 1.0], "metallicFactor": 0.0, "roughnessFactor": 1.0 });
+            }
+        } else if !pictured && made["alphaMode"].is_null() {
+            bare.push(material);
+        }
+    }
+    // One material left without a picture, and one color picture beside
+    // the FBX that nothing asks for: they go together (some files name no
+    // picture at all for the body).
+    let mut asked: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for texture in scene.textures.iter() {
+        for name in [&*texture.relative_filename, &*texture.filename, &*texture.absolute_filename] {
+            if !name.is_empty() {
+                asked.extend(color_names(name, false));
+                asked.extend(color_names(name, true));
+            }
+        }
+    }
+    let spare: Vec<&PathBuf> = near.iter().filter(|(name, _)| !asked.contains(*name) && !of_another_kind(name)).map(|(_, path)| path).collect();
+    if let ([material], [path]) = (bare.as_slice(), spare.as_slice())
+        && let Some(data) = std::fs::read(path).ok().filter(|d| is_picture(d))
+    {
+        let mime = if data.starts_with(b"\x89PNG") { "image/png" } else { "image/jpeg" };
+        let view = pack.view(&data, None);
+        images.push(json!({ "bufferView": view, "mimeType": mime }));
+        textures.push(json!({ "source": images.len() - 1 }));
+        let made = &mut materials[*material];
+        made["pbrMetallicRoughness"]["baseColorFactor"] = json!([1.0, 1.0, 1.0, 1.0]);
+        made["pbrMetallicRoughness"]["baseColorTexture"] = json!({ "index": textures.len() - 1 });
+        if let Some(mode) = alpha_mode(&data) {
+            made["alphaMode"] = json!(mode);
+        }
     }
 
     let mut doc = json!({
@@ -558,5 +659,18 @@ mod tests {
                 Err(why) => println!("{}: {why}", path.display()),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod asked_tests {
+    /// With `SNAPERA_FBX_IN` and `SNAPERA_FBX_OUT` set: makes that FBX into
+    /// a VRM, to look at.
+    #[test]
+    fn makes_an_fbx_when_asked() {
+        let (Ok(from), Ok(to)) = (std::env::var("SNAPERA_FBX_IN"), std::env::var("SNAPERA_FBX_OUT")) else { return };
+        let glb = super::fbx_to_glb(std::path::Path::new(&from)).unwrap();
+        let (made, _) = crate::glb_avatar::to_vrm_with(&glb, "test", "test", true).unwrap();
+        std::fs::write(to, made).unwrap();
     }
 }

@@ -1,170 +1,197 @@
-# Snapera Live
+Snapera Live
+============
 
-**Snapera Live turns your webcam into a fully tracked 3D avatar** for
-streams, calls and recordings. It's free, open source, and written in Rust
-as a native Windows program (not a web page in a wrapper or a game engine
-running in the background), so it starts fast and stays light while you
-game and stream.
+Snapera Live puts a 3D avatar on your webcam. It tracks your face, hands
+and fingers with a camera and sends the result to OBS, Discord, Zoom or
+anything else that takes a webcam. It's free and open
+source.
 
-- **Download:** https://brockzilla.itch.io/snaperalive
-- **Website, privacy policy and terms:** https://brockburling.github.io/Snapera-Live/
-- **What's new in each version:** [`Snapera Live/CHANGELOG.md`](Snapera%20Live/CHANGELOG.md)
-- **License:** MIT (see [`LICENSE`](LICENSE)). Third-party parts keep their
-  own licenses (see [`packaging/notices`](packaging/notices)).
+It's a native Windows program written in Rust. There's no game engine or
+browser running underneath, so it starts quickly and leaves your graphics
+card alone while you play.
 
-Full disclosure: I'm not a software engineer. I had a vision I didn't see
-met elsewhere, and built it by prompting an AI coding tool. Suggestions and
-bug reports are welcome in [Issues](../../issues).
+| | |
+|---|---|
+| Download | https://brockzilla.itch.io/snaperalive |
+| Website, privacy policy, terms | https://brockburling.github.io/Snapera-Live/ |
+| What changed in each version | [Snapera Live/CHANGELOG.md](Snapera%20Live/CHANGELOG.md) |
+| License | MIT ([LICENSE](LICENSE)). Third-party parts keep their own, listed in [packaging/notices](packaging/notices). |
 
-## Features
+A note from me: I'm not a software engineer. I wanted an avatar app that
+didn't exist yet, so I built this one by describing what I wanted to an AI
+coding tool and testing what came back. If something is broken or missing,
+tell me in [Issues](../../issues).
 
-### Tracking
 
-- **Face, hand and finger tracking from one ordinary webcam.** No extra
-  hardware, no phone app.
-- **Voice lip sync** from your microphone.
-- **Your avatar leans and turns** with your head.
-- **Hand calibration** to fit your desk and camera, and poses you can set
-  for the arms and body.
+Tracking
+--------
 
-### Avatars
+- Follows your face, hands and fingers from one ordinary webcam. No
+  headset, no phone app, no extra hardware.
+- Moves the avatar's mouth to your voice, consonants included.
+- Leans and turns the avatar with your head.
+- Hand calibration for your desk and camera, and poses you can set for
+  the arms and body.
 
-- **VRM avatars** (VRM 0.x and 1.0).
-- **Rigged characters are converted for you.** Add a `.glb`, a `.gltf`
-  with its files, or an `.fbx` (Mixamo, Sketchfab, game characters) and
-  Snapera makes it into an avatar: it finds the bones and face shapes by
-  their names, straightens the arms, and fixes the size.
-- **Add the zip as you downloaded it.** Snapera unpacks it, finds the model
-  and its textures, and tidies up after itself.
 
-### Props and scenes
+Avatars
+-------
 
-- **Props**: desks, chairs, monitors, headphones, hats. Standing in the
-  scene or attached to your avatar, from `.glb`, `.gltf` or `.fbx` files.
-- **Hands rest on props** such as a mouse or keyboard, and let go when you
-  move.
-- **Scenes** saved for each avatar, with its props, pose and camera.
-- **Collision** you can switch on piece by piece: worn props, body, arms.
-- **Face cutouts** to show your real face through the avatar.
+- Loads VRM avatars, both 0.x and 1.0.
+- Converts rigged characters for you. Drop in a .glb, a .gltf with its
+  files, an .fbx from Mixamo, Sketchfab or a game, an MMD model
+  (.pmx) or a Unity package (.unitypackage), and Snapera finds the bones
+  and face shapes, straightens the arms and fixes the size.
+- Hair, tails and skirts sway as you move.
+- Unnamed face shapes are worked out from what they move, so characters
+  that lost their labels can still blink and talk.
+- Unity packages keep their toon shading when the materials use Arktoon.
+- A face-shape editor for characters whose shapes have odd names or
+  none: try each shape and say which one is the blink, the smile, the "o".
+- Plays animations (.vrma files, or a .glb that has one) on any avatar.
 
-### Browse
 
-- **A built-in browser for free avatars and props** from Sketchfab, Poly
-  Pizza, Poly Haven, Open Source Avatars and VRoid Hub.
-- **Filters** for avatars or props, free or paid, and avatars with face
-  expressions. Leave out any site you don't want.
-- **One click to download and add**, with the maker's credit and license
-  kept beside the file.
+Props
+-----
 
-### Output
+- Desks, chairs, monitors, headphones, hats. A prop can stand in the scene
+  or be worn by the avatar.
+- Hands rest on a mouse or keyboard and let go when you move.
+- Optional face cutouts show your real eyes or mouth through the avatar.
 
-- **Snapera Camera**, a virtual webcam for Discord, Zoom, Teams and OBS
-  (Windows 11).
-- **Spout2** with a transparent background, and a plain **output window**
-  to capture in OBS.
-- **Raw camera** switch: send your real webcam picture instead of the
-  avatar, without changing anything in your streaming app.
-- **DLSS and FSR upscaling**, so the avatar costs less of your graphics
-  card while you game.
 
-### Triggers
+Finding avatars and props
+-------------------------
 
-- **Twitch, YouTube and Kick**: chat commands, channel points, follows,
-  subs, Super Chats and memberships can switch your scene, change your
-  pose, play an animation, or show and hide props. (Kick: chat commands.)
-- **Hotkeys**: a trigger can go on a key you press.
-- **Each avatar keeps its own triggers**, and can import another's.
-- Sign-ins are optional and read-only. Snapera can't post or change
+- A built-in browser searches Sketchfab, Poly Pizza, Poly Haven, Open
+  Source Avatars and VRoid Hub.
+- One click downloads and adds what you pick. The maker's credit and
+  license are kept next to the file.
+- Filters narrow it to avatars or props, free or paid, and avatars whose
+  faces move.
+
+
+Getting it into your stream
+---------------------------
+
+- Snapera Camera is a virtual webcam for Discord, Zoom, Teams and OBS. It
+  needs Windows 11.
+- Spout2 with a transparent background, or a plain output window, for
+  capturing in OBS.
+- A raw camera switch sends your real webcam picture instead of the
+  avatar, without touching your streaming app.
+- DLSS and FSR upscaling keep the cost low while you game.
+
+
+Triggers
+--------
+
+- A hotkey, or chat commands, channel points, follows, subs, Super Chats
+  and memberships on Twitch, YouTube and Kick, can load a scene, change
+  the pose, play an animation, show or hide a prop, or switch to another
+  avatar and back.
+- Signing in is optional and read-only. Snapera can't post or change
   anything on your channel.
 
-### Untested features
 
-These are in the app but were written without the hardware or the other
-program to try them on. They may work, half work, or not work at all. If
-you try one, please [say how it went](https://github.com/brockburling/Snapera-Live/issues).
+Not tested yet
+--------------
 
-- **VR headsets through SteamVR** (head and controllers).
-- **VMC in and out** (body trackers and other tracking programs).
-- **iPhone face tracking** through the iFacialMocap app.
-- **Hotkeys pressed while another program has the keyboard**, and
-  **triggers set off by other programs** (a Stream Deck, a script).
-- **FSR 4 / 3.1 on Radeon cards.**
+These parts were written without the hardware or the other program to try
+them on. They might work, half work, or not work. If you try one, please
+[tell me how it went](https://github.com/brockburling/Snapera-Live/issues).
 
-### Privacy and offline use
+- VR headsets through SteamVR (head and controllers)
+- VMC in and out, for body trackers and other tracking programs
+- iPhone face tracking through the iFacialMocap app
+- Hotkeys pressed while another program has the keyboard
+- Kick follows, subs and gifted subs (Kick chat commands do work)
 
-- **Tracking runs entirely on your PC.** Your camera picture never leaves
-  it.
-- **No accounts, analytics or telemetry.**
-- **Every online feature has its own switch** (Browse, Twitch, YouTube,
-  update checks), asked on first launch and changeable in Settings. With
-  them off, Snapera Live never goes online.
 
-## System requirements
+Privacy
+-------
+
+Tracking happens on your PC and the camera picture never leaves it.
+Snapera Live itself needs no account and sends no analytics or telemetry.
+
+You only sign in to something when you want what it offers: Twitch or
+YouTube for stream triggers, Sketchfab or VRoid Hub to download from them
+in Browse. Those sign-ins are with the site itself, and Snapera only reads.
+Kick needs no sign-in at all.
+
+Everything that goes online (Browse, Twitch, YouTube, Kick, update checks)
+has its own switch. You're asked about each on first launch and can change
+them in Settings. With all of them off, Snapera Live never connects to
+anything.
+
+
+System requirements
+-------------------
 
 | | Minimum |
 |---|---|
-| Windows | Windows 10 64-bit. The Snapera Camera needs Windows 11; on Windows 10, capture the output window in OBS instead. |
-| Processor | 4 cores, from about 2017 on (Intel Core 8th gen, AMD Ryzen 1000 series, or newer) |
+| Windows | Windows 10, 64-bit. Snapera Camera needs Windows 11; on Windows 10, capture the output window in OBS. |
+| Processor | 4 cores from about 2017 on (Intel Core 8th gen, AMD Ryzen 1000, or newer) |
 | Memory | 8 GB |
 | Graphics | Any DirectX 12 or Vulkan graphics from the same years, integrated included. DLSS needs a GeForce RTX card. |
 | Webcam | Any webcam Windows can use |
 | Microphone | Optional, for voice lip sync |
 
-Details: [`Snapera Live/SYSTEM_REQUIREMENTS.md`](Snapera%20Live/SYSTEM_REQUIREMENTS.md).
+More detail is in [Snapera Live/SYSTEM_REQUIREMENTS.md](Snapera%20Live/SYSTEM_REQUIREMENTS.md).
 
-## Roadmap
 
-What's planned, roughly in this order. None of it has a date.
+What's next
+-----------
 
-- **YouTube without signing in.** Reading chat the way the web page does
-  isn't something YouTube offers apps; this waits on a way that is.
-- **More natural hands** when reaching for the desk, and steadier tracking
-  in low light.
-- **A room behind the avatar** (a picture can be put there since 1.6.0),
-  and a camera you move with the mouse.
-- **Trackers, further:** VMC in and out, iPhone face tracking and
-  animations are in since 1.7.0, not yet tried against the real programs.
-  A headset read straight from SteamVR is in since 1.8.0 (head and
-  controllers), also untried. Next: where the body stands in the room,
-  hips that move in animations, fingers and body trackers from SteamVR.
-- **Kick, further:** chat commands are in since 1.7.0; follows, subs and
-  gifts next.
-- **More to control from outside:** keys and a local address that set off
-  triggers are in since 1.6.0; next, setting single things (a scene, a
-  prop) directly, and a Stream Deck plugin.
+Roughly in this order, with no dates.
 
-Not planned: custom Unity shaders and physics (those need Unity), MMD
-models (convert them to VRM first), and a modding SDK (the source is right
-here).
+- More natural hands when reaching for the desk, and steadier tracking in
+  low light.
+- A room behind the avatar. A picture can go there today.
+- More from trackers: where the body stands in the room, and fingers and
+  body trackers from SteamVR.
+- More to control from outside. Hotkeys and a local address can set off
+  triggers today. Next is setting a single scene or prop directly, and a
+  Stream Deck plugin.
+- YouTube chat without signing in. YouTube doesn't offer apps a way to do
+  that, so this waits until it does.
 
-## Snapera Create
+Not planned: a modding SDK (the source is right here).
+
+
+Snapera Create
+--------------
 
 Snapera Create, for making and editing avatars, is a separate app with its
-own repository. It isn't needed to use Snapera Live.
+own repository. You don't need it to use Snapera Live.
 
-## Building from source
 
-Just want to use Snapera Live? Get the download above; nothing here applies.
+Building from source
+--------------------
 
-You need Rust (stable) on Windows.
+If you only want to use Snapera Live, get the download above and skip this.
 
-- `cargo run --release` builds and starts Snapera Live.
-- `cargo test -p snapera-live` runs its tests.
-- **DLSS:** `.\run-dlss.cmd` builds with NVIDIA DLSS and starts it. What
-  that needs isn't in git; see [`third_party/README.md`](third_party/README.md).
-- **FSR 4 / 3.1:** AMD's two DLLs aren't in git either; see
-  [`assets/fsr/README.md`](assets/fsr/README.md). Without them Snapera Live
-  uses FSR 1.
+You need stable Rust on Windows.
+
+| Command | What it does |
+|---|---|
+| `cargo run --release` | Builds and starts Snapera Live. |
+| `cargo test -p snapera-live` | Runs the tests. |
+| `.\run-dlss.cmd` | Builds with NVIDIA DLSS and starts it. What that needs isn't in git; see [third_party/README.md](third_party/README.md). |
+
+AMD's two DLLs for FSR 4 and 3.1 aren't in git either; see
+[assets/fsr/README.md](assets/fsr/README.md). Without them Snapera Live
+uses FSR 1.
 
 | Folder | What's in it |
 |---|---|
 | `Snapera Live/` | The app (`snapera-live.exe`). |
 | `shared/` | Code shared with Snapera Create: the look, where files are kept, reading and writing avatar files. |
-| `vcam/`, `vcam-shared/` | The Snapera Camera (the virtual camera). |
+| `vcam/`, `vcam-shared/` | Snapera Camera, the virtual webcam. |
 | `sysinfo/` | Graphics card, memory and disk checks. |
-| `assets/` | What ships with the app: the tracking models, fonts and the icon. |
+| `assets/` | What ships with the app: tracking models, fonts, the icon. |
 | `packaging/` | Making the download, and the third-party license notices. |
 | `docs/` | The website. |
 
-Your own avatars, props and scenes live in `Documents\Snapera`, and settings
-in `%APPDATA%\Snapera Live`.
+Your own avatars, props and scenes live in `Documents\Snapera`. Settings
+are in `%APPDATA%\Snapera Live`.

@@ -172,9 +172,25 @@ fn frozen_for(last_beat: u64, now: u64) -> Option<Duration> {
 fn watch_for_freezes() {
     let _ = std::thread::Builder::new().name("freeze-watch".into()).spawn(|| {
         let mut reported = false;
+        // Other programs' files loaded inside Snapera (overlays, recorders):
+        // said half a minute in, whenever the list changes, and at a freeze.
+        let mut hooked: Vec<String> = Vec::new();
+        let mut looked = 0u64;
         loop {
             std::thread::sleep(Duration::from_secs(1));
             let now = STARTED.get_or_init(Instant::now).elapsed().as_millis() as u64;
+            if now >= 30_000 && (looked == 0 || now >= looked + 60_000) {
+                looked = now;
+                let found = crate::overlays::hooked();
+                if found != hooked {
+                    if found.is_empty() {
+                        info!("No other program is hooked into Snapera any more.");
+                    } else {
+                        warn!("Other programs are hooked into Snapera (overlays or recorders: they can stall it): {}", found.join(", "));
+                    }
+                    hooked = found;
+                }
+            }
             match frozen_for(BEAT.load(Ordering::Relaxed), now) {
                 Some(quiet) if !reported => {
                     reported = true;
@@ -189,6 +205,12 @@ fn watch_for_freezes() {
                         }
                     );
                     warn!("{text}");
+                    let inside = crate::overlays::hooked();
+                    if inside.is_empty() {
+                        warn!("At the freeze, no other program was hooked into Snapera.");
+                    } else {
+                        warn!("At the freeze, hooked into Snapera: {}", inside.join(", "));
+                    }
                 }
                 None if reported => {
                     reported = false;

@@ -105,6 +105,8 @@ pub(crate) struct HumanBone {
     pub(crate) name: BoneName,
     /// Rotation relative to the parent bone at rest.
     pub(crate) rest_local: Quat,
+    /// Where it sits at rest, from its parent.
+    pub(crate) rest_at: Vec3,
     /// Rotation relative to the avatar root at rest.
     pub(crate) rest_in_root: Quat,
     /// Uniform scale relative to the avatar root (some exporters scale bones).
@@ -192,7 +194,7 @@ fn tracking_keys(
     typing: Option<Res<crate::ui::Typing>>,
 ) {
     // Letters typed into a text box aren't shortcuts.
-    if typing.is_some_and(|t| t.0) {
+    if typing.is_some_and(|t| t.0) || crate::shortcuts::recording() {
         return;
     }
     if keys.just_pressed(KeyCode::KeyC) {
@@ -237,6 +239,7 @@ fn find_bones(
         commands.entity(entity).insert(HumanBone {
             name: *name,
             rest_local: transform.rotation,
+            rest_at: transform.translation,
             rest_in_root,
             scale_in_root,
             rest_matrix,

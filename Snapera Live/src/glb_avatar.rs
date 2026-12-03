@@ -30,6 +30,10 @@ pub struct Made {
     /// Bones an avatar should have that weren't found (made anyway): those
     /// parts don't move.
     pub missing: Vec<String>,
+    /// How many of its parts sway (hair, tails: see `sway`).
+    pub sways: usize,
+    /// Some face shapes were found by what they move, not by name.
+    pub guessed: bool,
 }
 
 /// A `.gltf` file with the files beside it (its `.bin` and its textures),
@@ -127,13 +131,14 @@ fn tidy_for_loading(json: &mut Value) {
             if let Some(attributes) = primitive["attributes"].as_object_mut() {
                 attributes.retain(|name, _| KNOWN_ATTRIBUTES.contains(&name.as_str()));
             }
-            for target in primitive["targets"].as_array_mut().into_iter().flatten() {
+            for target in primitive.get_mut("targets").and_then(Value::as_array_mut).into_iter().flatten() {
                 if let Some(target) = target.as_object_mut() {
                     target.retain(|name, _| ["POSITION", "NORMAL", "TANGENT"].contains(&name.as_str()));
                 }
             }
         }
     }
+    mark_decals(json);
     for material in json["materials"].as_array_mut().into_iter().flatten() {
         let old = material["extensions"]["KHR_materials_pbrSpecularGlossiness"].clone();
         if old.is_null() || !material["pbrMetallicRoughness"].is_null() {
@@ -159,6 +164,31 @@ const MOST_UNNAMED_SHAPE_BYTES: u64 = 768 << 20;
 /// About what a file's face shapes take on the graphics card: for every
 /// point of a mesh and every shape, where it moves to, its normal and its
 /// tangent.
+/// Marks the materials that are decals: see-through, and only on small
+/// pieces (a face's painted eyes, a lens), next to a body many times
+/// their size. The loader draws those a little nearer (`avatar::lift_decals`).
+fn mark_decals(json: &mut Value) {
+    const SMALL: u64 = 1500;
+    let count = |primitive: &Value| primitive["attributes"]["POSITION"].as_u64().and_then(|a| json["accessors"][a as usize]["count"].as_u64()).unwrap_or(0);
+    let mut most = 0;
+    let mut of_material: HashMap<usize, u64> = HashMap::new();
+    for primitive in json["meshes"].as_array().into_iter().flatten().flat_map(|m| m["primitives"].as_array().into_iter().flatten()) {
+        let vertices = count(primitive);
+        most = most.max(vertices);
+        if let Some(material) = primitive["material"].as_u64() {
+            *of_material.entry(material as usize).or_default() += vertices;
+        }
+    }
+    let decals: Vec<usize> = of_material
+        .into_iter()
+        .filter(|(material, vertices)| json["materials"][*material]["alphaMode"].as_str() == Some("BLEND") && *vertices <= SMALL && *vertices * 8 <= most)
+        .map(|(material, _)| material)
+        .collect();
+    for material in decals {
+        json["materials"][material]["extras"][crate::avatar::DECAL_MARK] = true.into();
+    }
+}
+
 fn shape_bytes(json: &Value) -> u64 {
     let mut bytes = 0;
     for mesh in json["meshes"].as_array().into_iter().flatten() {
@@ -195,7 +225,20 @@ pub fn to_vrm_with(glb: &[u8], name: &str, author: &str, anyway: bool) -> Result
         return Err(format!("{MISSING_BONES} (no {})", missing.join(", ")));
     }
     tidy_for_loading(&mut doc.json);
-    let expressions = expressions(&doc.json);
+    let world = world_matrices(&doc.json);
+    crate::decals::stick(&mut doc, &world);
+    let mut expressions = expressions(&doc.json);
+    // No mouth or no blink among the names: found by what the shapes move.
+    let mut guessed = false;
+    if !expressions.contains_key("aa") || !(expressions.contains_key("blink") || expressions.contains_key("blinkLeft")) {
+        let eyes = bones.get("leftEye").copied().zip(bones.get("rightEye").copied());
+        for (name, binds) in crate::face_guess::guess(&doc, &world, eyes) {
+            if !expressions.contains_key(&name) {
+                expressions.insert(name, binds);
+                guessed = true;
+            }
+        }
+    }
     // Face shapes none of which could be told apart by name (Sketchfab
     // drops the names) are kept: which is the blink and which the mouth
     // can be chosen by eye in the app (see `faceshapes`). Unless there are
@@ -220,11 +263,17 @@ pub fn to_vrm_with(glb: &[u8], name: &str, author: &str, anyway: bool) -> Result
     }
     let no_legs = !bones.contains_key("leftUpperLeg") || !bones.contains_key("rightUpperLeg");
     straighten(&mut doc.json, &bones);
+    // What sways: said by the file already (an MMD model's), or worked out
+    // from the bones' names.
+    let own: std::collections::HashSet<usize> = bones.values().copied().collect();
+    let swaying = crate::sway::by_name(&doc.json, &own);
+    crate::sway::add_springs(&mut doc.json, &swaying);
+    let sways = doc.json["extensions"]["VRMC_springBone"]["springs"].as_array().map_or(0, Vec::len);
     let scaled = size_fix(&doc.json, &bones, no_legs);
     if scaled != 1.0 {
         wrap_in_scale(&mut doc.json, scaled);
     }
-    let made = Made { bones: bones.len(), expressions: expressions.keys().cloned().collect(), no_legs, scaled, missing: missing.iter().map(|b| (*b).to_owned()).collect() };
+    let made = Made { bones: bones.len(), expressions: expressions.keys().cloned().collect(), no_legs, scaled, missing: missing.iter().map(|b| (*b).to_owned()).collect(), sways, guessed };
     let human_bones: serde_json::Map<String, Value> =
         bones.into_iter().map(|(bone, node)| (bone.to_owned(), json!({ "node": node }))).collect();
     let preset: serde_json::Map<String, Value> = expressions
@@ -267,7 +316,7 @@ pub fn to_vrm_with(glb: &[u8], name: &str, author: &str, anyway: bool) -> Result
 }
 
 /// Each node's place in the world (its transform times its parents').
-fn world_matrices(json: &Value) -> Vec<Mat4> {
+pub(crate) fn world_matrices(json: &Value) -> Vec<Mat4> {
     let nodes = json["nodes"].as_array().map(Vec::as_slice).unwrap_or(&[]);
     let local = |n: &Value| -> Mat4 {
         let f = |v: &Value, d: &[f32]| -> Vec<f32> {

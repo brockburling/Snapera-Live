@@ -931,6 +931,9 @@ fn when_words(when: &When) -> String {
         When::GiftMembers { at_least } => format!("{at_least}+ gifted memberships"),
         When::AnyCommand { command, .. } => format!("\"{}\" in any chat", command.trim()),
         When::KickCommand { command, .. } => format!("\"{}\" in Kick chat", command.trim()),
+        When::KickFollow => "a Kick follow".to_owned(),
+        When::KickSub => "a Kick sub".to_owned(),
+        When::KickGift { at_least } => format!("{at_least}+ gifted Kick subs"),
         When::AnySub => "a new sub or member".to_owned(),
         When::AnyGift { at_least } => format!("{at_least}+ gifted subs or memberships"),
         When::Shortcut { key } => match crate::shortcuts::key_name(key) {
@@ -954,6 +957,9 @@ fn then_words(then: &Then) -> String {
         Then::Prop { name, show } => format!("{} {name}", if *show { "show" } else { "hide" }),
         Then::Animation { file } if file.is_empty() => "play an animation (none picked)".to_owned(),
         Then::Animation { file } => format!("play {}", file.rsplit('/').next().unwrap_or(file)),
+        Then::Avatar { file, .. } if file.is_empty() => "switch avatar (none picked)".to_owned(),
+        Then::Avatar { file, animation } if animation.is_empty() => format!("switch to {}", crate::settings::avatar_key(file)),
+        Then::Avatar { file, animation } => format!("switch to {} and play {}", crate::settings::avatar_key(file), animation.rsplit('/').next().unwrap_or(animation)),
     }
 }
 
@@ -1214,6 +1220,7 @@ fn trigger_editor(
     props: &[String],
     info: &PanelInfo,
     platform: Platform,
+    used: &[(String, String)],
 ) {
     row(ui, l, "Name", |ui| {
         ui.add(egui::TextEdit::singleline(&mut trigger.name).desired_width(ui.available_width()));
@@ -1236,10 +1243,10 @@ fn trigger_editor(
         ("Bits", || When::Bits { at_least: 100 }),
     ];
     // Every platform's, in one list: first what goes for all of them.
-    const STREAM: [Kind; 16] = [
+    const STREAM: [Kind; 19] = [
         ("Any platform: a chat command", || When::new_for(Platform::All)),
-        ("Twitch and YouTube: a new sub or member", || When::AnySub),
-        ("Twitch and YouTube: gifted subs or memberships", || When::AnyGift { at_least: 1 }),
+        ("Any platform: a new sub or member", || When::AnySub),
+        ("Any platform: gifted subs or memberships", || When::AnyGift { at_least: 1 }),
         ("Twitch: a chat command", TWITCH[0].1),
         ("Twitch: a channel point reward", TWITCH[1].1),
         ("Twitch: a follow", TWITCH[2].1),
@@ -1252,12 +1259,18 @@ fn trigger_editor(
         ("YouTube: a new member", YOUTUBE[2].1),
         ("YouTube: gifted memberships", YOUTUBE[3].1),
         ("Kick: a chat command", || When::new_for(Platform::Kick)),
+        ("Kick: a follow", || When::KickFollow),
+        ("Kick: a sub", || When::KickSub),
+        ("Kick: gifted subs", || When::KickGift { at_least: 1 }),
         ("A key on your keyboard (or another program)", || When::new_for(Platform::Local)),
     ];
     let _ = platform;
     let kinds: &[Kind] = &STREAM;
     let kind = match trigger.when {
-        When::Shortcut { .. } => 15,
+        When::Shortcut { .. } => 18,
+        When::KickFollow => 15,
+        When::KickSub => 16,
+        When::KickGift { .. } => 17,
         When::AnyCommand { .. } => 0,
         When::AnySub => 1,
         When::AnyGift { .. } => 2,
@@ -1318,7 +1331,7 @@ fn trigger_editor(
                 );
             });
         }
-        When::GiftSubs { at_least } => at_least_row(ui, l, "At least", at_least, " subs"),
+        When::GiftSubs { at_least } | When::KickGift { at_least } => at_least_row(ui, l, "At least", at_least, " subs"),
         When::Raid { at_least } => at_least_row(ui, l, "At least", at_least, " viewers"),
         When::Bits { at_least } => at_least_row(ui, l, "At least", at_least, " bits"),
         When::YouTubeCommand { command, who } => {
@@ -1354,7 +1367,7 @@ fn trigger_editor(
             );
         }
         When::GiftMembers { at_least } => at_least_row(ui, l, "At least", at_least, " memberships"),
-        When::Follow | When::Subscribe | When::Member | When::AnySub => {}
+        When::Follow | When::Subscribe | When::Member | When::AnySub | When::KickFollow | When::KickSub => {}
         When::AnyGift { at_least } => at_least_row(ui, l, "At least", at_least, " gifted"),
         When::AnyCommand { command, who } | When::KickCommand { command, who } => {
             row(ui, l, "Command", |ui| {
@@ -1370,17 +1383,59 @@ fn trigger_editor(
             });
         }
         When::Shortcut { key } => {
-            row(ui, l, "Key", |ui| {
-                ui.add(egui::TextEdit::singleline(key).desired_width(ui.available_width()).hint_text("Ctrl+Shift+1, F13, Alt+Numpad5… (or leave empty)"));
+            let record_id = egui::Id::new("record_trigger_key");
+            let shown = crate::shortcuts::key_name(key);
+            row(ui, l, "Hotkey", |ui| {
+                let text = shown.clone().unwrap_or_else(|| "Click to set a hotkey".to_owned());
+                let color = if shown.is_some() { l.text } else { l.text_dim };
+                let boxed = ui
+                    .add(egui::Button::new(RichText::new(text).color(color).strong()).min_size(Vec2::new(l.text_size * 12.0, ui.spacing().interact_size.y)).corner_radius(radius(l.control_radius)))
+                    .on_hover_text("Click, then press the key (with Ctrl, Shift or Alt if you like)");
+                if boxed.clicked() {
+                    ui.data_mut(|d| d.insert_temp(record_id, trigger.id));
+                }
+                if shown.is_some() && button(ui, l, "Clear").clicked() {
+                    key.clear();
+                }
             });
-            let (text, color) = match (key.trim().is_empty(), crate::shortcuts::key_name(key)) {
-                (true, _) => ("No key: it goes only when asked for from outside, by its name.".to_owned(), l.text_faint),
-                (false, Some(name)) => (format!("Goes when you press {name}, in any program."), l.good),
-                (false, None) => (
-                    "That isn't a key Snapera knows. Write a letter, a digit, F1 to F24 or Numpad0 to Numpad9, with Ctrl, Shift or Alt before it if you like: Ctrl+Shift+1."
-                        .to_owned(),
-                    l.warn,
-                ),
+            if ui.data(|d| d.get_temp::<u64>(record_id)) == Some(trigger.id) {
+                crate::shortcuts::recording_now();
+                let mut close = ui.input(|i| i.key_pressed(egui::Key::Escape));
+                let modal = egui::Modal::new(egui::Id::new("record_trigger_key_modal")).show(ui.ctx(), |ui| {
+                    ui.set_width(l.text_size * 24.0);
+                    ui.label(RichText::new("Record a hotkey").color(l.text).strong());
+                    ui.add_space(6.0);
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new("Press the key now: a letter, a digit, a number-pad digit or F1 to F24, with Ctrl, Shift or Alt held if you like.").color(l.text_dim),
+                        )
+                        .wrap(),
+                    );
+                    ui.add_space(8.0);
+                    if button(ui, l, "Cancel (Esc)").clicked() {
+                        close = true;
+                    }
+                });
+                if let Some(pressed) = crate::shortcuts::held_now().filter(|_| !close) {
+                    *key = pressed;
+                    close = true;
+                }
+                if close || modal.should_close() {
+                    ui.data_mut(|d| d.remove::<u64>(record_id));
+                }
+            }
+            let name = crate::shortcuts::key_name(key);
+            if let Some(name) = &name {
+                if let Some((_, other)) = used.iter().find(|(k, _)| k == name) {
+                    ui.add(egui::Label::new(RichText::new(format!("{name} is already the hotkey of \"{other}\": both will go.")).color(l.warn).small()).wrap());
+                }
+                if let Some(warning) = crate::shortcuts::key_warning(key) {
+                    ui.add(egui::Label::new(RichText::new(warning).color(l.warn).small()).wrap());
+                }
+            }
+            let (text, color) = match name {
+                None => ("No hotkey: it goes only when asked for by another program, by its name.".to_owned(), l.text_faint),
+                Some(name) => (format!("Goes when you press {name}, in any program."), l.good),
             };
             ui.add(egui::Label::new(RichText::new(text).color(color).small()).wrap());
         }
@@ -1393,8 +1448,9 @@ fn trigger_editor(
         Then::Prop { show: true, .. } => 2,
         Then::Prop { show: false, .. } => 3,
         Then::Animation { .. } => 4,
+        Then::Avatar { .. } => 5,
     };
-    let names = ["Load a scene", "Take a scene's pose", "Show a prop", "Hide a prop", "Play an animation"];
+    let names = ["Load a scene", "Take a scene's pose", "Show a prop", "Hide a prop", "Play an animation", "Switch to another avatar"];
     row(ui, l, "Do", |ui| {
         egui::ComboBox::from_id_salt("trigger_do")
             .width(ui.available_width())
@@ -1406,12 +1462,18 @@ fn trigger_editor(
                         let (file, prop) = match &trigger.then {
                             Then::Scene { file } | Then::Pose { file } => (file.clone(), String::new()),
                             Then::Prop { name, .. } => (String::new(), name.clone()),
-                            Then::Animation { .. } => (String::new(), String::new()),
+                            Then::Animation { .. } | Then::Avatar { .. } => (String::new(), String::new()),
+                        };
+                        let clip = match &trigger.then {
+                            Then::Animation { file } => file.clone(),
+                            Then::Avatar { animation, .. } => animation.clone(),
+                            _ => String::new(),
                         };
                         trigger.then = match i {
                             0 => Then::Scene { file },
                             1 => Then::Pose { file },
-                            4 => Then::Animation { file: String::new() },
+                            4 => Then::Animation { file: clip },
+                            5 => Then::Avatar { file: String::new(), animation: clip },
                             2 => Then::Prop { name: prop, show: true },
                             _ => Then::Prop { name: prop, show: false },
                         };
@@ -1460,6 +1522,39 @@ fn trigger_editor(
             if info.clips.is_empty() {
                 ui.label(RichText::new("No animations yet: add one in Avatar & pose, Animations.").color(l.text_faint).small());
             }
+        }
+        Then::Avatar { file, animation } => {
+            row(ui, l, "Avatar", |ui| {
+                let shown = if file.is_empty() { "Pick an avatar".to_owned() } else { crate::settings::avatar_key(file) };
+                egui::ComboBox::from_id_salt("trigger_avatar").width(ui.available_width()).selected_text(shown).show_ui(ui, |ui| {
+                    for entry in info.avatars {
+                        if ui.selectable_label(*file == entry.file, &entry.name).clicked() {
+                            file.clone_from(&entry.file);
+                        }
+                    }
+                });
+            });
+            row(ui, l, "Then play", |ui| {
+                let shown = info.clips.iter().find(|(f, _)| f == animation).map_or("Nothing", |(_, name)| name.as_str()).to_owned();
+                egui::ComboBox::from_id_salt("trigger_avatar_clip").width(ui.available_width()).selected_text(shown).show_ui(ui, |ui| {
+                    if ui.selectable_label(animation.is_empty(), "Nothing").clicked() {
+                        animation.clear();
+                    }
+                    for (clip, name) in info.clips {
+                        if ui.selectable_label(animation == clip, name).clicked() {
+                            animation.clone_from(clip);
+                        }
+                    }
+                });
+            });
+            ui.add(
+                egui::Label::new(
+                    RichText::new("With a time under Lasts, the avatar you had comes back after it. The other avatar has its own triggers: this one isn't among them unless you import it there.")
+                        .color(l.text_faint)
+                        .small(),
+                )
+                .wrap(),
+            );
         }
         Then::Prop { name, .. } => {
             row(ui, l, "Prop", |ui| {
@@ -1667,7 +1762,7 @@ fn scene_look_cards(
             slider_row(ui, l, "Side", &mut output.camera_side, -2.0..=2.0, " m", 2);
             ui.add(
                 egui::Label::new(
-                    RichText::new("Turn and Tilt move the camera round the avatar; Side slides it. Dragging the avatar in the preview and the face cutouts are made for the view from the front.")
+                    RichText::new("Turn and Tilt move the camera round the avatar; Side slides it. By mouse, over the picture: hold the right button to turn, the middle one (or Shift and the right) to slide, Shift and the wheel for nearer and farther. Dragging the avatar and the face cutouts are made for the view from the front.")
                         .color(l.text_faint)
                         .small(),
                 )
@@ -1909,7 +2004,7 @@ fn kick_card(ui: &mut Ui, l: &Look, settings: &mut Settings, info: &PanelInfo, a
         }
         ui.add(
             egui::Label::new(
-                RichText::new("No sign-in: Snapera listens to the channel's public chat, as Kick's own page does. Chat commands only for now; follows and subs aren't heard.")
+                RichText::new("No sign-in: Snapera listens to the channel's public chat, as Kick's own page does. Chat commands, follows, subs and gifted subs (Kick doesn't say who followed).")
                     .color(l.text_faint)
                     .small(),
             )
@@ -2116,13 +2211,24 @@ fn triggers_section(
     {
         ui.add_space(10.0);
         let mut remove = false;
+        // The other triggers' keys, to say when one is taken.
+        let used: Vec<(String, String)> = settings
+            .triggers
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| *i != index)
+            .filter_map(|(_, t)| match &t.when {
+                When::Shortcut { key } => Some((crate::shortcuts::key_name(key)?, t.name.clone())),
+                _ => None,
+            })
+            .collect();
         let trigger = &mut settings.triggers[index];
         card(
             ui,
             l,
             "Selected trigger",
             |ui| remove = button(ui, l, "Delete").clicked(),
-            |ui| trigger_editor(ui, l, trigger, &props, info, platform),
+            |ui| trigger_editor(ui, l, trigger, &props, info, platform, &used),
         );
         if remove {
             settings.triggers.remove(index);
@@ -2619,6 +2725,62 @@ fn prop_handles(
     false
 }
 
+/// The camera by mouse, over the preview: the right button held turns it
+/// round the avatar, the middle one (or Shift with the right) slides it,
+/// and Shift with the wheel brings it nearer or farther. It writes the
+/// scene's Framing, as the sliders do. Returns whether it has the mouse.
+fn camera_by_mouse(ui: &mut Ui, image: egui::Rect, response: &egui::Response, settings: &mut Settings) -> bool {
+    if settings.scene.locked {
+        return false;
+    }
+    let held_id = ui.id().with("camera_by_mouse");
+    let (right, middle, shift, delta, scroll, at) = ui.input(|i| {
+        (
+            i.pointer.button_down(egui::PointerButton::Secondary),
+            i.pointer.button_down(egui::PointerButton::Middle),
+            i.modifiers.shift,
+            i.pointer.delta(),
+            i.smooth_scroll_delta,
+            i.pointer.hover_pos(),
+        )
+    });
+    // It starts over the picture, and then goes on wherever the mouse is.
+    let was: bool = ui.data(|d| d.get_temp(held_id)).unwrap_or(false);
+    let over = response.hovered() || at.is_some_and(|p| image.contains(p) && response.contains_pointer());
+    let held = (right || middle) && (was || over);
+    if held != was {
+        ui.data_mut(|d| d.insert_temp(held_id, held));
+    }
+    let o = &mut settings.output;
+    if held && delta != Vec2::ZERO {
+        if middle || shift {
+            // (As far as the picture moves at the avatar's distance.)
+            let per_point = 2.0 * o.camera_distance.max(0.1) * (o.camera_fov.to_radians() / 2.0).tan() / image.height().max(1.0);
+            o.camera_side = (o.camera_side - delta.x * per_point).clamp(-2.0, 2.0);
+            o.camera_height = (o.camera_height + delta.y * per_point).clamp(0.0, 2.5);
+        } else {
+            let mut yaw = o.camera_yaw - delta.x * 0.4;
+            if yaw > 180.0 {
+                yaw -= 360.0;
+            } else if yaw < -180.0 {
+                yaw += 360.0;
+            }
+            o.camera_yaw = yaw;
+            o.camera_pitch = (o.camera_pitch + delta.y * 0.3).clamp(-60.0, 60.0);
+        }
+    }
+    // (Shift turns the wheel sideways on some systems.)
+    let wheel = if scroll.y != 0.0 { scroll.y } else { scroll.x };
+    let zoomed = over && shift && wheel != 0.0;
+    if zoomed {
+        o.camera_distance = (o.camera_distance * (1.0 - wheel * 0.002)).clamp(0.3, 6.0);
+    }
+    if held {
+        ui.ctx().set_cursor_icon(if middle || shift { egui::CursorIcon::Move } else { egui::CursorIcon::Grabbing });
+    }
+    held || zoomed
+}
+
 /// Moves or resizes the avatar by dragging or scrolling over the preview.
 /// Dragging in the output preview moves the prop under the mouse, or else
 /// the avatar (unless its position is locked). Scrolling resizes whichever
@@ -2631,6 +2793,9 @@ fn drag_preview(
     info: &PanelInfo,
 ) {
     let response = ui.interact(image, ui.id().with("drag_preview"), Sense::click_and_drag());
+    if camera_by_mouse(ui, image, &response, settings) {
+        return;
+    }
     if prop_handles(ui, image, &response, settings, state, info) {
         return;
     }
@@ -3286,6 +3451,7 @@ fn shortcuts_legend(ui: &mut Ui, l: &Look, area: egui::Rect, settings: &mut Sett
         ("R", "Turn around"),
     ];
     keys.extend([("Drag", "Move"), ("Scroll", "Resize"), ("Click prop", "Edit it")]);
+    keys.extend([("Right-drag", "Turn camera"), ("Middle-drag", "Slide camera"), ("Shift + scroll", "Camera distance")]);
     keys.extend([("Ctrl + scroll", "UI size"), ("H", "Hide this")]);
 
     // Lay the chips out left to right, wrapping, then draw from the bottom up.
@@ -3854,7 +4020,7 @@ fn prop_library_card(
 
 /// Which files "+ Add" takes, and where to find them, under its card's title.
 /// What avatars can be, in Live (it also takes rigged characters).
-const AVATAR_FORMATS: &str = "VRM (.vrm), version 0.x or 1.0, or a rigged character (.glb, .fbx, .gltf with its files, or the .zip it came in)";
+const AVATAR_FORMATS: &str = "VRM (.vrm), version 0.x or 1.0, or a character Snapera makes into one: rigged .glb, .fbx or .gltf with its files, an MMD model (.pmx), a Unity package (.unitypackage), or the .zip any of them came in";
 const AVATAR_NOTE: &str = "VRoid Studio, VRoid Hub, Open Source Avatars and most VTuber avatar shops (BOOTH, Gumroad) offer VRM. \
 A rigged .glb or .fbx character (Mixamo, Sketchfab, games) is made into a VRM when added: its bones and face shapes are found by their names. \
 Other formats (PMX, Blender files, Unity packages) need converting first, for example with Blender or UniVRM.";

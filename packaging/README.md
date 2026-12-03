@@ -6,7 +6,7 @@ It builds a release copy with DLSS in its own build folder
 (`target\package`, with Microsoft's Visual C++ runtime built in so players
 install nothing), then makes:
 
-- `dist\Snapera-Live-<version>-windows.zip`: the no-install version;
+- `dist\Snapera-Live-<version>-windows-portable.zip`: the no-install version;
 - `dist\Snapera-Live-<version>-setup.exe` and `...-windows-setup.zip`: the
   installer (see below).
 

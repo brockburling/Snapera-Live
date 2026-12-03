@@ -85,6 +85,9 @@ fn toggle_controls_key(
     mut panel: ResMut<Panel>,
     mut settings: ResMut<AppSettings>,
 ) {
+    if crate::shortcuts::recording() {
+        return;
+    }
     if keys.just_pressed(KeyCode::F1) {
         panel.state.clean = !panel.state.clean;
     }
@@ -426,7 +429,7 @@ fn draw_panel(
         let z = i.modifiers.command && i.key_pressed(egui::Key::Z);
         (z && !i.modifiers.shift, (z && i.modifiers.shift) || (i.modifiers.command && i.key_pressed(egui::Key::Y)))
     });
-    let free = !ctx.wants_keyboard_input() && !settings.scene.locked;
+    let free = !ctx.wants_keyboard_input() && !settings.scene.locked && !crate::shortcuts::recording();
     let step = match (back && free, forward && free) {
         (true, _) => Some(false),
         (_, true) => Some(true),
@@ -789,6 +792,7 @@ fn draw_panel(
                     Err(err) => warn!("Could not remove {file}: {err}"),
                 }
                 *library = library::scan();
+                browse.forget(&file);
                 // If it was in use, switch to another avatar.
                 if settings.avatar.file == file
                     && let Some(next) = library.avatars.first()
@@ -802,6 +806,7 @@ fn draw_panel(
                     Err(err) => warn!("Could not remove {file}: {err}"),
                 }
                 *library = library::scan();
+                browse.forget(&file);
                 // Take it out of the scene too.
                 settings.props.retain(|p| p.file != file);
             }

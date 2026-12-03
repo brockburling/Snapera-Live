@@ -38,13 +38,15 @@ enum KindChoice {
 
 pub fn browse_section(ui: &mut Ui, l: &Look, state: &mut BrowseUi, kept: &mut crate::browse::BrowseSettings, info: &PanelInfo, actions: &mut Vec<Action>) {
     let view = &info.browse;
-    let crate::browse::BrowseSettings { without, sketchfab_all, not_avatars, .. } = kept;
+    let crate::browse::BrowseSettings { without, sketchfab_all, sketchfab_unanimated, any_face, not_avatars, worked, .. } = kept;
     // (The sites left out, and how wide Sketchfab is searched, are
     // remembered in the settings.)
     if state.query.without != *without {
         state.query.without = without.clone();
     }
     state.query.sketchfab_all = *sketchfab_all;
+    state.query.sketchfab_animated = !*sketchfab_unanimated;
+    state.query.face_only = !*any_face;
     // The first look searches by itself (what's popular).
     if !view.searched && !view.searching {
         actions.push(Action::BrowseSearch(state.query.clone()));
@@ -101,6 +103,8 @@ pub fn browse_section(ui: &mut Ui, l: &Look, state: &mut BrowseUi, kept: &mut cr
                     (some, _) => format!("{} of {} sites", some.len(), Site::ALL.len()),
                 };
                 egui::ComboBox::from_id_salt("browse_site").selected_text(shown).width(190.0).show_ui(ui, |ui| {
+                    // (Room for the longest name and its "only" beside it.)
+                    ui.set_min_width(l.text_size * 19.0);
                     if ui.selectable_label(without.is_empty(), "All sites").clicked() {
                         without.clear();
                     }
@@ -131,12 +135,42 @@ pub fn browse_section(ui: &mut Ui, l: &Look, state: &mut BrowseUi, kept: &mut cr
                 row(ui, l, "Face", |ui| {
                     if ui
                         .checkbox(&mut q.face_only, "Only avatars with face expressions")
-                        .on_hover_text("VRM avatars have them. Rigged characters (Poly Pizza, Sketchfab) are made into VRM when downloaded, and many have no face shapes: then only the head and body follow you.")
+                        .on_hover_text("VRM avatars have them. From Sketchfab, only characters tagged for their face shapes (blendshapes, shapekeys, ARKit, visemes): Sketchfab can't say what a character really has, so some still won't; one you've downloaded that had none is left out from then on. Poly Pizza's have none.")
                         .changed()
                     {
+                        *any_face = !q.face_only;
                         state.dirty = true;
                     }
                 });
+                // The ones this leaves out for having had no face when
+                // downloaded: said, and shown on request.
+                let faceless = worked.iter().filter(|w| !w.ends_with("|face")).count();
+                if q.face_only && faceless > 0 {
+                    row(ui, l, "", |ui| {
+                        let (text, link) = if q.show_faceless {
+                            (format!("Showing the {faceless} you've downloaded that had no face"), "Leave them out")
+                        } else {
+                            (format!("Leaving out {faceless} you've downloaded that had no face"), "Show them")
+                        };
+                        ui.label(RichText::new(text).color(l.text_dim).small());
+                        if ui.link(RichText::new(link).small()).clicked() {
+                            q.show_faceless = !q.show_faceless;
+                            state.dirty = true;
+                        }
+                    });
+                }
+                if !without.contains(&crate::browse_api::Site::Sketchfab) {
+                    row(ui, l, "Skeleton", |ui| {
+                        if ui
+                            .checkbox(&mut q.sketchfab_animated, "Sketchfab: only animated characters")
+                            .on_hover_text("Sketchfab's search can't tell whether a character has a skeleton; it can tell whether it has an animation, and one that has nearly always has a whole skeleton. Fewer characters, far fewer statues.")
+                            .changed()
+                        {
+                            *sketchfab_unanimated = !q.sketchfab_animated;
+                            state.dirty = true;
+                        }
+                    });
+                }
                 if !q.face_only && !without.contains(&crate::browse_api::Site::Sketchfab) {
                     row(ui, l, "Sketchfab", |ui| {
                         let mut strict = !q.sketchfab_all;
@@ -418,9 +452,10 @@ fn tile(ui: &mut Ui, l: &Look, state: &BrowseUi, info: &PanelInfo, item: &Item, 
             ui.add(egui::Label::new(RichText::new(&item.license).color(l.text_faint).small()).truncate())
                 .on_hover_text(&item.license);
         }
-        if let Some(size) = item.size {
-            ui.label(RichText::new(format!("{:.1} MB", size as f64 / 1_048_576.0)).color(l.text_faint).small());
-        }
+        // The kind of file it is, and its size where the site says.
+        let size = item.size.map_or(String::new(), |s| format!(" · {:.1} MB", s as f64 / 1_048_576.0));
+        ui.label(RichText::new(format!("{}{size}", item.site.file_kind())).color(l.text_faint).small())
+            .on_hover_text("The kind of file the download is. Snapera makes glTF and GLB characters into VRM avatars itself.");
         ui.add_space(2.0);
         item_actions(ui, l, info, item, actions);
     });
@@ -518,7 +553,7 @@ pub fn preview_card(ui: &mut Ui, l: &Look, state: &mut BrowseUi, info: &PanelInf
         });
         let by = if item.author.is_empty() { String::new() } else { format!("by {} · ", item.author) };
         let size = item.size.map_or(String::new(), |s| format!(" · {:.1} MB", s as f64 / 1_048_576.0));
-        ui.label(RichText::new(format!("{by}{} · {}{size}", item.site.name(), item.license)).color(l.text_dim).small());
+        ui.label(RichText::new(format!("{by}{} · {} · {}{size}", item.site.name(), item.site.file_kind(), item.license)).color(l.text_dim).small());
         ui.add_space(6.0);
         // The view: square-ish, filling what's left above the buttons.
         let below = 74.0;

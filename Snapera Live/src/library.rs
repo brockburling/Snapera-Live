@@ -65,7 +65,7 @@ pub struct Dialogs {
 /// VRM on the way in, see `glb_avatar`).
 const AVATAR_EXT: [&str; 2] = ["vrm", "glb"];
 /// What "Add avatar" takes: also a `.gltf` with its files beside it.
-const ADD_AVATAR_EXT: [&str; 5] = ["vrm", "glb", "gltf", "fbx", "zip"];
+const ADD_AVATAR_EXT: [&str; 7] = ["vrm", "glb", "gltf", "fbx", "pmx", "zip", "unitypackage"];
 /// What "Add prop" takes: also FBX, made into a .glb on the way in.
 const ADD_PROP_EXT: [&str; 5] = ["glb", "gltf", "vrm", "fbx", "zip"];
 /// Avatars in the library: also those downloaded from VRoid Hub, which are
@@ -480,7 +480,7 @@ fn finish_dialogs(
         // A zip as it was downloaded: unpacked to a folder of its own (taken
         // away again below), and the model inside is what's added.
         let mut unpacked = None;
-        let path = if has_ext(&path, &["zip"]) {
+        let path = if has_ext(&path, &["zip", "unitypackage"]) {
             match unpack(&path) {
                 Ok((folder, model)) => {
                     info!("Unpacked {}: adding {}", path.display(), model.display());
@@ -489,7 +489,7 @@ fn finish_dialogs(
                 }
                 Err(why) => {
                     warn!("Could not add {}: {why}", path.display());
-                    notice = Some((false, format!("Couldn't use that zip: {why}.")));
+                    notice = Some((false, format!("Couldn't use that {}: {why}.", if has_ext(&path, &["unitypackage"]) { "Unity package" } else { "zip" })));
                     continue;
                 }
             }
@@ -497,11 +497,15 @@ fn finish_dialogs(
             path
         };
         let _tidy = Tidy(unpacked);
-        if kind == Kind::Avatar && has_ext(&path, &["glb", "gltf", "fbx"]) {
+        if kind == Kind::Avatar && has_ext(&path, &["glb", "gltf", "fbx", "pmx"]) {
             match import_character(&path) {
                 Ok((file, made)) => {
                     info!("Added {file} (made into a VRM: {made:?})");
-                    notice = Some((true, made_note(&made)));
+                    let mut note = made_note(&made);
+                    if has_ext(&path, &["pmx"]) {
+                        note.push_str(" This is an MMD model, made into Snapera's own kind of avatar to be used here. Many MMD models come with rules against converting, changing or passing them on: read the note that came with it before you use it on stream.");
+                    }
+                    notice = Some((true, note));
                     settings.avatar.file = file;
                 }
                 Err(why) => {
@@ -560,14 +564,18 @@ pub(crate) fn unpack(zip: &Path) -> Result<(PathBuf, PathBuf), String> {
     let into = folder.join(stem);
     let result = (|| {
         let mut left = ZIP_MOST_BYTES;
-        unpack_into(zip, &into, &mut left)?;
+        if has_ext(zip, &["unitypackage"]) {
+            crate::unity_package::unpack_into(zip, &into, &mut left)?;
+        } else {
+            unpack_into(zip, &into, &mut left)?;
+        }
         // Zips inside (one level: no zip bombs).
         for inner in files_under(&into).into_iter().filter(|f| has_ext(f, &["zip"])) {
             let beside = inner.with_extension("");
             unpack_into(&inner, &beside, &mut left)?;
         }
         let files = files_under(&into);
-        for kind in ["vrm", "glb", "gltf", "fbx"] {
+        for kind in ["vrm", "glb", "gltf", "fbx", "pmx"] {
             let best = files.iter().filter(|f| has_ext(f, &[kind])).max_by_key(|f| std::fs::metadata(f).map_or(0, |m| m.len()));
             if let Some(best) = best {
                 return Ok(best.clone());
@@ -576,7 +584,7 @@ pub(crate) fn unpack(zip: &Path) -> Result<(PathBuf, PathBuf), String> {
         if files.iter().any(|f| has_ext(f, &["rar", "7z"])) {
             return Err("the model inside is in a .rar or .7z archive, which Snapera can't open: unpack that one yourself and add the model file".to_owned());
         }
-        Err("there's no model in it Snapera can use (.vrm, .glb, .gltf or .fbx)".to_owned())
+        Err("there's no model in it Snapera can use (.vrm, .glb, .gltf, .fbx or .pmx)".to_owned())
     })();
     match result {
         Ok(model) => Ok((folder, model)),
@@ -651,7 +659,15 @@ pub fn import_character(source: &Path) -> Result<(String, crate::glb_avatar::Mad
     let bytes = if gltf {
         crate::glb_avatar::gltf_to_glb(source)?
     } else if fbx {
-        crate::fbx_model::fbx_to_glb(source)?
+        let mut glb = crate::fbx_model::fbx_to_glb(source)?;
+        // (From a Unity package: with its materials' toon shading.)
+        let toon = crate::unity_package::toon_materials(&mut glb, source);
+        if toon > 0 {
+            info!("{toon} materials given the toon shading they had in Unity");
+        }
+        glb
+    } else if has_ext(source, &["pmx"]) {
+        crate::pmx_model::pmx_to_glb(source)?
     } else {
         std::fs::read(source).map_err(|e| e.to_string())?
     };
@@ -687,7 +703,8 @@ pub fn made_note(made: &crate::glb_avatar::Made) -> String {
     } else {
         let mut e = made.expressions.clone();
         e.sort();
-        format!("face shapes: {}", e.join(", "))
+        let how = if made.guessed { " (some worked out from what they move: the face-shape editor shows which, and can change them)" } else { "" };
+        format!("face shapes: {}{how}", e.join(", "))
     };
     let legs = if made.no_legs { " It has no legs (fine at a desk)." } else { "" };
     let missing = if made.missing.is_empty() {
@@ -695,7 +712,12 @@ pub fn made_note(made: &crate::glb_avatar::Made) -> String {
     } else {
         format!(" Some bones weren't found ({}): those parts won't move.", made.missing.join(", "))
     };
-    format!("Made it into a VRM avatar: {} bones, {face}.{legs}{missing}", made.bones)
+    let sways = match made.sways {
+        0 => String::new(),
+        1 => " One part of it sways as you move.".to_owned(),
+        n => format!(" {n} parts of it sway as you move (hair, tails, cloth)."),
+    };
+    format!("Made it into a VRM avatar: {} bones, {face}.{legs}{missing}{sways}", made.bones)
 }
 
 /// Moves a library file (path inside `assets`) to the Recycle Bin, and the

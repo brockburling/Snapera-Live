@@ -1,6 +1,6 @@
 [package]
 name = "snapera-live"
-version = "1.8.0"
+version = "1.9.0"
 edition = "2024"
 build = "build.rs"
 description = "Snapera Live: your face-tracked avatar, live for streams and calls."
@@ -29,7 +29,7 @@ snapera-vcam-shared = { path = "../vcam-shared" }
 # Shared with Snapera Create: the look, paths, the link between the apps.
 snapera-shared = { path = "../shared" }
 # Reads the app icon (already used by Bevy).
-image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp", "tga"] }
 # Talking to Twitch: its sign-in and requests (ureq) and its event feed
 # (a WebSocket). ureq also fetches NVIDIA's DLSS library when it's missing.
 ureq = "2.12"

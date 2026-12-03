@@ -104,6 +104,66 @@ pub fn key_name(text: &str) -> Option<String> {
     Some(parts.join("+"))
 }
 
+/// When the key recorder was last open, in milliseconds since the app
+/// started (keys pressed for it aren't shortcuts).
+static RECORDING: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn clock() -> u64 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64 + 1000
+}
+
+/// The key recorder is open (said every frame it is).
+pub fn recording_now() {
+    RECORDING.store(clock(), Ordering::Relaxed);
+}
+
+/// Whether a key is being recorded: Snapera's own keys and the triggers'
+/// stay quiet meanwhile.
+pub fn recording() -> bool {
+    clock().saturating_sub(RECORDING.load(Ordering::Relaxed)) < 300
+}
+
+/// The key held right now, as a trigger's key is written ("Ctrl+Shift+F5",
+/// "Numpad3"), once one that isn't Ctrl, Shift or Alt is down.
+pub fn held_now() -> Option<String> {
+    let key = (0x30..=0x39u16).chain(0x41..=0x5A).chain(0x60..=0x69).chain(0x70..=0x87).find(|k| down(*k))?;
+    let mut text = String::new();
+    for (code, name) in [(0x11u16, "Ctrl+"), (0x10, "Shift+"), (0x12, "Alt+")] {
+        if down(code) {
+            text.push_str(name);
+        }
+    }
+    let name = match key {
+        k @ 0x60..=0x69 => format!("Numpad{}", k - 0x60),
+        k @ 0x70..=0x87 => format!("F{}", k - 0x70 + 1),
+        k => char::from(k as u8).to_string(),
+    };
+    key_name(&(text + &name))
+}
+
+/// What's risky about a key, if anything: one Snapera uses itself, or a
+/// letter or digit alone.
+pub fn key_warning(key: &str) -> Option<String> {
+    let combo = parse_key(key)?;
+    let name = key_name(key)?;
+    let own = match name.as_str() {
+        "F1" => Some("hides and shows the controls"),
+        "H" => Some("shows the list of keys"),
+        "T" => Some("switches tracking on and off"),
+        "C" => Some("recalibrates"),
+        "R" => Some("turns the avatar around"),
+        "Ctrl+Z" | "Ctrl+Shift+Z" | "Ctrl+Y" => Some("is undo and redo"),
+        _ => None,
+    };
+    if let Some(own) = own {
+        return Some(format!("{name} already {own} in Snapera: both will happen."));
+    }
+    typed_too(combo).then(|| {
+        format!("{name} alone is a key you type and games use: the trigger goes every time it's pressed, in any program. Hold Ctrl or Alt with it, or use an F key.")
+    })
+}
+
 /// A letter or digit alone: also what typing makes.
 fn typed_too(combo: Combo) -> bool {
     !combo.ctrl && !combo.alt && (0x30..=0x5A).contains(&combo.key)
@@ -132,6 +192,7 @@ fn held(combo: Combo, down: impl Fn(u16) -> bool) -> bool {
 /// Sets off the triggers whose key was just pressed.
 fn watch_keys(settings: Res<AppSettings>, events: Res<StreamEvents>, typing: Option<Res<crate::ui::Typing>>, mut were_down: Local<HashSet<String>>) {
     let typing = typing.is_some_and(|t| t.0);
+    let recording = recording();
     let mut now_down = HashSet::new();
     for trigger in settings.triggers.iter().filter(|t| t.enabled) {
         let When::Shortcut { key } = &trigger.when else { continue };
@@ -140,7 +201,7 @@ fn watch_keys(settings: Res<AppSettings>, events: Res<StreamEvents>, typing: Opt
         if typing && typed_too(combo) {
             continue;
         }
-        if held(combo, down) && now_down.insert(name.clone()) && !were_down.contains(&name) {
+        if held(combo, down) && now_down.insert(name.clone()) && !were_down.contains(&name) && !recording {
             events.push(StreamEvent::Shortcut { key: name });
         }
     }

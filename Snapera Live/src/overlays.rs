@@ -41,3 +41,73 @@ fn block_extension_points() {
         )
     };
 }
+
+/// The files of other programs loaded inside Snapera right now: what isn't
+/// Windows' own, Snapera's, or the graphics card maker's. Overlays and
+/// recorders that got in all the same show up here (they push themselves
+/// into running programs, which Windows gives no way to refuse).
+#[cfg(windows)]
+pub fn hooked() -> Vec<String> {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentProcess() -> isize;
+        fn K32EnumProcessModules(process: isize, modules: *mut isize, bytes: u32, needed: *mut u32) -> i32;
+        fn GetModuleFileNameW(module: isize, name: *mut u16, size: u32) -> u32;
+    }
+    let mut modules = vec![0isize; 2048];
+    let mut needed = 0u32;
+    // SAFETY: the list and its size in bytes are given; `needed` is ours.
+    let ok = unsafe { K32EnumProcessModules(GetCurrentProcess(), modules.as_mut_ptr(), (modules.len() * size_of::<isize>()) as u32, &raw mut needed) };
+    if ok == 0 {
+        return Vec::new();
+    }
+    modules.truncate((needed as usize / size_of::<isize>()).min(modules.len()));
+    let ours = std::env::current_exe().ok().and_then(|e| e.parent().map(|p| p.to_string_lossy().to_lowercase()));
+    let windows = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".into()).to_lowercase();
+    let mut out = Vec::new();
+    for module in modules {
+        let mut name = [0u16; 1024];
+        // SAFETY: the buffer and its length are given.
+        let len = unsafe { GetModuleFileNameW(module, name.as_mut_ptr(), name.len() as u32) } as usize;
+        let path = String::from_utf16_lossy(&name[..len.min(name.len())]);
+        if is_outside(&path, &windows, ours.as_deref()) {
+            out.push(path);
+        }
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
+#[cfg(not(windows))]
+pub fn hooked() -> Vec<String> {
+    Vec::new()
+}
+
+/// Whether a loaded file is another program's (see [`hooked`]).
+fn is_outside(path: &str, windows: &str, ours: Option<&str>) -> bool {
+    let low = path.to_lowercase();
+    !(low.is_empty()
+        || low.starts_with(windows)
+        || ours.is_some_and(|o| low.starts_with(o))
+        || low.contains("\\nvidia corporation\\")
+        || low.contains("\\nvidia\\")
+        || low.contains("\\amd\\")
+        || low.contains("\\intel\\"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_outside;
+
+    #[test]
+    fn tells_other_programs_files_from_its_own() {
+        let (windows, ours) = ("c:\\windows", Some("c:\\program files\\snapera live"));
+        assert!(is_outside("C:\\Program Files (x86)\\Overwolf\\0.317.0.19\\OWClient.dll", windows, ours));
+        assert!(is_outside("C:\\ProgramData\\obs-studio-hook\\graphics-hook64.dll", windows, ours));
+        assert!(!is_outside("C:\\Windows\\System32\\vulkan-1.dll", windows, ours));
+        assert!(!is_outside("C:\\Program Files\\Snapera Live\\snapera-live.exe", windows, ours));
+        assert!(!is_outside("C:\\Program Files\\NVIDIA Corporation\\NvTelemetry\\NvTelemetryAPI64.dll", windows, ours));
+        assert!(!is_outside("C:\\ProgramData\\NVIDIA\\NGX\\models\\dlss\\x.bin", windows, ours));
+    }
+}

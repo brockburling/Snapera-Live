@@ -20,6 +20,11 @@
 mod logfile;
 mod avatar;
 mod calibrate;
+mod decals;
+mod face_guess;
+mod pmx_model;
+mod sway;
+mod unity_package;
 mod idle;
 mod locked;
 mod browse;

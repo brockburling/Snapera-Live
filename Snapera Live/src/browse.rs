@@ -95,6 +95,13 @@ pub struct BrowseSettings {
     /// Sketchfab avatars: everything tagged "rigged", not only characters
     /// made for avatars.
     pub sketchfab_all: bool,
+    /// Sketchfab avatars: also characters without an animation (to start
+    /// with only animated ones are shown: a surer sign of a skeleton than
+    /// any tag).
+    pub sketchfab_unanimated: bool,
+    /// Avatars: also ones without face expressions (to start with only
+    /// those with them are shown).
+    pub any_face: bool,
 }
 
 impl BrowseSettings {
@@ -333,6 +340,7 @@ impl Browse {
         };
         // The sites' finds, taken in turn, so one site doesn't fill the top.
         let mut items = Vec::new();
+        let faces_only = s.query.face_only && !s.query.show_faceless && s.query.kind == Some(api::Kind::Avatar);
         let lists: Vec<&Vec<Item>> = s.found.values().collect();
         let longest = lists.iter().map(|l| l.len()).max().unwrap_or(0);
         for i in 0..longest {
@@ -341,6 +349,8 @@ impl Browse {
                 // that just happened and its message is still showing.)
                 if let Some(item) = list.get(i)
                     && (!s.not_avatars.contains(&not_avatar_key(item)) || s.downloads.contains_key(&(item.site, item.id.clone())))
+                    // (Nor, when faces are asked for, ones known to have none.)
+                    && !(faces_only && s.worked.get(&not_avatar_key(item)) == Some(&false) && !s.downloads.contains_key(&(item.site, item.id.clone())))
                 {
                     items.push(item.clone());
                 }
@@ -749,6 +759,12 @@ impl Browse {
                 }
             })
             .ok();
+    }
+
+    /// A library file was removed: what was downloaded as it can be
+    /// downloaded again.
+    pub fn forget(&self, file: &str) {
+        self.lock().downloads.retain(|_, d| !matches!(d, Download::Done(f) if f == file));
     }
 
     /// Downloads an item into the library.

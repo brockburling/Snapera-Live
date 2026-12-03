@@ -1,7 +1,7 @@
 @echo off
 rem Makes the Snapera Live download for itch.io (see packaging\README.md):
 rem builds a release copy with DLSS, then puts it together in
-rem dist\Snapera Live and zips it as dist\Snapera-Live-<version>-windows.zip.
+rem dist\Snapera Live and zips it as dist\Snapera-Live-<version>-windows-portable.zip.
 setlocal
 set "ROOT=%~dp0"
 set "DLSS_SDK=%ROOT%third_party\DLSS"

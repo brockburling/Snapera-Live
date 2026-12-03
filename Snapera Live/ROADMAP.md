@@ -103,6 +103,11 @@
   that out was refused as unauthorized access, so it was left. Needs the
   user's decision, or an official way.
 
+- **1.9.0** (2026-12-03): MMD models (.pmx) and Unity packages as avatars,
+  Arktoon's toon shading kept, sway for hair and tails, unnamed face shapes
+  found by what they move, the camera by mouse, hips that move in
+  animations, Kick follows and subs, triggers that switch avatars, and a
+  recorded hotkey.
 - **1.8.0** (2026-12-02): a headset and its controllers read straight from
   SteamVR (`steamvr`: SteamVR's own library loaded from where it's
   installed, asked through its C function table; background app, nothing

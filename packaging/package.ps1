@@ -8,7 +8,7 @@ $dist = Join-Path $root 'dist'
 # are left in dist. (The folder is the input for the zip and the installer.)
 $stage = Join-Path $root 'target\package\stage'
 $out = Join-Path $stage 'Snapera Live'
-$zip = Join-Path $dist "Snapera-Live-$version-windows.zip"
+$zip = Join-Path $dist "Snapera-Live-$version-windows-portable.zip"
 
 foreach ($file in 'snapera-live.exe', 'snapera_vcam.dll', 'nvngx_dlss.dll') {
     if (-not (Test-Path (Join-Path $bin $file))) { throw "$file is missing from $bin (did the build finish?)" }

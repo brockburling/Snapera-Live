@@ -9,8 +9,10 @@
 //!
 //! While a clip plays its bones are turned by it, over what tracking
 //! posed, easing in and out; bones it doesn't have (and the face) carry on
-//! as they were. Where the hips move to isn't taken: the avatar stays in
-//! its place.
+//! as they were. Where the hips move to is taken too, as a share of how
+//! high the clip's hips rest, so a step is a step on a small avatar and a
+//! tall one: up and down from rest, and sideways and forward from where
+//! the clip starts (the avatar sets off from where it is).
 //!
 //! Clips live in the library's `animations` folder. Triggers can play
 //! them (`Then::Animation`).
@@ -40,6 +42,8 @@ struct Track {
 pub struct Clip {
     /// By the bone's name as `rig` has it ("LeftUpperArm").
     tracks: HashMap<String, Track>,
+    /// Where the hips are over time, in hip heights (see the top).
+    travel: Option<(Vec<f32>, Vec<Vec3>)>,
     pub seconds: f32,
 }
 
@@ -133,12 +137,36 @@ pub fn read_clip(bytes: &[u8]) -> Result<Clip, String> {
     };
     let animation = json["animations"].as_array().and_then(|a| a.first()).ok_or("it has no animation in it")?;
     let mut clip = Clip::default();
+    let world = crate::glb_avatar::world_matrices(json);
     for channel in animation["channels"].as_array().into_iter().flatten() {
+        let Some(node) = channel["target"]["node"].as_u64().map(|n| n as usize).filter(|n| *n < nodes.len()) else { continue };
+        let Some(bone) = bones.get(&node) else { continue };
+        if channel["target"]["path"].as_str() == Some("translation") && bone == "Hips" {
+            let sampler = &animation["samplers"][channel["sampler"].as_u64().unwrap_or(u64::MAX) as usize];
+            let accessor = |key: &str| sampler[key].as_u64().map(|a| &json["accessors"][a as usize]);
+            let (Some(input), Some(output)) = (accessor("input"), accessor("output")) else { continue };
+            let (Some(times), Some(values)) = (floats(&doc, input, 1), floats(&doc, output, 3)) else { continue };
+            let per = if sampler["interpolation"].as_str() == Some("CUBICSPLINE") { 3 } else { 1 };
+            let above = parent[node].and_then(|p| world.get(p).copied()).unwrap_or(Mat4::IDENTITY);
+            let rest_at = world.get(node).map_or(Vec3::ZERO, |m| m.w_axis.truncate());
+            let places: Vec<Vec3> = (0..times.len())
+                .filter_map(|i| {
+                    let at = (i * per + per / 2) * 3;
+                    let v = values.get(at..at + 3)?;
+                    Some(above.transform_point3(Vec3::new(v[0], v[1], v[2])))
+                })
+                .collect();
+            if places.len() == times.len() && !times.is_empty() && rest_at.y.abs() > 1e-4 {
+                let start = places[0];
+                let moves = places.iter().map(|p| Vec3::new(p.x - start.x, p.y - rest_at.y, p.z - start.z) / rest_at.y.abs()).collect();
+                clip.seconds = clip.seconds.max(times[times.len() - 1]);
+                clip.travel = Some((times, moves));
+            }
+            continue;
+        }
         if channel["target"]["path"].as_str() != Some("rotation") {
             continue;
         }
-        let Some(node) = channel["target"]["node"].as_u64().map(|n| n as usize).filter(|n| *n < nodes.len()) else { continue };
-        let Some(bone) = bones.get(&node) else { continue };
         let sampler = &animation["samplers"][channel["sampler"].as_u64().unwrap_or(u64::MAX) as usize];
         let accessor = |key: &str| sampler[key].as_u64().map(|a| &json["accessors"][a as usize]);
         let (Some(input), Some(output)) = (accessor("input"), accessor("output")) else { continue };
@@ -371,6 +399,11 @@ pub(crate) fn apply(time: Res<Time>, mut playing: ResMut<Playing>, mut bones: Qu
         playing.clip = None;
         playing.ending = None;
         playing.file.clear();
+        for (bone, mut transform) in &mut bones {
+            if format!("{:?}", bone.name) == "Hips" && transform.translation != bone.rest_at {
+                transform.translation = bone.rest_at;
+            }
+        }
         return;
     }
     // (Clips are made for a skeleton facing forward: see `remote::facing`.)
@@ -380,6 +413,29 @@ pub(crate) fn apply(time: Res<Time>, mut playing: ResMut<Playing>, mut bones: Qu
         let turn = crate::remote::facing(back, track.at(playing.at));
         let turned = crate::remote::to_local(bone.rest_local, bone.rest_in_root, turn);
         transform.rotation = transform.rotation.slerp(turned, w);
+    }
+    // Where the hips go.
+    if let Some((times, moves)) = &clip.travel {
+        let next = times.partition_point(|t| *t <= playing.at);
+        let moved = if next == 0 {
+            moves[0]
+        } else if next >= times.len() {
+            moves[moves.len() - 1]
+        } else {
+            let (a, b) = (times[next - 1], times[next]);
+            moves[next - 1].lerp(moves[next], if b > a { ((playing.at - a) / (b - a)).clamp(0.0, 1.0) } else { 0.0 })
+        };
+        let moved = if back { Vec3::new(-moved.x, moved.y, -moved.z) } else { moved };
+        for (bone, mut transform) in &mut bones {
+            if format!("{:?}", bone.name) != "Hips" {
+                continue;
+            }
+            // From the avatar's own space into the hips' parent's.
+            let height = bone.rest_matrix.w_axis.y.abs();
+            let above = bone.rest_in_root * bone.rest_local.inverse();
+            let local = above.inverse() * (moved * height) / bone.scale_in_root.max(1e-6);
+            transform.translation = bone.rest_at + local * w;
+        }
     }
 }
 

@@ -407,7 +407,7 @@ fn avatar(ui: &mut Ui, l: &Look, settings: &mut Settings, state: &mut PanelState
     ui.add_space(8.0);
     ui.horizontal(|ui| {
         if button(ui, l, "Add my own file…")
-            .on_hover_text("A .vrm avatar, a rigged .glb, .gltf or .fbx character, or the .zip it was downloaded in")
+            .on_hover_text("A .vrm avatar, a rigged .glb, .gltf or .fbx character, an MMD model (.pmx), a Unity package, or the .zip it was downloaded in")
             .clicked()
         {
             actions.push(Action::AddAvatar);

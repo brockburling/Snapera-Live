@@ -21,19 +21,93 @@ say how it went: https://github.com/brockburling/Snapera-Live/issues
   Capture, SlimeVR or any other VMC program.
 - **iPhone face tracking** (1.7.0): never run against the iFacialMocap
   app.
-- **Triggers on a key, and from other programs** (1.6.0): a key pressed
-  while another program has the keyboard, and the local address called
-  from a Stream Deck or a script, haven't been tried on a real setup.
-- **FSR 4 / 3.1 on Radeon cards**: built on a GeForce card only.
+- **Kick follows, subs and gifted subs** (1.9.0): no channel to try them
+  on. Kick chat commands are tested.
+- **Triggers on a key pressed while another program has the keyboard**
+  (1.6.0). The key recorder, and the local address opened in a browser,
+  are tested.
 - **YouTube's slower checking while nobody chats** (1.6.0): not watched on
   a live channel.
 
+## 1.9.0
+
+- The log says which other programs are hooked into Snapera (overlays
+  and recorders, which can stall it): half a minute after starting,
+  whenever that changes, and when the window freezes.
+- Face shapes without names are found by what they move: a character
+  whose blink and mouth shapes Sketchfab left unnamed gets them linked
+  when it's made into an avatar (blink, each eye's wink, and the mouth
+  for a, o, u and i). A guess: the face-shape editor shows what was
+  picked and can change it. Add such characters again to get it. Tried
+  on one character.
+- Unity packages: add a .unitypackage like a zip and Snapera takes the
+  model and its pictures out of it. Materials made with the Arktoon
+  shader keep their toon shading (where light turns to shade, how dark
+  and how sharp, outline, rim light), as VRM's own toon shading. Other
+  shaders' settings and the bone settings aren't read. Tried on one
+  package.
+- Browse: each tile says what kind of file the download is (glTF, GLB,
+  VRM) above its button. "Only avatars with face expressions" and
+  "Sketchfab: only animated characters" start switched on, and stay as
+  you leave them. With the face filter on, a line says how many
+  downloaded characters it leaves out for having had no face, with
+  "Show them".
+- MMD models: add a .pmx (or the zip it came in) like any character.
+  Snapera reads it itself and makes it into an avatar: the mesh, bones,
+  face shapes (blink, wink, あ い う え お) and pictures (.bmp and .tga
+  too). What MMD's physics moved (hair, skirts) sways on springs. Not
+  read: .pmd, IK, sphere and toon pictures, edge lines. A note reminds
+  you that many MMD models forbid converting or sharing. Tried on one
+  real model.
+- Sway for characters made into avatars: bones named for hair, tails,
+  ears, skirts, ribbons, capes and the like swing as the avatar moves.
+  Add a character again to get it. Tried on one real character.
+- Browse: Sketchfab characters tagged "mmd" are among the avatars.
+- A trigger can switch to another avatar ("Switch to another avatar"),
+  play an animation on it once it's there, and, with a time under
+  Lasts, bring back the avatar you had.
+- Browse: "Sketchfab: only animated characters" (Sketchfab can't be
+  asked for a skeleton, but can for an animation, and those nearly
+  always have one). "Only avatars with face expressions" asks Sketchfab
+  for the face-shape tags alone (blendshapes, shapekeys, ARKit, visemes;
+  VRChat and VRM brought too many without) and leaves out characters
+  you've downloaded that had none. The "From" list's names no longer run
+  into their "only" buttons.
+- The camera's mouse controls are in the legend under the preview.
+- The camera by mouse, over the preview: hold the right button to turn
+  it round the avatar, the middle one (or Shift and the right) to slide
+  it, Shift and the wheel for nearer and farther. It sets the scene's
+  Framing, so it's saved with scenes and undone with Ctrl+Z.
+- Animations move the hips too: a walk walks, a jump leaves the ground.
+  Sized to the avatar, starting from where it is; it goes back to its
+  place when the animation ends.
+- Kick: follows, subs and gifted subs set off triggers ("Kick: a
+  follow", "a sub", "gifted subs"), and "Any platform" subs and gifts
+  count Kick's too. Kick doesn't say who followed. **Untested**: written
+  from how Kick's own page is told of them, with no channel to try on.
+- Triggers are each avatar's own: a trigger belongs to the avatar it was
+  made on, and switching avatars switches the triggers. "Import from…"
+  on the Triggers card copies another avatar's triggers to this one.
+- A trigger's hotkey is recorded, not typed: click the Hotkey box and
+  press the key. It warns when another trigger has the key, when Snapera
+  uses it itself (F1, H, T, C, R, Ctrl+Z), and for a letter or digit
+  alone. Snapera's own keys and the triggers stay quiet while recording.
+- Painted-on eyes and other see-through layers lying on the skin
+  (characters from Sketchfab and the like) bend with the skin under
+  them: hung on the head alone, they sank into a face that also bends
+  with the neck, and the eyes vanished when you leaned. Add such
+  characters again to get it.
+- Characters from FBX: an outline shell (a bigger copy of the body,
+  facing inward) is drawn from the inside only and black; drawn from
+  both sides it hid the whole character in grey.
+  A picture with holes or soft edges in it (painted-on eyes) is drawn
+  see-through. And when one material is left without a picture and one
+  color picture beside the FBX is asked for by nothing, they go together
+  (some files name no picture for the body).
+- Browse: something downloaded and then removed can be downloaded again
+  without restarting.
 ## 1.8.0
 
-- Triggers are each avatar's own: switching avatars switches the
-  triggers, like props and scenes. An avatar that never had any starts
-  with the ones in use. "Import from…" on the Triggers card copies
-  another avatar's triggers to this one.
 - Animations have Remove (Avatar & pose, Animations): the file goes to
   the Recycle Bin, after asking.
 - One Triggers section (it was "Stream triggers"): triggers on a key and

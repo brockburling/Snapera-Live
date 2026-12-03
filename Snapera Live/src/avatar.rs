@@ -28,7 +28,7 @@ impl Plugin for AvatarPlugin {
             .add_plugins(HierarchyPropagatePlugin::<RenderLayers>::new(PostUpdate))
             .init_resource::<CurrentAvatar>()
             .add_systems(Update, (flip_key, sync_output, place_avatar).chain())
-            .add_systems(Update, always_draw_skinned);
+            .add_systems(Update, (always_draw_skinned, lift_decals));
     }
 }
 
@@ -43,6 +43,30 @@ fn always_draw_skinned(
 ) {
     for entity in &added {
         commands.entity(entity).insert(bevy::camera::visibility::NoFrustumCulling);
+    }
+}
+
+/// What marks a material as a decal in a character Snapera made into a VRM
+/// (see `glb_avatar`): a see-through layer lying right on the skin, such
+/// as painted-on eyes.
+pub const DECAL_MARK: &str = "snapera_decal";
+
+/// Decals are drawn as if a little nearer: they lie a few millimeters off
+/// the skin, and the skin under them bends with other bones than they do,
+/// so a turned head swallowed its own eyes.
+fn lift_decals(
+    mut added: Query<(&bevy::gltf::GltfMaterialExtras, &mut MeshMaterial3d<StandardMaterial>), Added<bevy::gltf::GltfMaterialExtras>>,
+    mut materials: ResMut<Assets<StandardMaterial>>,
+) {
+    for (extras, mut material) in &mut added {
+        if !extras.value.contains(DECAL_MARK) {
+            continue;
+        }
+        let Some(mut lifted) = materials.get(&material.0).cloned() else { continue };
+        // (In steps of the depth picture: about a centimeter for every two
+        // meters from the camera.)
+        lifted.depth_bias = 40_000.0;
+        material.0 = materials.add(lifted);
     }
 }
 
@@ -96,7 +120,7 @@ fn flip_key(
     mut settings: ResMut<AppSettings>,
     typing: Option<Res<crate::ui::Typing>>,
 ) {
-    if typing.is_some_and(|t| t.0) {
+    if typing.is_some_and(|t| t.0) || crate::shortcuts::recording() {
         return;
     }
     if keys.just_pressed(KeyCode::KeyR) {
