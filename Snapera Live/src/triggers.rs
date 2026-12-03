@@ -47,6 +47,15 @@ pub enum StreamEvent {
     Member { user: String },
     /// Someone gave this many memberships.
     GiftMembers { user: String, count: u32 },
+    /// A message in a Kick channel's chat.
+    KickChat { user: String, text: String, roles: Roles },
+    /// A trigger's key was pressed (written as `shortcuts::key_name` does).
+    Shortcut { key: String },
+    /// Another program asked for the triggers of this name (see
+    /// `shortcuts`).
+    Remote { name: String },
+    /// This one trigger, by its id (its Test button).
+    Run { id: u64 },
 }
 
 /// Where a trigger's event comes from.
@@ -54,6 +63,11 @@ pub enum StreamEvent {
 pub enum Platform {
     Twitch,
     YouTube,
+    Kick,
+    /// Any of the stream platforms (a chat command wherever it's typed).
+    All,
+    /// This computer: a key, or another program (see `shortcuts`).
+    Local,
 }
 
 impl StreamEvent {
@@ -71,6 +85,10 @@ impl StreamEvent {
             Self::SuperChat { user, shown, .. } => format!("{user} sent a Super Chat ({shown})"),
             Self::Member { user } => format!("{user} became a member"),
             Self::GiftMembers { user, count } => format!("{user} gave {count} memberships"),
+            Self::KickChat { user, text, .. } => format!("{user} (Kick): {text}"),
+            Self::Shortcut { key } => format!("{key} pressed"),
+            Self::Remote { name } => format!("\"{name}\" asked for from outside"),
+            Self::Run { .. } => "Test".to_owned(),
         }
     }
 }
@@ -117,6 +135,17 @@ pub enum When {
     SuperChat { at_least: f32 },
     Member,
     GiftMembers { at_least: u32 },
+    /// A Kick chat message that is this command, or starts with it.
+    KickCommand { command: String, who: Who },
+    /// The command in any platform's chat (Twitch, YouTube, Kick).
+    AnyCommand { command: String, who: Who },
+    /// A new Twitch sub or YouTube member.
+    AnySub,
+    /// Gifted Twitch subs or YouTube memberships, at least this many.
+    AnyGift { at_least: u32 },
+    /// A key pressed on this computer ("Ctrl+Shift+1"), whichever program
+    /// has the keyboard. Without a key: only from outside, by its name.
+    Shortcut { key: String },
 }
 
 impl Default for When {
@@ -135,6 +164,9 @@ impl When {
             Self::YouTubeCommand { .. } | Self::SuperChat { .. } | Self::Member | Self::GiftMembers { .. } => {
                 Platform::YouTube
             }
+            Self::Shortcut { .. } => Platform::Local,
+            Self::KickCommand { .. } => Platform::Kick,
+            Self::AnyCommand { .. } | Self::AnySub | Self::AnyGift { .. } => Platform::All,
             _ => Platform::Twitch,
         }
     }
@@ -147,6 +179,9 @@ impl When {
                 command: "!wave".into(),
                 who: Who::Everyone,
             },
+            Platform::Local => Self::Shortcut { key: String::new() },
+            Platform::Kick => Self::KickCommand { command: "!wave".into(), who: Who::Everyone },
+            Platform::All => Self::AnyCommand { command: "!wave".into(), who: Who::Everyone },
         }
     }
 
@@ -169,6 +204,16 @@ impl When {
             (Self::GiftSubs { at_least }, StreamEvent::GiftSubs { count, .. }) => count >= at_least,
             (Self::Raid { at_least }, StreamEvent::Raid { viewers, .. }) => viewers >= at_least,
             (Self::Bits { at_least }, StreamEvent::Bits { bits, .. }) => bits >= at_least,
+            (Self::KickCommand { command, who }, StreamEvent::KickChat { text, roles, .. }) => who.allows(*roles) && is_command(text, command),
+            (
+                Self::AnyCommand { command, who },
+                StreamEvent::Chat { text, roles, .. } | StreamEvent::YouTubeChat { text, roles, .. } | StreamEvent::KickChat { text, roles, .. },
+            ) => who.allows(*roles) && is_command(text, command),
+            (Self::AnySub, StreamEvent::Subscribe { .. } | StreamEvent::Member { .. }) => true,
+            (Self::AnyGift { at_least }, StreamEvent::GiftSubs { count, .. } | StreamEvent::GiftMembers { count, .. }) => count >= at_least,
+            (Self::Shortcut { key }, StreamEvent::Shortcut { key: pressed }) => {
+                crate::shortcuts::key_name(key).is_some_and(|k| k == *pressed)
+            }
             _ => false,
         }
     }
@@ -214,6 +259,15 @@ impl When {
             },
             Self::Member => StreamEvent::Member { user },
             Self::GiftMembers { at_least } => StreamEvent::GiftMembers { user, count: *at_least },
+            Self::KickCommand { command, .. } => {
+                StreamEvent::KickChat { user, text: command.clone(), roles: Roles { broadcaster: true, moderator: true, subscriber: true } }
+            }
+            Self::AnyCommand { command, .. } => {
+                StreamEvent::Chat { user, text: command.clone(), roles: Roles { broadcaster: true, moderator: true, subscriber: true } }
+            }
+            Self::AnySub => StreamEvent::Subscribe { user },
+            Self::AnyGift { at_least } => StreamEvent::GiftSubs { user, count: *at_least },
+            Self::Shortcut { key } => StreamEvent::Shortcut { key: crate::shortcuts::key_name(key).unwrap_or_default() },
         }
     }
 }
@@ -241,6 +295,9 @@ pub enum Then {
     Pose { file: String },
     /// Show or hide a prop of the scene, by its name.
     Prop { name: String, show: bool },
+    /// Play an animation of the library on the avatar, once (see
+    /// `animation`).
+    Animation { file: String },
 }
 
 impl Default for Then {
@@ -325,6 +382,7 @@ struct SceneBefore {
     hidden_limbs: Vec<String>,
     placement: AvatarPlacement,
     pose: PoseSettings,
+    look: crate::settings::SceneLook,
     name: String,
 }
 
@@ -335,13 +393,15 @@ struct Effects {
     pose: Option<(PoseSettings, f64)>,
     /// Prop name, whether it showed before, when it goes back.
     props: Vec<(String, bool, f64)>,
+    /// When the animation a trigger started is stopped.
+    animation: Option<f64>,
     /// When each trigger (by id) last went.
     last: Vec<(u64, f64)>,
 }
 
 impl Effects {
     fn any(&self) -> bool {
-        self.scene.is_some() || self.pose.is_some() || !self.props.is_empty()
+        self.scene.is_some() || self.pose.is_some() || !self.props.is_empty() || self.animation.is_some()
     }
 }
 
@@ -351,6 +411,7 @@ fn scene_before(settings: &Settings) -> SceneBefore {
         hidden_limbs: settings.scene.hidden_limbs.clone(),
         placement: settings.avatar.placement(),
         pose: settings.pose.clone(),
+        look: crate::settings::SceneLook::of_settings(settings),
         name: settings.scene.name.clone(),
     }
 }
@@ -360,6 +421,7 @@ fn restore_scene(settings: &mut Settings, before: SceneBefore) {
     settings.scene.hidden_limbs = before.hidden_limbs;
     settings.avatar.place(before.placement);
     settings.pose = before.pose;
+    before.look.apply_to(settings);
     settings.scene.name = before.name;
 }
 
@@ -369,6 +431,14 @@ fn apply(then: &Then, settings: &mut Settings, effects: &mut Effects, until: Opt
     match then {
         Then::Scene { file } | Then::Pose { file } if file.is_empty() => Err("no scene is picked for it".into()),
         Then::Prop { name, .. } if name.trim().is_empty() => Err("no prop is picked for it".into()),
+        Then::Animation { file } if file.is_empty() => Err("no animation is picked for it".into()),
+        Then::Animation { file } => {
+            // For a while: it plays on and on until then (a short one
+            // again and again, a long one cut off). For good: once through.
+            crate::animation::play(file, until.is_some());
+            effects.animation = until;
+            Ok(format!("played {}", file.rsplit('/').next().unwrap_or(file)))
+        }
         Then::Scene { file } => {
             let scene = library::load_scene(file)?;
             let name = library::scene_name(file);
@@ -422,6 +492,10 @@ fn end_due(settings: &mut Settings, effects: &mut Effects, now: f64, all: bool) 
         settings.pose = before;
         changed = true;
     }
+    if effects.animation.is_some_and(|t| all || t <= now) {
+        effects.animation = None;
+        crate::animation::stop();
+    }
     let (due, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut effects.props)
         .into_iter()
         .partition(|(.., t)| all || *t <= now);
@@ -448,12 +522,22 @@ fn run_triggers(
         let triggers: Vec<Trigger> = settings
             .triggers
             .iter()
-            .filter(|t| t.enabled && t.when.matches(&event))
+            .filter(|t| {
+                t.enabled
+                    && match &event {
+                        // (By name or by id, whatever its "when" is.)
+                        StreamEvent::Remote { name } => t.name.trim().eq_ignore_ascii_case(name.trim()),
+                        StreamEvent::Run { id } => t.id == *id,
+                        _ => t.when.matches(&event),
+                    }
+            })
             .cloned()
             .collect();
         // Chat that sets nothing off isn't listed: it would bury the rest.
         if triggers.is_empty() {
-            if !matches!(event, StreamEvent::Chat { .. } | StreamEvent::YouTubeChat { .. }) {
+            if let StreamEvent::Remote { name } = &event {
+                log.add(format!("\"{name}\" asked for from outside: no trigger has that name"));
+            } else if !matches!(event, StreamEvent::Chat { .. } | StreamEvent::YouTubeChat { .. } | StreamEvent::KickChat { .. } | StreamEvent::Run { .. }) {
                 log.add(event.describe());
             }
             continue;
@@ -519,6 +603,33 @@ mod tests {
             user: "viewer".into(),
             text: text.into(),
             roles,
+        }
+    }
+
+    #[test]
+    fn one_trigger_for_every_platform() {
+        let roles = Roles::default();
+        let any = When::AnyCommand { command: "!wave".into(), who: Who::Everyone };
+        for event in [
+            StreamEvent::Chat { user: "a".into(), text: "!wave".into(), roles },
+            StreamEvent::YouTubeChat { user: "a".into(), text: "!WAVE now".into(), roles },
+            StreamEvent::KickChat { user: "a".into(), text: "!wave".into(), roles },
+        ] {
+            assert!(any.matches(&event), "{event:?}");
+        }
+        assert!(!any.matches(&StreamEvent::KickChat { user: "a".into(), text: "hello".into(), roles }));
+        // Only Kick's.
+        let kick = When::KickCommand { command: "!wave".into(), who: Who::Everyone };
+        assert!(kick.matches(&StreamEvent::KickChat { user: "a".into(), text: "!wave".into(), roles }));
+        assert!(!kick.matches(&StreamEvent::Chat { user: "a".into(), text: "!wave".into(), roles }));
+        // Subs and members, and gifts of either.
+        assert!(When::AnySub.matches(&StreamEvent::Subscribe { user: "a".into() }) && When::AnySub.matches(&StreamEvent::Member { user: "a".into() }));
+        let gift = When::AnyGift { at_least: 5 };
+        assert!(gift.matches(&StreamEvent::GiftMembers { user: "a".into(), count: 5 }) && !gift.matches(&StreamEvent::GiftSubs { user: "a".into(), count: 4 }));
+        assert_eq!((any.platform(), kick.platform(), When::new_for(Platform::All)), (Platform::All, Platform::Kick, any.clone()));
+        // Each one's example sets it off (the Test button).
+        for when in [any, kick, When::AnySub, gift] {
+            assert!(when.matches(&when.example()), "{when:?}");
         }
     }
 

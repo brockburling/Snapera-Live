@@ -81,6 +81,37 @@
   Starter avatar and desk for a fresh install (0.45.1). Still to watch:
   short freezes (under 10 s) that the log doesn't catch yet.
 
+- **1.5.0 and 1.6.0** (2026-12-02): the face-shape mapping editor; Browse's
+  stricter Sketchfab search, "Worked" marks and "Use it anyway"; keys and
+  a local address that set off triggers (`shortcuts`); a background
+  picture, camera Turn/Tilt/Side and a light color; YouTube looking for a
+  broadcast less often while idle. Built while the user was away: the keys
+  (pressed for real), the address (from a real Stream Deck), the picture
+  picker's dialog and the face editor's sliders are still to be tried by
+  hand.
+
+- **1.7.0** (2026-12-02): one "Stream triggers" section for Twitch, YouTube
+  and Kick, with triggers that go for every platform; Kick chat (`kick`,
+  seen connecting to a real channel); VMC in and out and iPhone face
+  tracking (`remote`); animations from `.vrma` and animated `.glb` files
+  (`animation`, seen raising an arm on a VRM 0.x avatar). VMC and the
+  phone were never tried against a real sender. "VR Mode" is VMC in for
+  now (Virtual Motion Capture or SlimeVR in between), not SteamVR read
+  directly.
+- **Not built: YouTube chat without signing in.** It means calling the
+  address YouTube's own page uses while passing for a browser; trying
+  that out was refused as unauthorized access, so it was left. Needs the
+  user's decision, or an official way.
+
+- **1.8.0** (2026-12-02): a headset and its controllers read straight from
+  SteamVR (`steamvr`: SteamVR's own library loaded from where it's
+  installed, asked through its C function table; background app, nothing
+  drawn in the headset). Head turn and controller hands only. Never run
+  against SteamVR: this PC has none installed, so even loading its
+  library is untried. Left: palm turn and fingers from controllers, waist
+  and foot trackers without VMC, blinking while the headset is on, a
+  headset without SteamVR (OpenXR).
+
 ## Next (after 1.0)
 
 Asked for on 2026-12-02, first of all: a **First-run wizard** (webcam,
@@ -98,7 +129,7 @@ public version of this list: keep the two in step.
 Asked for by the user on 2026-11-30, after the first Reddit feedback. In
 this order:
 
-1. **YouTube**: stop spending the shared allowance while idle; a
+1. **YouTube**: (idle spending cut in 1.6.0) a
    no-sign-in fallback (reading chat the way the web page does) when the
    allowance runs out or the person would rather not sign in.
 2. **Tracking and controls**: hands stiff when reaching for the desk; an
@@ -112,8 +143,9 @@ this order:
    and its own VR scene, in place of the regular scenes while on; headset,
    controllers and trackers through SteamVR, full body. Can't be tested
    without a headset: the user tests.
-5. **Control from outside**: a small local control API (scene, pose,
-   props) for Stream Deck and the like, and hotkeys.
+5. **Control from outside**: keys and a local address that set off
+   triggers are in (1.6.0). Left: setting a scene, pose or prop directly
+   by address, and a Stream Deck plugin.
 - Also open: logging short freezes; Sketchfab sign-in (waiting on
   Sketchfab); pixiv's approval for VRoid Hub; Google verification and a
   larger YouTube allowance (the user applies).

@@ -61,6 +61,12 @@ pub fn preview_file() -> Option<String> {
     std::env::var("SNAPERA_PREVIEW_FILE").ok()
 }
 
+/// For pictures of what's further down a section: `SNAPERA_SCROLL=900`
+/// starts it scrolled that far.
+pub fn start_scroll() -> Option<f32> {
+    std::env::var("SNAPERA_SCROLL").ok()?.parse().ok()
+}
+
 pub fn start_section() -> Option<String> {
     std::env::var("SNAPERA_SECTION").ok().map(|s| s.to_ascii_lowercase())
 }

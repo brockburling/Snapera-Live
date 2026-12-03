@@ -6,6 +6,13 @@
 //!   above a noise gate.
 //! - Vowel: the two lowest resonances of the mouth (formants), found with
 //!   linear prediction, compared with typical values for A, I, U, E and O.
+//! - Consonant: the ones a mouth shows. Hisses ("s", "sh", "f") are noise
+//!   with no voice in it, told apart by how high the noise is (how often
+//!   the sound crosses zero, at the microphone's own rate) and how strong;
+//!   pops ("p", "k", "t") are a short silence inside speech and then a
+//!   sudden sound, told apart by how high that first sound is. Rough, as
+//!   it has to be from sound alone: enough for a mouth that closes on "p"
+//!   and shows its teeth on "s".
 
 use std::collections::VecDeque;
 
@@ -16,6 +23,45 @@ pub const I: usize = 1;
 pub const U: usize = 2;
 pub const E: usize = 3;
 pub const O: usize = 4;
+
+/// The consonants heard, in the order used everywhere: the hisses "s/z",
+/// "sh/ch/j" and "f/v", the pops "p/b", "k/g" and "t/d", then "th" (a
+/// weak, lower hiss), the hums "n/m" (the voice, low and dull) and "r"
+/// (the voice with its third resonance down by the second).
+pub const CONSONANTS: usize = 9;
+pub const SS: usize = 0;
+pub const CH: usize = 1;
+pub const FF: usize = 2;
+pub const PP: usize = 3;
+pub const KK: usize = 4;
+pub const DD: usize = 5;
+pub const TH: usize = 6;
+pub const NN: usize = 7;
+pub const RR: usize = 8;
+
+/// A hum: the voice this low by its crossings (Hz), and this far under
+/// the loudest of the last third of a second (dB).
+const HUM_HZ: f32 = 600.0;
+const HUM_UNDER_DB: f32 = 7.0;
+/// An "r": the second resonance about here (Hz), the third this near it.
+const R_SECOND: std::ops::Range<f32> = 900.0..1700.0;
+const R_THIRD_NEAR: f32 = 550.0;
+
+/// Noise this high (Hz, by its zero crossings) has no voice in it: a hiss.
+const HISS_HZ: f32 = 2500.0;
+/// ...and this high it's an "s"; lower, a "sh".
+const S_HZ: f32 = 4500.0;
+/// A hiss this far above the gate (dB) is an "s" or "sh"; weaker, an "f".
+const STRONG_HISS_DB: f32 = 4.0;
+/// A pop: this long a silence at least and at most (in 10 ms steps), then
+/// the sound back this many decibels up in one step.
+const POP_SILENCE: std::ops::RangeInclusive<u32> = 3..=25;
+const POP_JUMP_DB: f32 = 12.0;
+/// How long a pop is shown (steps).
+const POP_SHOWN: u32 = 5;
+/// A hiss counts as speech this long after the voice (steps): hisses are
+/// often below the gate, and a keyboard's clicks must not be taken for them.
+const AFTER_VOICE: u32 = 25;
 
 /// The quietest level shown, in decibels (0 dB is the loudest possible).
 pub const FLOOR_DB: f32 = -80.0;
@@ -46,6 +92,9 @@ pub struct Voice {
     pub db: f32,
     /// How much it sounds like each vowel (A, I, U, E, O); they add up to 1.
     pub vowels: [f32; VOWELS],
+    /// The consonant being said, if one the mouth shows: 1 for it, 0 for
+    /// the others (see `CONSONANTS`).
+    pub consonants: [f32; CONSONANTS],
 }
 
 impl Default for Voice {
@@ -54,6 +103,7 @@ impl Default for Voice {
             level: 0.0,
             db: FLOOR_DB,
             vowels: [1.0, 0.0, 0.0, 0.0, 0.0],
+            consonants: [0.0; CONSONANTS],
         }
     }
 }
@@ -81,6 +131,24 @@ pub struct Analyzer {
     latest: Voice,
     /// Loudness of the last 1.5 seconds, for "set from room noise".
     recent_db: VecDeque<f32>,
+    /// The microphone's own rate, and at that rate: a slow average (to
+    /// take a steady offset out), the last sample's sign, and how often
+    /// the sound crossed zero in this step and the one before, over how
+    /// many samples.
+    raw_rate: f32,
+    offset: f32,
+    was_positive: bool,
+    crossings: [u32; 2],
+    raw_count: [u32; 2],
+    /// Steps since the gate was open, steps of silence before now, the
+    /// loudness of the step before, and a pop being shown (which, and for
+    /// how many more steps).
+    since_voice: u32,
+    silence: u32,
+    last_db: f32,
+    pop: Option<(usize, u32)>,
+    /// The second and third resonances of this step, where it has them.
+    resonances: Option<(f32, Option<f32>)>,
 }
 
 impl Analyzer {
@@ -101,6 +169,16 @@ impl Analyzer {
             gate_open: false,
             latest: Voice::default(),
             recent_db: VecDeque::with_capacity(151),
+            raw_rate: sr,
+            offset: 0.0,
+            was_positive: false,
+            crossings: [0; 2],
+            raw_count: [0; 2],
+            since_voice: u32::MAX,
+            silence: 0,
+            last_db: FLOOR_DB,
+            pop: None,
+            resonances: None,
         }
     }
 
@@ -118,7 +196,15 @@ impl Analyzer {
     pub fn push(&mut self, samples: &[f32], gate_db: f32, sensitivity: f32) -> bool {
         let mut measured = false;
         for &s in samples {
-            self.pending += if s.is_finite() { s } else { 0.0 };
+            let s = if s.is_finite() { s } else { 0.0 };
+            // (Zero crossings, at the microphone's own rate: a hiss is
+            // above what the slowed-down sound below can carry.)
+            self.offset += (s - self.offset) * 0.002;
+            let positive = s - self.offset > 0.0;
+            self.crossings[1] += u32::from(positive != self.was_positive);
+            self.raw_count[1] += 1;
+            self.was_positive = positive;
+            self.pending += s;
             self.pending_count += 1;
             if self.pending_count < self.decimate {
                 continue;
@@ -154,7 +240,12 @@ impl Analyzer {
         self.recent_db.push_back(db);
 
         let threshold = if self.gate_open { gate_db - GATE_HYSTERESIS_DB } else { gate_db };
+        let was_open = self.gate_open;
         self.gate_open = db > threshold;
+        // How high the sound of the last two steps is, by its crossings.
+        let counted = (self.raw_count[0] + self.raw_count[1]).max(1) as f32;
+        let high = (self.crossings[0] + self.crossings[1]) as f32 / 2.0 / (counted / self.raw_rate);
+        (self.crossings, self.raw_count) = ([self.crossings[1], 0], [self.raw_count[1], 0]);
         self.latest.db = db;
         self.latest.level = if self.gate_open {
             level_for(db, gate_db - GATE_HYSTERESIS_DB, sensitivity)
@@ -164,10 +255,94 @@ impl Analyzer {
         // The vowel only while speaking; between words the last one stays.
         if self.gate_open {
             let samples: Vec<f32> = self.window.iter().copied().collect();
-            if let Some((f1, f2)) = formants(&samples, self.rate) {
+            let found = formants3(&samples, self.rate);
+            self.resonances = found.map(|(_, f2, f3)| (f2, f3));
+            if let Some((f1, f2, _)) = found {
                 self.latest.vowels = vowel_weights(f1, f2);
             }
+        } else {
+            self.resonances = None;
         }
+        self.hear_consonant(db, gate_db, high, was_open);
+    }
+}
+
+impl Analyzer {
+    /// Which consonant this step is, if any (see the top of the file).
+    fn hear_consonant(&mut self, db: f32, gate_db: f32, high: f32, was_open: bool) {
+        let mut heard = None;
+        // A pop: the sound comes back at once after a short silence.
+        if self.gate_open && !was_open && POP_SILENCE.contains(&self.silence) && db - self.last_db >= POP_JUMP_DB {
+            self.pop = Some((pop_of(high), POP_SHOWN));
+        }
+        if let Some((which, left)) = self.pop {
+            heard = Some(which);
+            self.pop = (left > 1).then_some((which, left - 1));
+        } else if self.gate_open || (self.since_voice <= AFTER_VOICE && db > gate_db - 12.0) {
+            heard = hiss_of(high, db - gate_db);
+            if heard.is_none() && self.gate_open {
+                // The voice itself: a hum, or an "r".
+                let loudest = self.recent_db.iter().rev().take(30).copied().fold(FLOOR_DB, f32::max);
+                heard = voiced_of(high, loudest - db, self.resonances);
+            }
+        }
+        if self.gate_open {
+            // (A hiss isn't the voice: only what has a voice in it keeps
+            // hisses after it counting.)
+            if high < HISS_HZ {
+                self.since_voice = 0;
+            }
+            self.silence = 0;
+        } else {
+            self.silence = self.silence.saturating_add(1);
+        }
+        if !(self.gate_open && high < HISS_HZ) {
+            self.since_voice = self.since_voice.saturating_add(1);
+        }
+        self.last_db = db;
+        self.latest.consonants = [0.0; CONSONANTS];
+        if let Some(which) = heard {
+            self.latest.consonants[which] = 1.0;
+        }
+    }
+}
+
+/// The hiss a noise this high (Hz) and this far above the gate (dB) is.
+pub fn hiss_of(high: f32, above_gate: f32) -> Option<usize> {
+    if high < HISS_HZ {
+        None
+    } else if above_gate < STRONG_HISS_DB {
+        // ("th" is duller than "f".)
+        Some(if high >= S_HZ { FF } else { TH })
+    } else if high >= S_HZ {
+        Some(SS)
+    } else {
+        Some(CH)
+    }
+}
+
+/// What the voice is when it isn't an open vowel: a hum ("n", "m": low,
+/// dull, and quieter than the vowels round it) or an "r" (its third
+/// resonance down by the second).
+pub fn voiced_of(high: f32, under_loudest: f32, resonances: Option<(f32, Option<f32>)>) -> Option<usize> {
+    if high < HUM_HZ && under_loudest >= HUM_UNDER_DB {
+        return Some(NN);
+    }
+    match resonances {
+        Some((second, Some(third))) if R_SECOND.contains(&second) && third - second < R_THIRD_NEAR => Some(RR),
+        _ => None,
+    }
+}
+
+/// The pop whose first sound is this high (Hz): lips, the back of the
+/// mouth, the tongue's tip.
+pub fn pop_of(high: f32) -> usize {
+    if high < 1200.0 {
+        PP
+    } else if high < 3000.0 {
+        KK
+    } else {
+        DD
     }
 }
 
@@ -187,9 +362,10 @@ pub fn vowel_weights(f1: f32, f2: f32) -> [f32; VOWELS] {
     w.map(|v| v / sum)
 }
 
-/// The two lowest formants of a short piece of speech, in Hz, or None when
-/// it has no clear resonances (silence, hiss).
-pub fn formants(samples: &[f32], rate: f32) -> Option<(f32, f32)> {
+/// The two lowest formants of a short piece of speech, in Hz (and the
+/// third where there is one), or None when it has no clear resonances
+/// (silence, hiss).
+pub fn formants3(samples: &[f32], rate: f32) -> Option<(f32, f32, Option<f32>)> {
     let n = samples.len();
     if n <= ORDER * 2 {
         return None;
@@ -251,7 +427,7 @@ pub fn formants(samples: &[f32], rate: f32) -> Option<(f32, f32)> {
     found.sort_by(f32::total_cmp);
     let f1 = *found.first()?;
     let f2 = *found.get(1)?;
-    (f1 < 1200.0).then_some((f1, f2))
+    (f1 < 1200.0).then_some((f1, f2, found.get(2).copied()))
 }
 
 /// All roots of z^p + a1 z^(p-1) + ... + ap (Durand-Kerner), as (re, im).
@@ -328,6 +504,111 @@ mod tests {
 
     fn strongest(w: [f32; VOWELS]) -> usize {
         (0..VOWELS).max_by(|&a, &b| w[a].total_cmp(&w[b])).unwrap()
+    }
+
+    /// Noise with most of itself around `hz`: a hiss.
+    fn hiss(rate: f32, hz: f32, seconds: f32, loudness: f32) -> Vec<f32> {
+        let mut seed = 12345u32;
+        let mut noise = move || {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 8) as f32 / 8_388_608.0 - 1.0
+        };
+        // (A resonance at that pitch, fed with noise.)
+        let r = (-std::f32::consts::PI * 900.0 / rate).exp();
+        let (c1, c2) = (2.0 * r * (std::f32::consts::TAU * hz / rate).cos(), -r * r);
+        let (mut y1, mut y2) = (0.0, 0.0);
+        let out: Vec<f32> = (0..(rate * seconds) as usize)
+            .map(|_| {
+                let y = noise() + c1 * y1 + c2 * y2;
+                y2 = y1;
+                y1 = y;
+                y
+            })
+            .collect();
+        let peak = out.iter().fold(0.0f32, |m, s| m.max(s.abs()));
+        out.iter().map(|s| s / peak * loudness).collect()
+    }
+
+    /// What's heard most while these samples go in.
+    fn mostly(analyzer: &mut Analyzer, samples: &[f32]) -> Option<usize> {
+        let mut counts = [0u32; CONSONANTS];
+        let mut steps = 0;
+        for chunk in samples.chunks(480) {
+            if analyzer.push(chunk, -45.0, 1.0) {
+                steps += 1;
+                for (count, c) in counts.iter_mut().zip(analyzer.latest().consonants) {
+                    *count += u32::from(c > 0.5);
+                }
+            }
+        }
+        let (which, most) = (0..CONSONANTS).map(|i| (i, counts[i])).max_by_key(|(_, n)| *n).unwrap();
+        (most * 2 > steps).then_some(which)
+    }
+
+    #[test]
+    fn hears_hisses_after_the_voice() {
+        let rate = 48_000.0;
+        let a = vowel(rate, 140.0, [800.0, 1300.0, 2700.0], 0.3, 0.5);
+        // "ass", "ash", and a faint "af".
+        for (hz, loudness, want) in [(6500.0, 0.2, SS), (3300.0, 0.2, CH), (6500.0, 0.01, FF), (3300.0, 0.01, TH)] {
+            let mut analyzer = Analyzer::new(48_000);
+            assert_eq!(mostly(&mut analyzer, &a), None, "a vowel is no consonant");
+            assert_eq!(mostly(&mut analyzer, &hiss(rate, hz, 0.15, loudness)), Some(want), "{hz} Hz");
+        }
+        // A hiss with no voice before it (a fan, keys): nothing, when it's
+        // under the gate.
+        let mut analyzer = Analyzer::new(48_000);
+        assert_eq!(mostly(&mut analyzer, &hiss(rate, 5000.0, 0.3, 0.004)), None);
+        assert_eq!(hiss_of(1000.0, 20.0), None);
+        assert_eq!((hiss_of(6000.0, 10.0), hiss_of(3000.0, 10.0), hiss_of(6000.0, 0.0), hiss_of(3000.0, 0.0)), (Some(SS), Some(CH), Some(FF), Some(TH)));
+    }
+
+    #[test]
+    fn hears_hums_and_r() {
+        // A hum: low, and well under the vowel before it.
+        assert_eq!(voiced_of(300.0, 10.0, None), Some(NN));
+        assert_eq!(voiced_of(300.0, 2.0, None), None, "a quiet vowel isn't a hum");
+        assert_eq!(voiced_of(1200.0, 10.0, None), None);
+        // An "r": the third resonance down by the second.
+        assert_eq!(voiced_of(1000.0, 0.0, Some((1300.0, Some(1700.0)))), Some(RR));
+        assert_eq!(voiced_of(1000.0, 0.0, Some((1300.0, Some(2700.0)))), None, "an ordinary vowel");
+        assert_eq!(voiced_of(1000.0, 0.0, Some((2300.0, Some(2700.0)))), None, "an \"ee\"");
+        // In sound: "ar" against "a".
+        let rate = 48_000.0;
+        let a = vowel(rate, 140.0, [800.0, 1300.0, 2700.0], 0.3, 0.5);
+        let r = vowel(rate, 140.0, [450.0, 1250.0, 1650.0], 0.2, 0.5);
+        let mut analyzer = Analyzer::new(48_000);
+        assert_eq!(mostly(&mut analyzer, &a), None);
+        assert_eq!(mostly(&mut analyzer, &r), Some(RR));
+        // "am": the voice going low, dull and quiet.
+        let m = vowel(rate, 140.0, [250.0, 1000.0, 2200.0], 0.2, 0.08);
+        let mut analyzer = Analyzer::new(48_000);
+        mostly(&mut analyzer, &a);
+        assert_eq!(mostly(&mut analyzer, &m), Some(NN));
+    }
+
+    #[test]
+    fn hears_a_pop_after_a_short_silence() {
+        let rate = 48_000.0;
+        let a = vowel(rate, 140.0, [800.0, 1300.0, 2700.0], 0.3, 0.5);
+        let gap = vec![0.0f32; (rate * 0.08) as usize];
+        // "a(p)a": the voice, lips shut for a moment, the voice at once.
+        let mut analyzer = Analyzer::new(48_000);
+        mostly(&mut analyzer, &a);
+        mostly(&mut analyzer, &gap);
+        let mut pops = 0;
+        for chunk in a.chunks(480) {
+            if analyzer.push(chunk, -45.0, 1.0) {
+                pops += u32::from(analyzer.latest().consonants[PP] > 0.5);
+            }
+        }
+        assert!((3..=6).contains(&pops), "{pops}");
+        // After a long silence a word just begins: no pop.
+        let mut analyzer = Analyzer::new(48_000);
+        mostly(&mut analyzer, &a);
+        mostly(&mut analyzer, &vec![0.0f32; (rate * 0.6) as usize]);
+        assert_eq!(mostly(&mut analyzer, &a), None);
+        assert_eq!((pop_of(500.0), pop_of(2000.0), pop_of(5000.0)), (PP, KK, DD));
     }
 
     #[test]

@@ -190,18 +190,74 @@ fn link_frames(
     }
 }
 
-/// Copies one read-back frame (BGRA, rows padded to 256 bytes) to the camera.
+/// The most the camera carries (its shared memory is this big).
+const MOST: (u32, u32) = (snapera_vcam_shared::frames::MAX_WIDTH, snapera_vcam_shared::frames::MAX_HEIGHT);
+
+/// The size a picture is sent at: as it is when it fits the camera, else
+/// made smaller to fit, keeping its shape (even numbers, for video).
+pub(crate) fn camera_size(w: u32, h: u32) -> (u32, u32) {
+    if w <= MOST.0 && h <= MOST.1 {
+        return (w, h);
+    }
+    let scale = (MOST.0 as f32 / w as f32).min(MOST.1 as f32 / h as f32);
+    let even = |v: f32| ((v.round() as u32) & !1).max(2);
+    (even(w as f32 * scale).min(MOST.0), even(h as f32 * scale).min(MOST.1))
+}
+
+/// A BGRA picture made smaller: each new pixel is a blend of the four old
+/// ones around where it falls. `stride` is the bytes from one row of the
+/// old picture to the next (rows read back off the graphics card are
+/// padded).
+pub(crate) fn shrunk(src: &[u8], w: u32, h: u32, stride: usize, to: (u32, u32)) -> Vec<u8> {
+    let (w, h, tw, th) = (w as usize, h as usize, to.0 as usize, to.1 as usize);
+    let mut out = vec![0u8; tw * th * 4];
+    // 8 bits of fraction: whole numbers only in the loop.
+    let (step_x, step_y) = ((w << 8) / tw, (h << 8) / th);
+    for y in 0..th {
+        let fy = (y * step_y + step_y / 2).saturating_sub(128);
+        let (y0, wy) = ((fy >> 8).min(h - 1), fy & 255);
+        let y1 = (y0 + 1).min(h - 1);
+        let (top, bottom) = (&src[y0 * stride..], &src[y1 * stride..]);
+        let row = &mut out[y * tw * 4..(y + 1) * tw * 4];
+        for (x, px) in row.chunks_exact_mut(4).enumerate() {
+            let fx = (x * step_x + step_x / 2).saturating_sub(128);
+            let (x0, wx) = ((fx >> 8).min(w - 1), fx & 255);
+            let x1 = (x0 + 1).min(w - 1);
+            for c in 0..4 {
+                let a = top[x0 * 4 + c] as usize * (256 - wx) + top[x1 * 4 + c] as usize * wx;
+                let b = bottom[x0 * 4 + c] as usize * (256 - wx) + bottom[x1 * 4 + c] as usize * wx;
+                px[c] = ((a * (256 - wy) + b * wy) >> 16) as u8;
+            }
+        }
+    }
+    out
+}
+
+/// Copies one read-back frame (BGRA, rows padded to 256 bytes) to the
+/// camera. An output bigger than the camera carries (1920 by 1080) is made
+/// smaller on the way: before 1.4.0 such frames were dropped without a
+/// word, and the camera showed nothing at all.
 fn send_frame(event: On<ReadbackComplete>, output: Res<OutputImage>) {
     let (w, h) = (output.width, output.height);
     let row = w as usize * 4;
     let padded = row.div_ceil(256) * 256;
     let data = &event.data;
-    if data.len() == row * h as usize {
-        platform::write_frame(w, h, data);
+    let stride = if data.len() == row * h as usize {
+        row
     } else if data.len() >= padded * h as usize {
+        padded
+    } else {
+        return;
+    };
+    let to = camera_size(w, h);
+    if to != (w, h) {
+        platform::write_frame(to.0, to.1, &shrunk(data, w, h, stride, to));
+    } else if stride == row {
+        platform::write_frame(w, h, data);
+    } else {
         let mut tight = Vec::with_capacity(row * h as usize);
         for y in 0..h as usize {
-            tight.extend_from_slice(&data[y * padded..y * padded + row]);
+            tight.extend_from_slice(&data[y * stride..y * stride + row]);
         }
         platform::write_frame(w, h, &tight);
     }
@@ -429,6 +485,36 @@ mod platform {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_big_output_is_fitted_to_the_camera() {
+        assert_eq!(camera_size(1920, 1080), (1920, 1080));
+        assert_eq!(camera_size(1280, 720), (1280, 720));
+        assert_eq!(camera_size(2560, 1440), (1920, 1080));
+        assert_eq!(camera_size(3840, 2160), (1920, 1080));
+        // A tall one: as tall as the camera goes, and narrower.
+        assert_eq!(camera_size(1440, 2560), (608, 1080));
+        // A wide one keeps its shape too.
+        assert_eq!(camera_size(3440, 1440), (1920, 804));
+    }
+
+    #[test]
+    fn shrinking_keeps_the_picture() {
+        // 4 by 4, left half blue, right half red, rows padded to 24 bytes.
+        let (w, h, stride) = (4u32, 4u32, 24usize);
+        let mut src = vec![0u8; stride * h as usize];
+        for y in 0..h as usize {
+            for x in 0..w as usize {
+                let px = if x < 2 { [255, 0, 0, 255] } else { [0, 0, 255, 255] };
+                src[y * stride + x * 4..y * stride + x * 4 + 4].copy_from_slice(&px);
+            }
+        }
+        let out = shrunk(&src, w, h, stride, (2, 2));
+        assert_eq!(out.len(), 2 * 2 * 4);
+        assert_eq!(&out[0..4], &[255, 0, 0, 255]);
+        assert_eq!(&out[4..8], &[0, 0, 255, 255]);
+        assert_eq!(&out[8..12], &[255, 0, 0, 255]);
+    }
 
     #[test]
     fn the_camera_is_off_while_only_the_output_shows() {

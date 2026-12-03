@@ -168,6 +168,9 @@ pub struct Query {
     /// Avatars: only those with face expressions (VRM avatars), not rigged
     /// characters that may have none.
     pub face_only: bool,
+    /// Sketchfab avatars: every character tagged "rigged", not only those
+    /// tagged as made for avatars (see `SKETCHFAB_AVATAR_TAGS`).
+    pub sketchfab_all: bool,
 }
 
 impl Query {
@@ -198,6 +201,8 @@ pub struct Item {
     pub paid: bool,
     pub license: String,
     pub thumb: String,
+    /// A bigger picture for the preview, where the site has one.
+    pub big: String,
     pub page: String,
     /// Where to buy it, if somewhere else than its page.
     pub shop: Option<String>,
@@ -274,6 +279,7 @@ pub fn poly_haven_items(all: &Value, query: &Query) -> Vec<Item> {
                     paid: false,
                     license: "CC0 (free for any use)".into(),
                     thumb: format!("https://cdn.polyhaven.com/asset_img/thumbs/{id}.png?width=256&height=256"),
+                    big: format!("https://cdn.polyhaven.com/asset_img/thumbs/{id}.png?width=1024&height=1024"),
                     page: format!("https://polyhaven.com/a/{id}"),
                     shop: None,
                     size: None,
@@ -311,38 +317,87 @@ pub const SKETCHFAB_API: &str = "https://api.sketchfab.com/v3";
 pub const SKETCHFAB_AUTHORIZE: &str = "https://sketchfab.com/oauth2/authorize/";
 pub const SKETCHFAB_TOKEN: &str = "https://sketchfab.com/oauth2/token/";
 
+/// The tags that mean a Sketchfab character was made to be worn as an
+/// avatar or rigged the standard way: a whole human skeleton, nearly
+/// always. (Seen in its results, December 2026: "rigged" alone brings
+/// statues with one bone, creatures and props; "humanoid" brings heads and
+/// trees.)
+pub const SKETCHFAB_AVATAR_TAGS: [&str; 4] = ["mixamo", "vrchat", "vrm", "vroid"];
+
 /// Sketchfab searches for the query: free (downloadable) and/or for sale.
+/// For avatars one search per tag (the search takes one tag at a time);
+/// their answers are put together, and they page together.
 pub fn sketchfab_searches(query: &Query, cursor: Option<&str>) -> Vec<String> {
-    let mut base = format!("{SKETCHFAB_API}/search?type=models&count={PAGE}&q={}", url_part(&query.text));
+    let start = format!("{SKETCHFAB_API}/search?type=models&count={PAGE}&q={}", url_part(&query.text));
+    let mut bases = Vec::new();
     if query.kind == Some(Kind::Avatar) {
-        // Only models their makers tagged "rigged": the search has no
-        // filter of its own for a skeleton (a `rigged` parameter is
-        // ignored), and without one most characters are statues.
-        base.push_str("&tags=rigged&categories=characters-creatures");
+        // Only models their makers tagged: the search has no filter of
+        // its own for a skeleton (a `rigged` parameter is ignored), and
+        // without one most characters are statues.
+        let tags: &[&str] = if query.sketchfab_all { &["rigged"] } else { &SKETCHFAB_AVATAR_TAGS };
+        for tag in tags {
+            bases.push(format!("{start}&tags={tag}&categories=characters-creatures"));
+        }
     } else if let Some(category) = query.prop_kind.sketchfab() {
-        base.push_str(&format!("&categories={category}"));
+        bases.push(format!("{start}&categories={category}"));
+    } else {
+        bases.push(start);
     }
-    if let Some(cursor) = cursor {
-        base.push_str(&format!("&cursor={}", url_part(cursor)));
+    let mut out = Vec::new();
+    for mut base in bases {
+        if let Some(cursor) = cursor {
+            base.push_str(&format!("&cursor={}", url_part(cursor)));
+        }
+        if query.price != Price::Paid {
+            out.push(format!("{base}&downloadable=true&archives_flavours=false"));
+        }
+        if query.price != Price::Free {
+            out.push(format!("{base}&purchasable=true"));
+        }
     }
-    let free = format!("{base}&downloadable=true&archives_flavours=false");
-    let paid = format!("{base}&purchasable=true");
-    match query.price {
-        Price::Free => vec![free],
-        Price::Paid => vec![paid],
-        Price::Any => vec![free, paid],
-    }
+    out
 }
 
 /// Sketchfab's search answer: the models, and the cursor for more.
-pub fn sketchfab_items(answer: &Value, paid: bool) -> (Vec<Item>, Option<String>) {
+/// Whether a Sketchfab model tagged "rigged" looks like a person, going by
+/// the words of its name and tags. "Rigged" covers fish, wolves and
+/// dragons too, and those can't be avatars: a model with an animal's or
+/// creature's word and no person's word is left out. Anything unclear is
+/// kept (it's only known for sure once it's downloaded).
+pub fn sketchfab_person(model: &Value) -> bool {
+    const PERSON: [&str; 44] = [
+        "human", "humanoid", "man", "woman", "girl", "boy", "guy", "person", "people", "male", "female", "lady", "kid", "child",
+        "anime", "mixamo", "vrchat", "vrm", "vroid", "avatar", "biped", "character", "soldier", "knight", "warrior", "hero", "npc",
+        "ninja", "samurai", "wizard", "witch", "pirate", "astronaut", "elf", "zombie", "player", "skin", "fortnite", "roblox",
+        "minecraft", "chibi", "waifu", "vtuber", "metahuman",
+    ];
+    const CREATURE: [&str; 52] = [
+        "fish", "wolf", "dog", "cat", "horse", "dragon", "creature", "monster", "dinosaur", "dino", "spider", "bird", "animal",
+        "quadruped", "snake", "insect", "shark", "bear", "lion", "tiger", "deer", "rabbit", "cow", "pig", "crab", "bug", "beast",
+        "pokemon", "pet", "whale", "frog", "lizard", "turtle", "bat", "rat", "mouse", "ant", "bee", "worm", "octopus", "squid",
+        "pony", "fox", "goat", "sheep", "chicken", "duck", "eagle", "owl", "vehicle", "car", "weapon",
+    ];
+    let mut words: Vec<String> = Vec::new();
+    let mut add = |text: &str| {
+        words.extend(text.to_lowercase().split(|c: char| !c.is_ascii_alphanumeric()).filter(|w| !w.is_empty()).map(str::to_owned));
+    };
+    add(model["name"].as_str().unwrap_or(""));
+    for tag in model["tags"].as_array().into_iter().flatten() {
+        add(tag["slug"].as_str().or(tag["name"].as_str()).unwrap_or(""));
+    }
+    let any = |list: &[&str]| words.iter().any(|w| list.contains(&w.as_str()));
+    any(&PERSON) || !any(&CREATURE)
+}
+
+/// `avatars`: only what looks like a person (see `sketchfab_person`).
+pub fn sketchfab_items(answer: &Value, paid: bool, avatars: bool) -> (Vec<Item>, Option<String>) {
     let items = answer["results"]
         .as_array()
         .into_iter()
         .flatten()
         .filter_map(|m| {
             let id = text(&m["uid"]);
-            if id.is_empty() {
+            if id.is_empty() || (avatars && !sketchfab_person(m)) {
                 return None;
             }
             // The smallest picture at least 200 wide.
@@ -354,6 +409,9 @@ pub fn sketchfab_items(answer: &Value, paid: bool) -> (Vec<Item>, Option<String>
                 .collect();
             pictures.sort();
             let thumb = pictures.iter().find(|(w, _)| *w >= 200).or(pictures.last()).map(|(_, u)| u.clone()).unwrap_or_default();
+            // And for the preview, the smallest at least 700 wide (else the
+            // biggest there is), if that's another one.
+            let big = pictures.iter().find(|(w, _)| *w >= 700).or(pictures.last()).map(|(_, u)| u.clone()).filter(|u| *u != thumb).unwrap_or_default();
             let downloadable = m["isDownloadable"].as_bool().unwrap_or(false);
             Some(Item {
                 site: Site::Sketchfab,
@@ -364,6 +422,7 @@ pub fn sketchfab_items(answer: &Value, paid: bool) -> (Vec<Item>, Option<String>
                 paid,
                 license: text(&m["license"]["label"]),
                 thumb,
+                big,
                 page: text(&m["viewerUrl"]),
                 shop: None,
                 size: m["archives"]["glb"]["size"].as_u64(),
@@ -427,6 +486,7 @@ pub fn poly_pizza_items(answer: &Value, page: usize, kind: Kind) -> (Vec<Item>, 
                 paid: false,
                 license,
                 thumb: text(&m["Thumbnail"]),
+                big: String::new(),
                 page: format!("https://poly.pizza/m/{id}"),
                 shop: None,
                 size: None,
@@ -528,6 +588,7 @@ pub fn open_avatar_items(list: &Value, collection: &Collection) -> Vec<Item> {
                 paid: false,
                 license: if collection.license.is_empty() { "See its page".into() } else { collection.license.clone() },
                 thumb: through_gateway(&text(&a["thumbnail_url"])),
+                big: String::new(),
                 page: OPEN_AVATARS_PAGE.into(),
                 shop: None,
                 size: None,
@@ -620,6 +681,7 @@ pub fn vroid_items(answer: &Value, query: &Query) -> (Vec<Item>, Option<String>)
                 paid: booth.is_some(),
                 license: vroid_license(&m["license"]),
                 thumb: text(&m["portrait_image"]["sq300"]["url"]),
+                big: String::new(),
                 page: format!("{VROID}/en/characters/{}/models/{id}", text(&character["id"])),
                 shop: booth.map(|b| format!("https://booth.pm/en/items/{b}")),
                 size: None,
@@ -658,6 +720,26 @@ mod tests {
 
     fn query(text: &str) -> Query {
         Query { text: text.into(), price: Price::Any, ..Query::default() }
+    }
+
+    #[test]
+    fn rigged_creatures_arent_offered_as_avatars() {
+        let model = |name: &str, tags: &[&str]| json!({ "name": name, "tags": tags.iter().map(|t| json!({ "slug": t })).collect::<Vec<_>>() });
+        // (Names and tags as Sketchfab's search gave them.)
+        assert!(!sketchfab_person(&model("Creature | Toxic Water | Fizzar (Rigged)", &["fish", "pokemon", "rig", "creature", "rigged"])));
+        assert!(!sketchfab_person(&model("WolfGoat:Vischal", &["3d", "wolf", "rigged"])));
+        assert!(sketchfab_person(&model("Low Poly Human Riged", &["fbx", "blender", "lowpoly", "human", "rigged"])));
+        assert!(sketchfab_person(&model("Rigged Human Raphtalia", &["human", "anime", "rigged"])));
+        // Nothing either way: kept. A person's word wins over a creature's.
+        assert!(sketchfab_person(&model("Guy With A Tophat No Pants", &["pants", "rigged"])));
+        assert!(sketchfab_person(&model("Quillbot Rigged for Animation", &["robot", "rigged"])));
+        assert!(sketchfab_person(&model("Cat Woman", &["cat", "woman", "rigged"])));
+        let answer = json!({ "results": [
+            { "uid": "a", "name": "Wolf", "tags": [{ "slug": "wolf" }] },
+            { "uid": "b", "name": "Knight", "tags": [{ "slug": "rigged" }] },
+        ] });
+        assert_eq!(sketchfab_items(&answer, false, true).0.len(), 1);
+        assert_eq!(sketchfab_items(&answer, false, false).0.len(), 2);
     }
 
     #[test]
@@ -781,7 +863,17 @@ mod tests {
         assert_eq!(items.iter().map(|i| (i.name.as_str(), i.kind)).collect::<Vec<_>>(), [("Man", Kind::Avatar)]);
         let avatars = Query { kind: Some(Kind::Avatar), ..query("") };
         assert!(poly_pizza_search(&avatars, 0).contains("/search/character?"));
-        assert!(sketchfab_searches(&avatars, None)[0].contains("&tags=rigged&categories=characters-creatures"));
+        // Avatars: one search per tag that means "made to be an avatar".
+        let urls = sketchfab_searches(&avatars, Some("24"));
+        assert_eq!(urls.len(), SKETCHFAB_AVATAR_TAGS.len() * 2);
+        assert!(urls[0].contains("&tags=mixamo&categories=characters-creatures&cursor=24&downloadable=true"));
+        assert!(urls[1].contains("&tags=mixamo") && urls[1].contains("purchasable=true"));
+        assert!(urls[2].contains("&tags=vrchat"));
+        // Or everything tagged "rigged".
+        let all = Query { sketchfab_all: true, price: Price::Free, ..avatars.clone() };
+        let urls = sketchfab_searches(&all, None);
+        assert_eq!(urls.len(), 1);
+        assert!(urls[0].contains("&tags=rigged&categories=characters-creatures"));
     }
 
     #[test]
@@ -796,12 +888,13 @@ mod tests {
             "user": {"displayName": "Maker"}, "license": {"label": "CC Attribution"},
             "thumbnails": {"images": [{"width": 1024, "url": "big"}, {"width": 256, "url": "small"}, {"width": 100, "url": "tiny"}]},
             "archives": {"glb": {"size": 1234}}}]});
-        let (items, next) = sketchfab_items(&answer, false);
+        let (items, next) = sketchfab_items(&answer, false, false);
         assert_eq!(next.as_deref(), Some("24"));
         assert_eq!(items[0].thumb, "small");
+        assert_eq!(items[0].big, "big");
         assert!(items[0].free && !items[0].paid);
         assert_eq!((items[0].size, items[0].license.as_str()), (Some(1234), "CC Attribution"));
-        let (paid, _) = sketchfab_items(&answer, true);
+        let (paid, _) = sketchfab_items(&answer, true, false);
         assert!(!paid[0].free && paid[0].paid);
         assert_eq!(sketchfab_glb(&json!({"glb": {"url": "u", "size": 5}})), Some(("u".into(), 5)));
         assert_eq!(sketchfab_glb(&json!({"gltf": {"url": "zip"}})), None);

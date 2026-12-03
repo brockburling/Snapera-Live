@@ -11,9 +11,17 @@ resolver = "3"
 # repository, so a copy of Live's has no Create folder (and that's fine).
 members = ["Snapera *", "shared", "vcam", "vcam-shared", "sysinfo"]
 default-members = ["Snapera Live", "vcam"]
+# (Not a member: a crate used in place of the published one, see below.)
+exclude = ["vendor"]
 
 [profile.dev]
 opt-level = 1
 
 [profile.dev.package."*"]
 opt-level = 3
+
+# bevy_mod_outline with one fix (see vendor/bevy_mod_outline/SNAPERA.md):
+# the published one stops the program when an avatar with outlines is drawn
+# while DLSS or FSR are on.
+[patch.crates-io]
+bevy_mod_outline = { path = "vendor/bevy_mod_outline" }

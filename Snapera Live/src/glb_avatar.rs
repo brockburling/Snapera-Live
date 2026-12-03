@@ -27,6 +27,9 @@ pub struct Made {
     pub no_legs: bool,
     /// The size it was made (1: as it was; 0.01: it was in centimeters).
     pub scaled: f32,
+    /// Bones an avatar should have that weren't found (made anyway): those
+    /// parts don't move.
+    pub missing: Vec<String>,
 }
 
 /// A `.gltf` file with the files beside it (its `.bin` and its textures),
@@ -109,20 +112,96 @@ pub fn gltf_to_glb(path: &std::path::Path) -> Result<Vec<u8>, String> {
     Ok(GlbDoc { json, bin }.to_bytes())
 }
 
+/// What a mesh may carry for the avatar loader to take it: with anything
+/// else (Sketchfab's files have up to ten sets of texture coordinates) it
+/// drops the whole part, and the character isn't there.
+const KNOWN_ATTRIBUTES: [&str; 8] = ["POSITION", "NORMAL", "TANGENT", "TEXCOORD_0", "TEXCOORD_1", "COLOR_0", "JOINTS_0", "WEIGHTS_0"];
+
+/// Makes a character's file one the avatar loader shows: mesh data it
+/// doesn't know is left out, and materials written the older way
+/// ("specular-glossiness": a color and its texture as `diffuse`) get the
+/// same as a base color, which is what's drawn.
+fn tidy_for_loading(json: &mut Value) {
+    for mesh in json["meshes"].as_array_mut().into_iter().flatten() {
+        for primitive in mesh["primitives"].as_array_mut().into_iter().flatten() {
+            if let Some(attributes) = primitive["attributes"].as_object_mut() {
+                attributes.retain(|name, _| KNOWN_ATTRIBUTES.contains(&name.as_str()));
+            }
+            for target in primitive["targets"].as_array_mut().into_iter().flatten() {
+                if let Some(target) = target.as_object_mut() {
+                    target.retain(|name, _| ["POSITION", "NORMAL", "TANGENT"].contains(&name.as_str()));
+                }
+            }
+        }
+    }
+    for material in json["materials"].as_array_mut().into_iter().flatten() {
+        let old = material["extensions"]["KHR_materials_pbrSpecularGlossiness"].clone();
+        if old.is_null() || !material["pbrMetallicRoughness"].is_null() {
+            continue;
+        }
+        let mut pbr = serde_json::json!({ "metallicFactor": 0.0, "roughnessFactor": 1.0 });
+        if !old["diffuseFactor"].is_null() {
+            pbr["baseColorFactor"] = old["diffuseFactor"].clone();
+        }
+        if !old["diffuseTexture"].is_null() {
+            pbr["baseColorTexture"] = old["diffuseTexture"].clone();
+        }
+        if let Some(gloss) = old["glossinessFactor"].as_f64() {
+            pbr["roughnessFactor"] = (1.0 - gloss).clamp(0.0, 1.0).into();
+        }
+        material["pbrMetallicRoughness"] = pbr;
+    }
+}
+
+/// The most memory unnamed face shapes may take on the graphics card.
+const MOST_UNNAMED_SHAPE_BYTES: u64 = 768 << 20;
+
+/// About what a file's face shapes take on the graphics card: for every
+/// point of a mesh and every shape, where it moves to, its normal and its
+/// tangent.
+fn shape_bytes(json: &Value) -> u64 {
+    let mut bytes = 0;
+    for mesh in json["meshes"].as_array().into_iter().flatten() {
+        for primitive in mesh["primitives"].as_array().into_iter().flatten() {
+            let shapes = primitive["targets"].as_array().map_or(0, Vec::len) as u64;
+            let points = primitive["attributes"]["POSITION"].as_u64().and_then(|a| json["accessors"][a as usize]["count"].as_u64()).unwrap_or(0);
+            bytes += shapes * points * 48;
+        }
+    }
+    bytes
+}
+
 /// The VRM file made from a rigged .glb character.
+#[cfg(test)]
 pub fn to_vrm(glb: &[u8], name: &str, author: &str) -> Result<(Vec<u8>, Made), String> {
+    to_vrm_with(glb, name, author, false)
+}
+
+/// How a refusal reads when the skeleton has a body and a head but not
+/// every bone an avatar should have: it can be made anyway (`anyway`).
+pub const MISSING_BONES: &str = "its skeleton isn't one Snapera recognizes";
+
+/// [`to_vrm`]; `anyway`: also when some of the arms' bones weren't found
+/// (those parts won't move). The hips and the head it must have.
+pub fn to_vrm_with(glb: &[u8], name: &str, author: &str, anyway: bool) -> Result<(Vec<u8>, Made), String> {
     let mut doc = GlbDoc::parse(glb)?;
     let ext = &doc.json["extensions"];
     if !ext["VRMC_vrm"].is_null() || !ext["VRM"].is_null() {
         return Err("it's already a VRM avatar (add it as one)".into());
     }
-    let bones = humanoid(&doc.json)?;
+    let bones = found_bones(&doc.json)?;
+    let missing = missing_bones(&bones);
+    if !missing.is_empty() && !(anyway && bones.contains_key("hips") && bones.contains_key("head")) {
+        return Err(format!("{MISSING_BONES} (no {})", missing.join(", ")));
+    }
+    tidy_for_loading(&mut doc.json);
     let expressions = expressions(&doc.json);
     // Face shapes none of which could be told apart by name (Sketchfab
-    // drops the names) can't be used, and there can be hundreds of them
-    // on every part of a detailed character: gigabytes on the graphics
-    // card for nothing. They're left out.
-    if expressions.is_empty() {
+    // drops the names) are kept: which is the blink and which the mouth
+    // can be chosen by eye in the app (see `faceshapes`). Unless there are
+    // so many, on so detailed a character, that they'd take the graphics
+    // card's memory for what may be nothing: then they're left out.
+    if expressions.is_empty() && shape_bytes(&doc.json) > MOST_UNNAMED_SHAPE_BYTES {
         for mesh in doc.json["meshes"].as_array_mut().into_iter().flatten() {
             if let Some(mesh) = mesh.as_object_mut() {
                 mesh.remove("weights");
@@ -145,7 +224,7 @@ pub fn to_vrm(glb: &[u8], name: &str, author: &str) -> Result<(Vec<u8>, Made), S
     if scaled != 1.0 {
         wrap_in_scale(&mut doc.json, scaled);
     }
-    let made = Made { bones: bones.len(), expressions: expressions.keys().cloned().collect(), no_legs, scaled };
+    let made = Made { bones: bones.len(), expressions: expressions.keys().cloned().collect(), no_legs, scaled, missing: missing.iter().map(|b| (*b).to_owned()).collect() };
     let human_bones: serde_json::Map<String, Value> =
         bones.into_iter().map(|(bone, node)| (bone.to_owned(), json!({ "node": node }))).collect();
     let preset: serde_json::Map<String, Value> = expressions
@@ -474,7 +553,23 @@ fn bone_of(words: &[String], side: Option<Side>, knee_style: bool) -> Option<Str
 }
 
 /// Which node is each humanoid bone, by the skin's joint names.
+#[cfg(test)]
 fn humanoid(json: &Value) -> Result<HashMap<&'static str, usize>, String> {
+    let bones = found_bones(json)?;
+    let missing = missing_bones(&bones);
+    if !missing.is_empty() {
+        return Err(format!("{MISSING_BONES} (no {})", missing.join(", ")));
+    }
+    Ok(bones)
+}
+
+/// The bones an avatar needs that aren't among those found.
+fn missing_bones(bones: &HashMap<&'static str, usize>) -> Vec<&'static str> {
+    REQUIRED.iter().copied().filter(|b| !bones.contains_key(b)).collect()
+}
+
+/// The skeleton's bones that could be told by their names, whichever.
+pub(crate) fn found_bones(json: &Value) -> Result<HashMap<&'static str, usize>, String> {
     let nodes = json["nodes"].as_array().map(Vec::as_slice).unwrap_or(&[]);
     let mut joints: Vec<usize> = json["skins"]
         .as_array()
@@ -569,12 +664,7 @@ fn humanoid(json: &Value) -> Result<HashMap<&'static str, usize>, String> {
     for (slot, (_, n)) in ["spine", "chest", "upperChest"].into_iter().zip(spine) {
         found.insert(slot, (0, n));
     }
-    let bones: HashMap<&'static str, usize> = found.into_iter().map(|(b, (_, n))| (b, n)).collect();
-    let missing: Vec<&str> = REQUIRED.iter().copied().filter(|b| !bones.contains_key(b)).collect();
-    if !missing.is_empty() {
-        return Err(format!("its skeleton isn't one Snapera recognizes (no {})", missing.join(", ")));
-    }
-    Ok(bones)
+    Ok(found.into_iter().map(|(b, (_, n))| (b, n)).collect())
 }
 
 /// Bones an avatar needs (legs are optional: a half-body character works).
@@ -665,6 +755,18 @@ fn expressions(json: &Value) -> HashMap<String, Vec<(usize, usize)>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reckons_what_face_shapes_take() {
+        let json = serde_json::json!({
+            "accessors": [{ "count": 1000 }],
+            "meshes": [{ "primitives": [
+                { "attributes": { "POSITION": 0 }, "targets": [{}, {}] },
+                { "attributes": { "POSITION": 0 } },
+            ] }],
+        });
+        assert_eq!(shape_bytes(&json), 2 * 1000 * 48);
+    }
 
     /// A skeleton of the given joint names, each the child of the one before
     /// (depth = order), one mesh with the given face shapes.
@@ -907,6 +1009,55 @@ mod tests {
         assert!(humanoid(&no_skin).unwrap_err().contains("isn't rigged"));
         let tail = ["Root", "Tail1", "Tail2"];
         assert!(humanoid(&character(&tail, &[])).unwrap_err().contains("no hips"));
+    }
+
+    #[test]
+    fn leaves_out_what_the_loader_cant_take() {
+        let mut json = json!({
+            "meshes": [{ "primitives": [{
+                "attributes": { "POSITION": 0, "TEXCOORD_0": 1, "TEXCOORD_9": 2, "COLOR_1": 3, "JOINTS_0": 4, "JOINTS_1": 5 },
+                "targets": [{ "POSITION": 6, "TEXCOORD_0": 7 }],
+            }] }],
+            "materials": [
+                { "extensions": { "KHR_materials_pbrSpecularGlossiness": {
+                    "diffuseFactor": [1.0, 0.5, 0.5, 1.0], "diffuseTexture": { "index": 0 }, "glossinessFactor": 0.25 } } },
+                { "pbrMetallicRoughness": { "baseColorFactor": [0.0, 0.0, 0.0, 1.0] },
+                  "extensions": { "KHR_materials_pbrSpecularGlossiness": { "diffuseFactor": [1.0, 1.0, 1.0, 1.0] } } },
+            ],
+        });
+        tidy_for_loading(&mut json);
+        let primitive = &json["meshes"][0]["primitives"][0];
+        let mut kept: Vec<&String> = primitive["attributes"].as_object().unwrap().keys().collect();
+        kept.sort();
+        assert_eq!(kept, ["JOINTS_0", "POSITION", "TEXCOORD_0"]);
+        assert_eq!(primitive["targets"][0], json!({ "POSITION": 6 }));
+        // The older kind of material is drawn with its color and texture.
+        let pbr = &json["materials"][0]["pbrMetallicRoughness"];
+        assert_eq!(pbr["baseColorTexture"]["index"], 0);
+        assert_eq!(pbr["baseColorFactor"][1], 0.5);
+        assert_eq!((pbr["roughnessFactor"].as_f64(), pbr["metallicFactor"].as_f64()), (Some(0.75), Some(0.0)));
+        // One that has a base color keeps it.
+        assert_eq!(json["materials"][1]["pbrMetallicRoughness"]["baseColorFactor"][0], 0.0);
+    }
+
+    #[test]
+    fn a_character_lacking_some_bones_can_be_made_anyway() {
+        // No right hand: refused, saying so.
+        let names: Vec<&str> = MIXAMO.iter().copied().filter(|n| *n != "mixamorig:RightHand").collect();
+        let one_handed = glb(&character(&names, &[]));
+        let why = to_vrm(&one_handed, "One", "").unwrap_err();
+        assert!(why.contains(MISSING_BONES) && why.contains("no rightHand"), "{why}");
+        // Asked for anyway: made, and it says what's missing.
+        let (vrm, made) = to_vrm_with(&one_handed, "One", "", true).unwrap();
+        assert_eq!(made.missing, ["rightHand"]);
+        let back = GlbDoc::parse(&vrm).unwrap();
+        let bones = &back.json["extensions"]["VRMC_vrm"]["humanoid"]["humanBones"];
+        assert!(bones["rightHand"].is_null() && !bones["leftHand"].is_null());
+        // A whole one lacks nothing.
+        assert!(to_vrm_with(&glb(&character(&MIXAMO, &[])), "Whole", "", true).unwrap().1.missing.is_empty());
+        // Without hips or a head there's nothing to make an avatar of.
+        let tail = glb(&character(&["Root", "Tail1", "Tail2"], &[]));
+        assert!(to_vrm_with(&tail, "Tail", "", true).is_err());
     }
 
     #[test]

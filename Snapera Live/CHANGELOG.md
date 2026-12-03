@@ -8,6 +8,179 @@ Until 0.10.0 Snapera was one app, with Create inside it; those entries are
 kept below. Create's own changes since then are in
 `../Snapera Create/CHANGELOG.md`.
 
+## Untested features
+
+Some features were written without the hardware or the other program to
+try them on. They're in the app and may work, may half work, or may not
+work at all. Each is marked **Untested** below. If you try one, please
+say how it went: https://github.com/brockburling/Snapera-Live/issues
+
+- **VR headsets through SteamVR** (1.8.0): never run with SteamVR or a
+  headset.
+- **VMC in and out** (1.7.0): never run against VSeeFace, VirtualMotion
+  Capture, SlimeVR or any other VMC program.
+- **iPhone face tracking** (1.7.0): never run against the iFacialMocap
+  app.
+- **Triggers on a key, and from other programs** (1.6.0): a key pressed
+  while another program has the keyboard, and the local address called
+  from a Stream Deck or a script, haven't been tried on a real setup.
+- **FSR 4 / 3.1 on Radeon cards**: built on a GeForce card only.
+- **YouTube's slower checking while nobody chats** (1.6.0): not watched on
+  a live channel.
+
+## 1.8.0
+
+- Triggers are each avatar's own: switching avatars switches the
+  triggers, like props and scenes. An avatar that never had any starts
+  with the ones in use. "Import from…" on the Triggers card copies
+  another avatar's triggers to this one.
+- Animations have Remove (Avatar & pose, Animations): the file goes to
+  the Recycle Bin, after asking.
+- One Triggers section (it was "Stream triggers"): triggers on a key and
+  the switch for other programs moved there from Settings, and "+ Add
+  trigger" offers "A key on your keyboard (or another program)" next to
+  the stream ones. Settings has no triggers any more. **Untested** with a
+  key pressed in another program.
+- Voice lip sync hears consonants: the mouth closes for "p", "b" and "m",
+  and narrows for "s", "sh" and "f", on every avatar. Avatars with
+  lip-sync shapes for them (VRChat's "vrc.v_ss" and the like, Oculus'
+  "viseme_SS") show those; the face-shape editor can assign others by
+  hand. Camera & output's Voice card has the switch ("Consonants", on).
+  Rough by nature: it's told from sound alone. Also "th", the hums "n"
+  and "m", and "r"; and a lip-sync set's "sil" shape is shown while
+  nothing is said.
+- The camera (Framing), the lights and the background are part of the
+  scene: their cards moved from Camera & output to Scene, they're saved
+  with a scene and come back when it's loaded (by hand or by a trigger),
+  and Ctrl+Z undoes changes to them. Scenes saved before keep whatever is
+  on screen until they're saved again.
+- A trigger that plays an animation "for N seconds" stops it then (and
+  plays a shorter one again and again until then); it ran to its end.
+- Head movement, per avatar (Avatar & pose, Facing): how much of your
+  head's turn the avatar's head makes, for one whose head pokes through a
+  helmet or a hood at the far ends.
+- Characters from FBX: color pictures are found under Sketchfab's names
+  too ("…_Albedo" for a "…_Diffuse"), anywhere in the zip, and by a
+  material's other pictures when it names no color picture; a material
+  called glass is see-through. Add such characters again to get it.
+- **Untested.** VR headsets, read straight from SteamVR: Tracking, "VR headset
+  (SteamVR)". The headset turns the avatar's head and the controllers
+  move its hands, with no program in between. Every headset that runs
+  through SteamVR: Valve Index, HTC Vive, Meta Quest (Link, Air Link,
+  Steam Link, Virtual Desktop), Oculus Rift, Windows Mixed Reality, Pico,
+  Apple Vision Pro with ALVR. SteamVR has to be running; Snapera uses the
+  library SteamVR itself installs and shows nothing in the headset.
+  Fingers, the turn of the palm, and waist and foot trackers aren't taken
+  (body trackers: through VMC). Written without a headset to try it on.
+- Browse: "Hidden: N that couldn't be made into avatars · Show them
+  again" brings back the characters hidden for failing (some of them can
+  be used anyway since 1.5.0).
+- A zip that's still downloading, or cut short, says so when added,
+  instead of "Could not find EOCD".
+- Kick is among the online features (Settings, and the setup's Online
+  page): switched off, Snapera doesn't connect to it. A platform switched
+  off there isn't shown under Stream triggers at all.
+- Settings showed "Sign in to Sketchfab" and "Sign in to VRoid Hub" to
+  someone signed in (it only knew while Browse was open). It now says
+  who's signed in, with Sign out.
+- VR has its own section in the list on the left (the headset, body
+  trackers by VMC, Mirror). iPhone face tracking stays under Tracking.
+
+## 1.7.0
+
+- Stream triggers: Twitch and YouTube are one section now, with Kick. One
+  list of triggers for all of them, and a trigger can go for every
+  platform at once: "Any platform: a chat command", "Twitch and YouTube: a
+  new sub or member", "…: gifted subs or memberships".
+- Kick: type your channel's name and Snapera listens to its chat, with no
+  sign-in (the public feed Kick's own page uses). Chat commands only;
+  follows and subs aren't heard.
+- **Untested.** VR and body trackers: Tracking, "Other trackers and VR". Snapera
+  receives the VMC protocol (port 39539), so a headset, controllers and
+  trackers move the avatar through Virtual Motion Capture or SlimeVR, as
+  do VSeeFace, Warudo and mocap suits. It can send its own pose the same
+  way. Bone turns only: where the body stands isn't taken.
+- **Untested.** iPhone face tracking: the iFacialMocap app's face (Apple's 52 shapes
+  and the head's turn) in place of the webcam's.
+- Animations: Avatar & pose, "Animations". Add `.vrma` files or a `.glb`
+  with an animation in it; they play on any avatar, once or looped, over
+  tracking, and a trigger can play one ("Play an animation").
+- None of the four above could be tried against the real programs,
+  devices or files when written: their formats are tested, how they look
+  on an avatar is not. "Mirror" swaps left and right if a tracker comes
+  out the wrong way round.
+
+## 1.6.0
+
+- **Untested.** Keys: a trigger can go when you press a key ("Ctrl+Shift+1", "F13",
+  "Alt+Numpad5"), whichever program has the keyboard: load a scene, take a
+  pose, show or hide a prop, for a while or for good. Settings, "Keys and
+  remote control".
+- **Untested.** Remote control: switched on there, other programs on this computer can
+  set off any trigger by its name by opening
+  `http://127.0.0.1:47633/trigger/<name>` (a Stream Deck's Website button,
+  a script, a bookmark). Only this computer can reach it.
+- Background picture: Camera & output, Background, "Pick a picture…" puts
+  a picture behind the avatar in place of the color (png, jpg, webp, bmp).
+  It fills the output, cut off where its shape differs, and is kept in the
+  library's `backgrounds` folder.
+- Camera: Turn, Tilt and Side under Framing move the camera round the
+  avatar and slide it sideways.
+- Lighting: the key light has a color.
+- Browse remembers "Only characters made for avatars".
+- **Untested.** YouTube: while the channel isn't live, Snapera looks for a broadcast
+  less and less often (every minute and a half at first, every ten
+  minutes after an hour), so one left open all day spends about a seventh
+  of what it did of the allowance everyone shares. Disconnect and Connect
+  looks right away.
+
+## 1.5.0
+
+- Face shapes can be chosen by hand (Avatar section, "Face shapes"): every
+  shape the avatar has, each with a slider to try it on the avatar and a
+  choice of what it is: blink (both eyes, left, right), the five mouth
+  shapes, smile, eyebrows up and down, or not used. For characters whose
+  shapes have no names (Sketchfab takes them off) or names Snapera doesn't
+  know. Search by name, show one part's shapes, show only the ones in
+  use, hide empty ones. "Test" runs through everything the face does,
+  one after the other. Kept in the settings for each avatar; the avatar's file isn't
+  changed, and "Back to the file's own" undoes it all.
+- Characters made into a VRM keep their face shapes again even when none
+  could be told apart by name (1.2.8 left those out): the editor above is
+  what they're for. (Only where they'd take most of a graphics card's
+  memory, hundreds of shapes on a very detailed character, are they still
+  left out.) Characters added since 1.2.8 need adding again to get
+  theirs back.
+- Browse, Sketchfab avatars: only characters made for avatars are searched
+  by default (tagged Mixamo, VRChat, VRM or VRoid: nearly always a whole
+  human skeleton), instead of everything tagged "rigged". "Only characters
+  made for avatars" can be switched off for the wider search.
+- Browse remembers the characters that were made into avatars and marks
+  them "Worked" (and "has face" where they came with face expressions),
+  as it already remembers and hides those that couldn't be.
+- A character whose skeleton has a body and a head but not every arm bone
+  Snapera looks for can be used anyway: Browse offers "Use it anyway"
+  where it said "its skeleton isn't one Snapera recognizes" (without
+  downloading it again), and "+ Add avatar" just makes it, saying which
+  bones weren't found. Those parts don't move.
+- Every section keeps its own place: leaving Browse and coming back, the
+  list is where it was left (the sections shared one scroll position).
+- Fixed a crash: an avatar with outlines (many from VRoid Hub) stopped the
+  program a second after it loaded whenever DLSS or FSR 2/3 were on, and
+  again at every start after that. The outline drawing (bevy_mod_outline)
+  made its first pass without the motion data those upscalers switch on,
+  and the graphics driver refused it. A copy of that crate with the one
+  line fixed is in `vendor/` and used in place of the published one.
+- Characters made into avatars that then didn't show at all (only the
+  empty background): parts carrying mesh data the avatar loader doesn't
+  know, such as Sketchfab's extra sets of texture coordinates, were
+  dropped whole. That data is now left out when the character is made
+  into a VRM. And materials written the older "specular-glossiness" way
+  get their color and texture (they came out white). Characters added
+  before need adding again.
+- Browse: the picture beside the results is sharp for Sketchfab and Poly
+  Haven (it was the small tile's picture, blown up).
+
 ## 1.4.0
 
 - First-launch setup: a full-window, one-question-a-page setup in place of
@@ -24,6 +197,18 @@ kept below. Create's own changes since then are in
 - Sketchfab sign-in works: Snapera has its own Sketchfab app now, so
   Browse can download Sketchfab's free models once you've signed in there
   (Sketchfab only gives downloads to signed-in people).
+- The Snapera Camera showed nothing (a blank picture in OBS, Discord and
+  the rest) whenever the output was set bigger than 1920 by 1080: the
+  camera carries at most that, and bigger frames were dropped without a
+  word. They're now made smaller to fit on the way to the camera.
+- Browse, Avatars: fewer characters that can't be avatars. Sketchfab's
+  "rigged" also covers fish, wolves and dragons: those are left out, going
+  by the words of their names and tags. And a character that was
+  downloaded and couldn't be made into an avatar isn't shown again.
+- DLSS (or FSR 4 / 3.1) went back to FSR 1 by itself: closing Snapera
+  within a few seconds of starting, or with Raw camera on, was taken at
+  the next start for the upscaler having crashed. Closing it in the
+  ordinary way no longer counts.
 - Raw camera at the top is a switch now, and the avatar and its scene
   aren't drawn at all while it's on.
 

@@ -4,7 +4,10 @@ $root = Split-Path -Parent $PSScriptRoot
 $bin = Join-Path $root 'target\package\release'
 $version = (Select-String -Path (Join-Path $root 'Snapera Live\Cargo.toml') -Pattern '^version = "(.+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
 $dist = Join-Path $root 'dist'
-$out = Join-Path $dist 'Snapera Live'
+# Put together in the build folder, not in dist: only the files to upload
+# are left in dist. (The folder is the input for the zip and the installer.)
+$stage = Join-Path $root 'target\package\stage'
+$out = Join-Path $stage 'Snapera Live'
 $zip = Join-Path $dist "Snapera-Live-$version-windows.zip"
 
 foreach ($file in 'snapera-live.exe', 'snapera_vcam.dll', 'nvngx_dlss.dll') {
@@ -14,8 +17,12 @@ foreach ($file in 'assets\fsr\amd_fidelityfx_loader_vk.dll', 'assets\fsr\amd_fid
     if (-not (Test-Path (Join-Path $root $file))) { throw "$file is missing" }
 }
 
-# A fresh folder each time (only this script writes to dist).
-if (Test-Path $out) { Remove-Item -Recurse -Force $out }
+# A fresh folder each time (only this script writes to dist and to stage).
+if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
+# (Until 1.4.0 the folder was kept in dist: that copy isn't made any more.)
+$old = Join-Path $dist 'Snapera Live'
+if (Test-Path $old) { Remove-Item -Recurse -Force $old }
+New-Item -ItemType Directory -Force $dist | Out-Null
 if (Test-Path $zip) { Remove-Item -Force $zip }
 New-Item -ItemType Directory -Force $out | Out-Null
 
@@ -67,7 +74,7 @@ if ($iscc) {
         catch { throw "The last installer ($setup) is open: close its setup window, then run package.cmd again" }
     }
     if (Test-Path $setupZip) { Remove-Item -Force $setupZip }
-    & $iscc /Qp "/DAppVersion=$version" (Join-Path $PSScriptRoot 'installer.iss')
+    & $iscc /Qp "/DAppVersion=$version" "/DSourceDir=$out" (Join-Path $PSScriptRoot 'installer.iss')
     if ($LASTEXITCODE -ne 0) { throw "Inno Setup couldn't make the installer (see its message above)" }
     Compress-Archive -Path $setup -DestinationPath $setupZip -CompressionLevel Optimal
     $made = $true
@@ -75,9 +82,6 @@ if ($iscc) {
 
 Write-Host ''
 Write-Host "Done: Snapera Live $version"
-Write-Host ''
-Write-Host 'To run it yourself (the release build, as players get it):'
-Write-Host "  $out\Snapera Live.exe"
 Write-Host ''
 Write-Host 'To upload:'
 Write-Host "  $zip ($size MB)"
@@ -97,3 +101,6 @@ Write-Host ''
 Write-Host 'itch.io: Edit game -> Uploads. Upload the zips and tick Windows on each.'
 Write-Host "GitHub:  Releases -> Draft a new release, tag v$version (the app's update check"
 Write-Host '         looks for that tag), and attach the installer and the no-install zip.'
+
+# The put-together folder has done its job.
+Remove-Item -Recurse -Force $stage

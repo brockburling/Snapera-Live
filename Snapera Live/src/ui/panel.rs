@@ -30,7 +30,8 @@ pub enum Section {
     Tracking,
     Cutouts,
     Triggers,
-    YouTube,
+    /// VR headsets and body trackers.
+    Vr,
     /// The webcam, and where and how the output goes.
     Output,
     /// The look, the sign-ins, what may go online.
@@ -43,10 +44,10 @@ impl Section {
         (Self::Props, "Scene"),
         (Self::Browse, "Browse"),
         (Self::Tracking, "Tracking"),
+        (Self::Vr, "VR"),
         (Self::Cutouts, "Face cutouts"),
         (Self::Output, "Camera & output"),
-        (Self::Triggers, "Twitch"),
-        (Self::YouTube, "YouTube"),
+        (Self::Triggers, "Triggers"),
         (Self::Settings, "Settings"),
     ];
 }
@@ -57,6 +58,7 @@ pub enum Online {
     Browse,
     Twitch,
     YouTube,
+    Kick,
     Updates,
 }
 
@@ -66,6 +68,7 @@ impl Online {
             Self::Browse => online.browse,
             Self::Twitch => online.twitch,
             Self::YouTube => online.youtube,
+            Self::Kick => online.kick,
             Self::Updates => online.updates,
         }
     }
@@ -78,10 +81,12 @@ pub fn goes_online(action: &Action) -> Option<Online> {
         | Action::BrowseMore
         | Action::BrowseRetry(_)
         | Action::BrowseDownload(_)
+        | Action::BrowseDownloadAnyway(_)
         | Action::BrowseSignIn(_)
         | Action::BrowsePreview(_) => Some(Online::Browse),
         Action::TwitchConnect => Some(Online::Twitch),
         Action::YouTubeConnect => Some(Online::YouTube),
+        Action::KickConnect => Some(Online::Kick),
         Action::CheckForUpdates => Some(Online::Updates),
         _ => None,
     }
@@ -104,6 +109,19 @@ pub enum Action {
     /// Search one site again after it went wrong.
     BrowseRetry(crate::browse_api::Site),
     BrowseDownload(Box<crate::browse_api::Item>),
+    /// Open the file dialog for a background picture.
+    PickBackground,
+    KickConnect,
+    KickDisconnect,
+    AddAnimation,
+    /// Play this file of the library; looped or once.
+    PlayAnimation(String, bool),
+    StopAnimation,
+    RemoveAnimation(String),
+    /// Show again the characters hidden for not having been usable.
+    BrowseShowHidden,
+    /// Make it into an avatar although some of its bones weren't found.
+    BrowseDownloadAnyway(Box<crate::browse_api::Item>),
     BrowseSignIn(crate::browse_api::Site),
     BrowseSignOut(crate::browse_api::Site),
     BrowseOpen(String),
@@ -247,6 +265,15 @@ pub struct PanelInfo<'a> {
     /// Brows (-1 to 1), smile (0 to 1) and gaze (across, down: -1 to 1), as
     /// tracked; and what the avatar can show of them (brows, smile, eyes).
     pub face_levels: (f32, f32, (f32, f32)),
+    /// Every face shape the avatar in use has, and its file (the key its
+    /// choices are kept under).
+    pub face_shapes: &'a [crate::faceshapes::ShapeInfo],
+    pub face_file: &'a str,
+    /// Why other programs can't set triggers off, if switched on and not
+    /// working.
+    pub control_problem: Option<&'a str>,
+    /// What went wrong with the background picture, if anything.
+    pub background_problem: Option<&'a str>,
     pub face_shows: [bool; 3],
     pub mic: MicView<'a>,
     /// Which of your hands the tracker sees right now: left, right.
@@ -268,6 +295,14 @@ pub struct PanelInfo<'a> {
     /// Where the YouTube connection stands, and the units of Google's daily
     /// allowance spent since Snapera started.
     pub youtube: crate::youtube::Status,
+    pub kick: crate::kick::Status,
+    /// The library's animations (file, name), the one playing with how
+    /// far through it is, and what went wrong with the last.
+    pub clips: &'a [(String, String)],
+    pub clip_playing: Option<(&'a str, f32)>,
+    pub clip_problem: Option<&'a str>,
+    /// What the VMC and phone listeners say of themselves.
+    pub remote_notes: (&'a str, &'a str, &'a str),
     /// Where the Spout sender stands.
     pub spout: crate::spout::SpoutStatus,
     /// Why Spout copies frames off the graphics card though the renderer
@@ -483,6 +518,12 @@ pub struct PanelState {
     pub wizard: Option<super::wizard::Page>,
     /// (A test's `SNAPERA_WIZARD` page has been set.)
     pub wizard_test_done: bool,
+    /// Animations play on and on.
+    pub loop_clips: bool,
+    /// (Frames a test's `SNAPERA_SCROLL` has been held.)
+    pub dev_scroll_frames: u32,
+    /// The face-shape editor of the Avatar section.
+    pub face_editor: super::faceshapes::FaceEditorUi,
     /// The newer version whose notice was put away ("Later"), this run.
     pub update_hidden: Option<String>,
     pub browse: super::browse::BrowseUi,
@@ -506,6 +547,7 @@ pub struct PanelState {
     pub dlss_help: bool,
     /// Prop file waiting for "Remove" to be confirmed.
     pub confirm_remove_prop: Option<String>,
+    pub confirm_remove_clip: Option<String>,
     /// Where the mouse is over the output preview (0 to 1), to find the prop
     /// under it.
     pub hover_request: Option<[f32; 2]>,
@@ -680,19 +722,34 @@ pub fn draw(
             bottom: 0,
         }))
         .show(ctx, |ui| {
-            ScrollArea::vertical()
-                .auto_shrink([false; 2])
-                .show(ui, |ui| {
+            // (Each section scrolls on its own: coming back to one, Browse's
+            // long list above all, it's where it was left.)
+            let mut area = ScrollArea::vertical().id_salt(("section", state.section as u8)).auto_shrink([false; 2]);
+            // (A test's `SNAPERA_SCROLL`: held for the first frames, while
+            // the section finds its height.)
+            if state.dev_scroll_frames < 90
+                && let Some(y) = crate::devshot::start_scroll()
+            {
+                state.dev_scroll_frames += 1;
+                area = area.vertical_scroll_offset(y);
+            }
+            area.show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     match state.section {
                         Section::Avatar => {
                             avatar_section(ui, &l, &mut settings.avatar, state, info, &mut actions);
                             ui.add_space(10.0);
+                            super::faceshapes::face_shapes_card(ui, &l, settings, state, info);
+                            ui.add_space(10.0);
+                            animations_card(ui, &l, state, info, &mut actions);
+                            ui.add_space(10.0);
                             section_title(ui, &l, "Pose");
                             pose_section(ui, &l, &mut settings.pose, state, info);
                         }
                         Section::Props => {
-                            props_section(ui, &l, settings, state, info, &mut actions)
+                            props_section(ui, &l, settings, state, info, &mut actions);
+                            ui.add_space(10.0);
+                            scene_look_cards(ui, &l, &mut settings.output, &mut settings.background_image, state, info, &mut actions);
                         }
                         Section::Tracking => {
                             tracking_section(
@@ -704,7 +761,11 @@ pub fn draw(
                                 info,
                                 &mut actions,
                             );
+                            ui.add_space(10.0);
+                            section_title(ui, &l, "Other trackers");
+                            iphone_card(ui, &l, &mut settings.remote, info);
                         }
+                        Section::Vr => vr_cards(ui, &l, &mut settings.remote, info),
                         Section::Cutouts => cutouts_section(ui, &l, settings, info, &mut actions),
                         Section::Output => {
                             camera_section(ui, &l, &mut settings.camera, info, &mut actions);
@@ -720,23 +781,17 @@ pub fn draw(
                                 &mut actions,
                             );
                         }
-                        Section::Triggers if !settings.online.twitch => {
-                            switched_off(ui, &l, "Twitch", state);
-                        }
-                        Section::YouTube if !settings.online.youtube => {
-                            switched_off(ui, &l, "YouTube", state);
-                        }
                         Section::Browse if !settings.online.browse => {
                             switched_off(ui, &l, "Browse", state);
                         }
+                        // (Twitch, YouTube and Kick together.)
                         Section::Triggers => {
-                            triggers_section(ui, &l, settings, state, info, &mut actions, Platform::Twitch);
+                            triggers_section(ui, &l, settings, state, info, &mut actions, Platform::All);
                         }
-                        Section::YouTube => {
-                            triggers_section(ui, &l, settings, state, info, &mut actions, Platform::YouTube);
+                        Section::Settings => {
+                            settings_section(ui, &l, settings, state, info, &mut actions);
                         }
-                        Section::Settings => settings_section(ui, &l, settings, state, info, &mut actions),
-                        Section::Browse => super::browse::browse_section(ui, &l, &mut state.browse, &mut settings.browse.without, info, &mut actions),
+                        Section::Browse => super::browse::browse_section(ui, &l, &mut state.browse, &mut settings.browse, info, &mut actions),
                     }
                     ui.add_space(14.0);
                 });
@@ -874,6 +929,15 @@ fn when_words(when: &When) -> String {
         When::SuperChat { at_least } => format!("a Super Chat of {at_least:.0}+"),
         When::Member => "a new member".to_owned(),
         When::GiftMembers { at_least } => format!("{at_least}+ gifted memberships"),
+        When::AnyCommand { command, .. } => format!("\"{}\" in any chat", command.trim()),
+        When::KickCommand { command, .. } => format!("\"{}\" in Kick chat", command.trim()),
+        When::AnySub => "a new sub or member".to_owned(),
+        When::AnyGift { at_least } => format!("{at_least}+ gifted subs or memberships"),
+        When::Shortcut { key } => match crate::shortcuts::key_name(key) {
+            Some(name) => name,
+            None if key.trim().is_empty() => "from outside".to_owned(),
+            None => format!("\"{}\" (not a key)", key.trim()),
+        },
     }
 }
 
@@ -888,6 +952,8 @@ fn then_words(then: &Then) -> String {
             format!("{} a prop (none picked)", if *show { "show" } else { "hide" })
         }
         Then::Prop { name, show } => format!("{} {name}", if *show { "show" } else { "hide" }),
+        Then::Animation { file } if file.is_empty() => "play an animation (none picked)".to_owned(),
+        Then::Animation { file } => format!("play {}", file.rsplit('/').next().unwrap_or(file)),
     }
 }
 
@@ -901,7 +967,7 @@ fn twitch_card(ui: &mut Ui, l: &Look, settings: &mut Settings, info: &PanelInfo,
     card(
         ui,
         l,
-        "Your channel",
+        "Twitch: your channel",
         |ui| {
             let (dot, text) = match status {
                 TwitchStatus::Off => (l.text_faint, "Not connected".to_owned()),
@@ -1020,7 +1086,7 @@ fn youtube_card(ui: &mut Ui, l: &Look, settings: &mut Settings, info: &PanelInfo
     card(
         ui,
         l,
-        "Your channel",
+        "YouTube: your channel",
         |ui| {
             let (dot, text) = match status {
                 YouTubeStatus::Off | YouTubeStatus::Failed(_) => (l.text_faint, "Not connected".to_owned()),
@@ -1169,22 +1235,44 @@ fn trigger_editor(
         ("A raid", || When::Raid { at_least: 1 }),
         ("Bits", || When::Bits { at_least: 100 }),
     ];
-    let kinds: &[Kind] = match platform {
-        Platform::Twitch => &TWITCH,
-        Platform::YouTube => &YOUTUBE,
-    };
+    // Every platform's, in one list: first what goes for all of them.
+    const STREAM: [Kind; 16] = [
+        ("Any platform: a chat command", || When::new_for(Platform::All)),
+        ("Twitch and YouTube: a new sub or member", || When::AnySub),
+        ("Twitch and YouTube: gifted subs or memberships", || When::AnyGift { at_least: 1 }),
+        ("Twitch: a chat command", TWITCH[0].1),
+        ("Twitch: a channel point reward", TWITCH[1].1),
+        ("Twitch: a follow", TWITCH[2].1),
+        ("Twitch: a sub", TWITCH[3].1),
+        ("Twitch: gifted subs", TWITCH[4].1),
+        ("Twitch: a raid", TWITCH[5].1),
+        ("Twitch: bits", TWITCH[6].1),
+        ("YouTube: a chat command", YOUTUBE[0].1),
+        ("YouTube: a Super Chat or Super Sticker", YOUTUBE[1].1),
+        ("YouTube: a new member", YOUTUBE[2].1),
+        ("YouTube: gifted memberships", YOUTUBE[3].1),
+        ("Kick: a chat command", || When::new_for(Platform::Kick)),
+        ("A key on your keyboard (or another program)", || When::new_for(Platform::Local)),
+    ];
+    let _ = platform;
+    let kinds: &[Kind] = &STREAM;
     let kind = match trigger.when {
-        When::YouTubeCommand { .. } => 0,
-        When::SuperChat { .. } => 1,
-        When::Member => 2,
-        When::GiftMembers { .. } => 3,
-        When::ChatCommand { .. } => 0,
-        When::Redeem { .. } => 1,
-        When::Follow => 2,
-        When::Subscribe => 3,
-        When::GiftSubs { .. } => 4,
-        When::Raid { .. } => 5,
-        When::Bits { .. } => 6,
+        When::Shortcut { .. } => 15,
+        When::AnyCommand { .. } => 0,
+        When::AnySub => 1,
+        When::AnyGift { .. } => 2,
+        When::KickCommand { .. } => 14,
+        When::YouTubeCommand { .. } => 10,
+        When::SuperChat { .. } => 11,
+        When::Member => 12,
+        When::GiftMembers { .. } => 13,
+        When::ChatCommand { .. } => 3,
+        When::Redeem { .. } => 4,
+        When::Follow => 5,
+        When::Subscribe => 6,
+        When::GiftSubs { .. } => 7,
+        When::Raid { .. } => 8,
+        When::Bits { .. } => 9,
     };
     row(ui, l, "When", |ui| {
         egui::ComboBox::from_id_salt("trigger_when")
@@ -1266,7 +1354,36 @@ fn trigger_editor(
             );
         }
         When::GiftMembers { at_least } => at_least_row(ui, l, "At least", at_least, " memberships"),
-        When::Follow | When::Subscribe | When::Member => {}
+        When::Follow | When::Subscribe | When::Member | When::AnySub => {}
+        When::AnyGift { at_least } => at_least_row(ui, l, "At least", at_least, " gifted"),
+        When::AnyCommand { command, who } | When::KickCommand { command, who } => {
+            row(ui, l, "Command", |ui| {
+                ui.add(egui::TextEdit::singleline(command).desired_width(ui.available_width()).hint_text("!wave"));
+            });
+            row(ui, l, "From", |ui| {
+                segmented(
+                    ui,
+                    l,
+                    who,
+                    &[(Who::Everyone, "Anyone"), (Who::Subscribers, "Subs / members"), (Who::Moderators, "Mods"), (Who::Broadcaster, "Only me")],
+                );
+            });
+        }
+        When::Shortcut { key } => {
+            row(ui, l, "Key", |ui| {
+                ui.add(egui::TextEdit::singleline(key).desired_width(ui.available_width()).hint_text("Ctrl+Shift+1, F13, Alt+Numpad5… (or leave empty)"));
+            });
+            let (text, color) = match (key.trim().is_empty(), crate::shortcuts::key_name(key)) {
+                (true, _) => ("No key: it goes only when asked for from outside, by its name.".to_owned(), l.text_faint),
+                (false, Some(name)) => (format!("Goes when you press {name}, in any program."), l.good),
+                (false, None) => (
+                    "That isn't a key Snapera knows. Write a letter, a digit, F1 to F24 or Numpad0 to Numpad9, with Ctrl, Shift or Alt before it if you like: Ctrl+Shift+1."
+                        .to_owned(),
+                    l.warn,
+                ),
+            };
+            ui.add(egui::Label::new(RichText::new(text).color(color).small()).wrap());
+        }
     }
 
     // Do
@@ -1275,8 +1392,9 @@ fn trigger_editor(
         Then::Pose { .. } => 1,
         Then::Prop { show: true, .. } => 2,
         Then::Prop { show: false, .. } => 3,
+        Then::Animation { .. } => 4,
     };
-    let names = ["Load a scene", "Take a scene's pose", "Show a prop", "Hide a prop"];
+    let names = ["Load a scene", "Take a scene's pose", "Show a prop", "Hide a prop", "Play an animation"];
     row(ui, l, "Do", |ui| {
         egui::ComboBox::from_id_salt("trigger_do")
             .width(ui.available_width())
@@ -1288,10 +1406,12 @@ fn trigger_editor(
                         let (file, prop) = match &trigger.then {
                             Then::Scene { file } | Then::Pose { file } => (file.clone(), String::new()),
                             Then::Prop { name, .. } => (String::new(), name.clone()),
+                            Then::Animation { .. } => (String::new(), String::new()),
                         };
                         trigger.then = match i {
                             0 => Then::Scene { file },
                             1 => Then::Pose { file },
+                            4 => Then::Animation { file: String::new() },
                             2 => Then::Prop { name: prop, show: true },
                             _ => Then::Prop { name: prop, show: false },
                         };
@@ -1324,6 +1444,21 @@ fn trigger_editor(
                         .color(l.text_faint)
                         .small(),
                 );
+            }
+        }
+        Then::Animation { file } => {
+            row(ui, l, "Animation", |ui| {
+                let shown = info.clips.iter().find(|(f, _)| f == file).map_or("Pick an animation", |(_, name)| name.as_str()).to_owned();
+                egui::ComboBox::from_id_salt("trigger_clip").width(ui.available_width()).selected_text(shown).show_ui(ui, |ui| {
+                    for (clip, name) in info.clips {
+                        if ui.selectable_label(file == clip, name).clicked() {
+                            file.clone_from(clip);
+                        }
+                    }
+                });
+            });
+            if info.clips.is_empty() {
+                ui.label(RichText::new("No animations yet: add one in Avatar & pose, Animations.").color(l.text_faint).small());
             }
         }
         Then::Prop { name, .. } => {
@@ -1377,17 +1512,19 @@ fn listening_row(ui: &mut Ui, l: &Look, state: &mut PanelState, info: &PanelInfo
         },
         Platform::YouTube => match &info.youtube {
             YouTubeStatus::Connected { channel } => (l.good, format!("Listening to {channel}"), true),
-            YouTubeStatus::Waiting { channel } => (l.warn, format!("{channel}: no live chat yet"), true),
+            YouTubeStatus::Waiting { channel } => (l.warn, format!("{channel}: not live yet (it looks every few minutes; Disconnect and Connect looks now)"), true),
             YouTubeStatus::Starting => (l.accent, "Connecting…".to_owned(), true),
             YouTubeStatus::Reconnecting => (l.warn, "Connecting again…".to_owned(), true),
             _ => (l.text_faint, "Not connected".to_owned(), false),
         },
+        // (Nothing to listen to here: not shown.)
+        Platform::Local | Platform::Kick | Platform::All => return,
     };
     ui.horizontal(|ui| {
         chip(ui, l, dot, &text);
         let (connect, disconnect) = match platform {
-            Platform::Twitch => (Action::TwitchConnect, Action::TwitchDisconnect),
             Platform::YouTube => (Action::YouTubeConnect, Action::YouTubeDisconnect),
+            _ => (Action::TwitchConnect, Action::TwitchDisconnect),
         };
         if listening {
             if button(ui, l, "Disconnect").clicked() {
@@ -1402,6 +1539,385 @@ fn listening_row(ui: &mut Ui, l: &Look, state: &mut PanelState, info: &PanelInfo
     });
 }
 
+/// The library's animations: play one on the avatar, add one.
+fn animations_card(ui: &mut Ui, l: &Look, state: &mut PanelState, info: &PanelInfo, actions: &mut Vec<Action>) {
+    let mut add = false;
+    card(
+        ui,
+        l,
+        "Animations",
+        |ui| add = primary_button(ui, l, "+ Add animation").clicked(),
+        |ui| {
+            if let Some(problem) = info.clip_problem {
+                ui.add(egui::Label::new(RichText::new(problem).color(l.warn).small()).wrap());
+            }
+            if info.clips.is_empty() {
+                ui.add(
+                    egui::Label::new(
+                        RichText::new("None yet. Add a .vrma file (VRM's animation format: VRoid Hub and BOOTH have free ones) or a .glb with an animation in it (Mixamo's, exported with its skeleton). It plays on whatever avatar is in use, and a trigger can play it.")
+                            .color(l.text_faint)
+                            .small(),
+                    )
+                    .wrap(),
+                );
+                return;
+            }
+            row(ui, l, "Loop", |ui| {
+                toggle(ui, l, &mut state.loop_clips);
+                ui.label(RichText::new("Play on and on until stopped").color(l.text_dim).small());
+            });
+            for (file, name) in info.clips {
+                let playing = info.clip_playing.is_some_and(|(f, _)| f == file);
+                ui.horizontal(|ui| {
+                    if playing {
+                        if button(ui, l, "Stop").clicked() {
+                            actions.push(Action::StopAnimation);
+                        }
+                    } else if button(ui, l, "Play").clicked() {
+                        actions.push(Action::PlayAnimation(file.clone(), state.loop_clips));
+                    }
+                    ui.label(RichText::new(name).color(if playing { l.accent } else { l.text }));
+                    if let Some((_, progress)) = info.clip_playing.filter(|_| playing) {
+                        ui.add(egui::ProgressBar::new(progress).desired_width(l.text_size * 8.0).desired_height(4.0));
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if button(ui, l, "Remove").clicked() {
+                            state.confirm_remove_clip = Some(file.clone());
+                        }
+                    });
+                });
+                if state.confirm_remove_clip.as_deref() == Some(file.as_str()) {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new(format!("Remove {name}? The file goes to the Recycle Bin. A trigger that plays it will do nothing until another is picked for it.")).color(l.warn));
+                        if primary_button(ui, l, "Remove").clicked() {
+                            actions.push(Action::RemoveAnimation(file.clone()));
+                            state.confirm_remove_clip = None;
+                        }
+                        if button(ui, l, "Cancel").clicked() {
+                            state.confirm_remove_clip = None;
+                        }
+                    });
+                }
+            }
+            ui.add(
+                egui::Label::new(
+                    RichText::new("An animation turns the bones it has, over tracking, and gives them back when it ends. The avatar stays in its place.")
+                        .color(l.text_faint)
+                        .small(),
+                )
+                .wrap(),
+            );
+        },
+    );
+    if add {
+        actions.push(Action::AddAnimation);
+    }
+}
+
+/// The scene's camera, lights and background (kept with the scene).
+fn scene_look_cards(
+    ui: &mut Ui,
+    l: &Look,
+    output: &mut OutputSettings,
+    background_image: &mut String,
+    state: &mut PanelState,
+    info: &PanelInfo,
+    actions: &mut Vec<Action>,
+) {
+    section_title(ui, l, "Camera, light and background");
+    ui.add(
+        egui::Label::new(RichText::new("Part of the scene: saved with it, and brought back when it's loaded.").color(l.text_faint).small()).wrap(),
+    );
+    ui.add_space(6.0);
+    card(
+        ui,
+        l,
+        "Framing",
+        |_| {},
+        |ui| {
+            slider_row(
+                ui,
+                l,
+                "Distance",
+                &mut output.camera_distance,
+                0.3..=6.0,
+                " m",
+                2,
+            );
+            slider_row(
+                ui,
+                l,
+                "Height",
+                &mut output.camera_height,
+                0.0..=2.5,
+                " m",
+                2,
+            );
+            slider_row(
+                ui,
+                l,
+                "Field of view",
+                &mut output.camera_fov,
+                10.0..=90.0,
+                "°",
+                0,
+            );
+            slider_row(ui, l, "Turn", &mut output.camera_yaw, -180.0..=180.0, "°", 0);
+            slider_row(ui, l, "Tilt", &mut output.camera_pitch, -60.0..=60.0, "°", 0);
+            slider_row(ui, l, "Side", &mut output.camera_side, -2.0..=2.0, " m", 2);
+            ui.add(
+                egui::Label::new(
+                    RichText::new("Turn and Tilt move the camera round the avatar; Side slides it. Dragging the avatar in the preview and the face cutouts are made for the view from the front.")
+                        .color(l.text_faint)
+                        .small(),
+                )
+                .wrap(),
+            );
+        },
+    );
+    ui.add_space(10.0);
+    card(
+        ui,
+        l,
+        "Lighting",
+        |_| {},
+        |ui| {
+            slider_row(
+                ui,
+                l,
+                "Key light",
+                &mut output.light_intensity,
+                0.0..=40_000.0,
+                " lx",
+                0,
+            );
+            slider_row(
+                ui,
+                l,
+                "Light turn",
+                &mut output.light_yaw,
+                -180.0..=180.0,
+                "°",
+                0,
+            );
+            slider_row(
+                ui,
+                l,
+                "Light height",
+                &mut output.light_pitch,
+                0.0..=90.0,
+                "°",
+                0,
+            );
+            slider_row(ui, l, "Ambient", &mut output.ambient, 0.0..=3000.0, "", 0);
+            color_row(ui, l, "Light color", &mut output.light_color, state.hex("light"), false);
+        },
+    );
+    ui.add_space(10.0);
+    card(
+        ui,
+        l,
+        "Background",
+        |_| {},
+        |ui| {
+            row(ui, l, "Presets", |ui| {
+                for (color, name) in KEY_COLORS {
+                    if swatch(ui, l, color, output.background == color, name).clicked() {
+                        output.background = color;
+                    }
+                }
+            });
+            color_row(
+                ui,
+                l,
+                "Color",
+                &mut output.background,
+                state.hex("background"),
+                true,
+            );
+            row(ui, l, "Picture", |ui| {
+                if button(ui, l, if background_image.is_empty() { "Pick a picture…" } else { "Pick another…" }).clicked() {
+                    actions.push(Action::PickBackground);
+                }
+                if !background_image.is_empty() {
+                    if button(ui, l, "Remove").clicked() {
+                        background_image.clear();
+                    }
+                    let name = background_image.rsplit('/').next().unwrap_or("");
+                    ui.add(egui::Label::new(RichText::new(name).color(l.text_dim).small()).truncate());
+                }
+            });
+            let note = match (info.background_problem, background_image.is_empty(), output.transparent) {
+                (Some(problem), ..) => Some((problem.to_owned(), l.warn)),
+                (None, false, true) => Some(("Not shown while the background is see-through (Spout).".to_owned(), l.text_faint)),
+                (None, false, false) => Some(("Shown behind the avatar, in place of the color. It fills the picture; what doesn't fit is cut off.".to_owned(), l.text_faint)),
+                (None, true, _) => None,
+            };
+            if let Some((text, color)) = note {
+                ui.add(egui::Label::new(RichText::new(text).color(color).small()).wrap());
+            }
+        },
+    );
+}
+
+/// The VR section: a headset from SteamVR, body trackers by VMC (see
+/// `crate::steamvr` and `crate::remote`).
+fn vr_cards(ui: &mut Ui, l: &Look, r: &mut crate::remote::RemoteSettings, info: &PanelInfo) {
+    let note = |ui: &mut Ui, text: &str, color| {
+        ui.add(egui::Label::new(RichText::new(text).color(color).small()).wrap());
+    };
+    let mut recenter = false;
+    card(ui, l, "VR headset (SteamVR)", |_| {}, |ui| {
+        row(ui, l, "Use it", |ui| {
+            toggle(ui, l, &mut r.steamvr);
+            ui.label(RichText::new("The headset turns the head, the controllers move the hands").color(l.text_dim).small());
+        });
+        if r.steamvr {
+            if !info.remote_notes.2.is_empty() {
+                note(ui, info.remote_notes.2, l.accent);
+            }
+            row(ui, l, "Ahead", |ui| {
+                recenter = button(ui, l, "I'm facing forward now").on_hover_text("Takes the way you're looking as straight ahead").clicked();
+            });
+        }
+        note(
+            ui,
+            "Works with every headset that runs through SteamVR: Valve Index, HTC Vive, Meta Quest (Link, Air Link, Steam \
+             Link or Virtual Desktop), Oculus Rift, Windows Mixed Reality, Pico, and Apple Vision Pro with ALVR. Start \
+             SteamVR first, with the headset on. Snapera shows nothing in the headset; it only reads where it and the \
+             controllers are. Your mouth follows the microphone. Waist and foot trackers go through VMC, below.",
+            l.text_faint,
+        );
+    });
+    if recenter {
+        crate::steamvr::recenter();
+    }
+    ui.add_space(10.0);
+    card(ui, l, "VR and body trackers (VMC)", |_| {}, |ui| {
+        row(ui, l, "Receive", |ui| {
+            toggle(ui, l, &mut r.vmc_in);
+            ui.label(RichText::new("Another program moves the avatar").color(l.text_dim).small());
+        });
+        if r.vmc_in {
+            row(ui, l, "Port", |ui| {
+                ui.add(egui::DragValue::new(&mut r.vmc_in_port).range(1024..=65535).speed(0.0));
+                ui.label(RichText::new("39539 is what most programs send to").color(l.text_faint).small());
+            });
+            if !info.remote_notes.0.is_empty() {
+                note(ui, info.remote_notes.0, l.accent);
+            }
+        }
+        note(
+            ui,
+            "For a VR headset, controllers and body trackers: run Virtual Motion Capture (SteamVR) or SlimeVR, switch on its \
+             \"OSC motion sender\" (VMC protocol) to this computer, port 39539, and switch Receive on here. VSeeFace, \
+             Warudo, iPhone and mocap-suit apps that speak VMC work the same way. The bones they send turn the avatar's; \
+             the rest (webcam face, voice, props) carries on. Where the body stands in the room isn't taken: the avatar \
+             stays where the scene has it.",
+            l.text_faint,
+        );
+        row(ui, l, "Send", |ui| {
+            toggle(ui, l, &mut r.vmc_out);
+            ui.label(RichText::new("Snapera's pose goes to another program").color(l.text_dim).small());
+        });
+        if r.vmc_out {
+            row(ui, l, "To", |ui| {
+                ui.add(egui::TextEdit::singleline(&mut r.vmc_out_to).desired_width(l.text_size * 12.0).hint_text("127.0.0.1:39540"));
+            });
+        }
+    });
+    ui.add_space(10.0);
+    card(ui, l, "If it's the wrong way round", |_| {}, |ui| {
+        row(ui, l, "Mirror", |ui| {
+            toggle(ui, l, &mut r.mirror);
+            ui.label(RichText::new("Swap left and right: like a mirror, as the webcam does it").color(l.text_dim).small());
+        });
+    });
+}
+
+/// The phone's face in place of the webcam's (see `crate::remote`).
+fn iphone_card(ui: &mut Ui, l: &Look, r: &mut crate::remote::RemoteSettings, info: &PanelInfo) {
+    let note = |ui: &mut Ui, text: &str, color| {
+        ui.add(egui::Label::new(RichText::new(text).color(color).small()).wrap());
+    };
+    card(ui, l, "iPhone face tracking", |_| {}, |ui| {
+        row(ui, l, "Use it", |ui| {
+            toggle(ui, l, &mut r.iphone);
+            ui.label(RichText::new("The phone's face in place of the webcam's").color(l.text_dim).small());
+        });
+        if r.iphone {
+            row(ui, l, "Phone", |ui| {
+                ui.add(egui::TextEdit::singleline(&mut r.iphone_address).desired_width(l.text_size * 12.0).hint_text("192.168.1.23"));
+            });
+            if !info.remote_notes.1.is_empty() {
+                note(ui, info.remote_notes.1, l.accent);
+            }
+        }
+        note(
+            ui,
+            "With the iFacialMocap app (iPhone or iPad with Face ID) on the same network: open the app, type the address \
+             it shows here, and switch this on. Windows may ask to let Snapera through the firewall. The webcam still \
+             tracks your hands.",
+            l.text_faint,
+        );
+        if r.iphone {
+            row(ui, l, "Mirror", |ui| {
+                toggle(ui, l, &mut r.mirror);
+                ui.label(RichText::new("Swap left and right, if the face comes out the wrong way round (shared with VR)").color(l.text_dim).small());
+            });
+        }
+    });
+}
+
+/// Kick: the channel's name, and whether Snapera is listening to its chat.
+fn kick_card(ui: &mut Ui, l: &Look, settings: &mut Settings, info: &PanelInfo, actions: &mut Vec<Action>) {
+    use crate::kick::Status;
+    card(ui, l, "Kick", |_| {}, |ui| {
+        let k = &mut settings.kick;
+        let (dot, text, listening) = match &info.kick {
+            Status::Connected { channel } => (l.good, format!("Listening to {channel}"), true),
+            Status::Starting => (l.accent, "Connecting…".to_owned(), true),
+            Status::Reconnecting => (l.warn, "Connecting again…".to_owned(), true),
+            _ => (l.text_faint, "Not connected".to_owned(), false),
+        };
+        row(ui, l, "Channel", |ui| {
+            let before = k.channel.clone();
+            ui.add_enabled(!listening, egui::TextEdit::singleline(&mut k.channel).desired_width(l.text_size * 12.0).hint_text("your channel's name"));
+            if k.channel != before {
+                // (Another channel has another chat room.)
+                k.chatroom = 0;
+            }
+            chip(ui, l, dot, &text);
+            if listening {
+                if button(ui, l, "Disconnect").clicked() {
+                    actions.push(Action::KickDisconnect);
+                }
+            } else if primary_button(ui, l, "Connect").clicked() {
+                actions.push(Action::KickConnect);
+            }
+        });
+        row(ui, l, "At start", |ui| {
+            toggle(ui, l, &mut k.connect_at_start);
+            ui.label(RichText::new("Connect when Snapera starts").color(l.text_dim).small());
+        });
+        if let Status::Failed(why) = &info.kick {
+            ui.add(egui::Label::new(RichText::new(why).color(l.warn).small()).wrap());
+            row(ui, l, "Chat room", |ui| {
+                ui.add(egui::DragValue::new(&mut k.chatroom).speed(0.0));
+                ui.label(RichText::new("Its number, if Kick won't say: open kick.com/api/v2/channels/<name> in a browser and look for \"chatroom\":{\"id\":").color(l.text_faint).small());
+            });
+        }
+        ui.add(
+            egui::Label::new(
+                RichText::new("No sign-in: Snapera listens to the channel's public chat, as Kick's own page does. Chat commands only for now; follows and subs aren't heard.")
+                    .color(l.text_faint)
+                    .small(),
+            )
+            .wrap(),
+        );
+    });
+}
+
 fn triggers_section(
     ui: &mut Ui,
     l: &Look,
@@ -1411,51 +1927,137 @@ fn triggers_section(
     actions: &mut Vec<Action>,
     platform: Platform,
 ) {
-    // Signing in shows here only until it's done (and when it went wrong);
-    // after that the sign-in lives in Settings, and this is just whether
-    // Snapera is listening.
-    let (signed_in, settling) = match platform {
-        Platform::Twitch => (
-            !settings.twitch.refresh_token.is_empty(),
-            matches!(info.twitch, TwitchStatus::Code { .. } | TwitchStatus::Failed(_)),
-        ),
-        Platform::YouTube => (
-            !settings.youtube.refresh_token.is_empty(),
-            matches!(info.youtube, YouTubeStatus::Code { .. } | YouTubeStatus::Failed(_)),
-        ),
-    };
-    if signed_in && !settling {
-        listening_row(ui, l, state, info, actions, platform);
-    } else {
-        match platform {
-            Platform::Twitch => twitch_card(ui, l, settings, info, actions),
-            Platform::YouTube => youtube_card(ui, l, settings, info, actions),
+    // (Every trigger is this list's: the streams' and the keys'.)
+    let in_group = |_of: Platform| true;
+    let _ = platform;
+    {
+        // Each platform: signing in shows only until it's done (and when it
+        // went wrong); after that the sign-in lives in Settings, and this
+        // is just whether Snapera is listening.
+        for site in [Platform::Twitch, Platform::YouTube] {
+            let (name, on, signed_in, settling) = match site {
+                Platform::Twitch => (
+                    "Twitch",
+                    settings.online.twitch,
+                    !settings.twitch.refresh_token.is_empty(),
+                    matches!(info.twitch, TwitchStatus::Code { .. } | TwitchStatus::Failed(_)),
+                ),
+                _ => (
+                    "YouTube",
+                    settings.online.youtube,
+                    !settings.youtube.refresh_token.is_empty(),
+                    matches!(info.youtube, YouTubeStatus::Code { .. } | YouTubeStatus::Failed(_)),
+                ),
+            };
+            // (One switched off in Settings isn't shown at all.)
+            if !on {
+                continue;
+            }
+            if signed_in && !settling {
+                // (In a card of its own, like the others: a bare row
+                // looked like the platform had gone.)
+                card(ui, l, name, |_| {}, |ui| listening_row(ui, l, state, info, actions, site));
+            } else if site == Platform::Twitch {
+                twitch_card(ui, l, settings, info, actions);
+            } else {
+                youtube_card(ui, l, settings, info, actions);
+            }
+            ui.add_space(6.0);
         }
+        if settings.online.kick {
+            kick_card(ui, l, settings, info, actions);
+        }
+        let o = settings.online;
+        if !(o.twitch || o.youtube || o.kick) {
+            card(ui, l, "No platform is switched on", |_| {}, |ui| {
+                ui.add(
+                    egui::Label::new(
+                        RichText::new("Twitch, YouTube and Kick are all switched off in Settings, under Online features. Triggers can still be made and tried with Test.")
+                            .color(l.text_faint)
+                            .small(),
+                    )
+                    .wrap(),
+                );
+            });
+        }
+    }
+    ui.add_space(6.0);
+    {
+        card(ui, l, "Keys and other programs", |_| {}, |ui| {
+            ui.add(
+                egui::Label::new(
+                    RichText::new("A trigger can go on a key you press, in whatever program you're in: add one below and pick \"A key on your keyboard\".")
+                        .color(l.text_faint)
+                        .small(),
+                )
+                .wrap(),
+            );
+            row(ui, l, "Allow", |ui| {
+                toggle(ui, l, &mut settings.control.api);
+                ui.label(RichText::new("Programs on this computer may set triggers off").color(l.text_dim).small());
+            });
+            let address = format!("http://127.0.0.1:{}/trigger/", crate::shortcuts::API_PORT);
+            ui.add(
+                egui::Label::new(
+                    RichText::new(format!(
+                        "For a Stream Deck (its \"Website\" button, set to open in the background), a script or a bookmark: opening {address} followed by a trigger's name sets that trigger off, whichever kind it is. Only this computer can reach it, never the network."
+                    ))
+                    .color(l.text_faint)
+                    .small(),
+                )
+                .wrap(),
+            );
+            if settings.control.api {
+                if let Some(problem) = info.control_problem {
+                    ui.label(RichText::new(problem).color(l.warn).small());
+                }
+                if let Some(trigger) = state.selected_trigger.and_then(|id| settings.triggers.iter().find(|t| t.id == id)) {
+                    let link = format!("{address}{}", trigger.name.trim().replace(' ', "%20"));
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(&link).color(l.text_dim).small());
+                        if button(ui, l, "Copy").clicked() {
+                            ui.ctx().copy_text(link.clone());
+                        }
+                    });
+                }
+            }
+        });
     }
     ui.add_space(10.0);
 
     let mut add = false;
     let props: Vec<String> = settings.props.iter().map(|p| p.name.clone()).collect();
+    let others = settings.avatars_with_triggers();
+    let mut import_from: Option<String> = None;
     card(
         ui,
         l,
         "Triggers",
-        |ui| add = primary_button(ui, l, "+ Add trigger").clicked(),
         |ui| {
-            if !settings.triggers.iter().any(|t| t.when.platform() == platform) {
+            add = primary_button(ui, l, "+ Add trigger").clicked();
+            {
+                egui::ComboBox::from_id_salt("import_triggers").selected_text("Import from…").width(l.text_size * 9.0).show_ui(ui, |ui| {
+                    if others.is_empty() {
+                        ui.label(RichText::new("No other avatar has triggers yet.\nThey show here once you've used another avatar.").color(l.text_dim).small());
+                    }
+                    for (name, count) in &others {
+                        if ui.selectable_label(false, format!("{name} ({count})")).on_hover_text("Copies that avatar's triggers to this one").clicked() {
+                            import_from = Some(name.clone());
+                        }
+                    }
+                });
+            }
+        },
+        |ui| {
+            ui.label(RichText::new("This avatar's own: each avatar keeps its triggers.").color(l.text_faint).small());
+            if !settings.triggers.iter().any(|t| in_group(t.when.platform())) {
                 ui.add(
                     egui::Label::new(
-                        RichText::new(match platform {
-                            Platform::Twitch => {
-                                "A trigger makes something happen in Snapera when something happens on stream: \
-                                 a chat command shows a prop, a channel point reward loads a scene, a raid \
-                                 changes the pose. Test tries one out without the stream."
-                            }
-                            Platform::YouTube => {
-                                "A trigger makes something happen in Snapera when something happens in your \
-                                 YouTube live chat: a chat command shows a prop, a Super Chat loads a scene, a \
-                                 new member changes the pose. Test tries one out without the stream."
-                            }
+                        RichText::new({
+                            "A trigger makes something happen in Snapera when something happens on stream: a chat \
+                             command shows a prop, a channel point reward or a Super Chat loads a scene, a raid \
+                             changes the pose. One trigger can go for a command in any platform's chat. A trigger \
+                             can also go on a key you press. Test tries one out without the stream."
                         })
                         .color(l.text_faint)
                         .small(),
@@ -1463,11 +2065,16 @@ fn triggers_section(
                     .wrap(),
                 );
             }
-            for trigger in settings.triggers.iter_mut().filter(|t| t.when.platform() == platform) {
+            for trigger in settings.triggers.iter_mut().filter(|t| in_group(t.when.platform())) {
                 let selected = state.selected_trigger == Some(trigger.id);
                 ui.horizontal(|ui| {
                     toggle(ui, l, &mut trigger.enabled);
-                    let detail = format!("{} → {}", when_words(&trigger.when), then_words(&trigger.then));
+                    let site = match trigger.when.platform() {
+                        Platform::Twitch => "Twitch: ",
+                        Platform::YouTube => "YouTube: ",
+                        Platform::Kick | Platform::All | Platform::Local => "",
+                    };
+                    let detail = format!("{site}{} → {}", when_words(&trigger.when), then_words(&trigger.then));
                     ui.vertical(|ui| {
                         let item = list_item(ui, l, &trigger.name, &detail, selected);
                         let h = ui.spacing().interact_size.y;
@@ -1490,6 +2097,9 @@ fn triggers_section(
             }
         },
     );
+    if let Some(from) = import_from {
+        settings.import_triggers(&from);
+    }
     if add {
         let id = settings.triggers.iter().map(|t| t.id).max().unwrap_or(0) + 1;
         settings.triggers.push(Trigger {
@@ -1502,7 +2112,7 @@ fn triggers_section(
 
     if let Some(index) = state
         .selected_trigger
-        .and_then(|id| settings.triggers.iter().position(|t| t.id == id && t.when.platform() == platform))
+        .and_then(|id| settings.triggers.iter().position(|t| t.id == id && in_group(t.when.platform())))
     {
         ui.add_space(10.0);
         let mut remove = false;
@@ -1529,13 +2139,8 @@ fn triggers_section(
         |ui| {
             if info.trigger_log.is_empty() {
                 ui.label(
-                    RichText::new(match platform {
-                        Platform::Twitch => {
-                            "Nothing yet. Follows, subs, raids, bits and rewards show here, and chat that sets a trigger off."
-                        }
-                        Platform::YouTube => {
-                            "Nothing yet. Super Chats, new members and gifted memberships show here, and chat that sets a trigger off."
-                        }
+                    RichText::new({
+                        "Nothing yet. Follows, subs, raids, bits, rewards, Super Chats and new members show here, chat that sets a trigger off, and keys pressed."
                     })
                         .color(l.text_faint)
                         .small(),
@@ -2576,15 +3181,16 @@ fn paint_icon(
             painter.line_segment([p(0.0, 0.45), p(0.0, 0.85)], stroke);
             painter.line_segment([p(-0.45, 0.88), p(0.45, 0.88)], stroke);
         }
-        Section::YouTube => {
-            // A play button.
+        Section::Vr => {
+            // A headset: its box, and the two lenses.
             painter.rect_stroke(
-                egui::Rect::from_min_max(p(-1.0, -0.7), p(1.0, 0.7)),
-                radius(3.0),
+                egui::Rect::from_min_max(p(-1.0, -0.55), p(1.0, 0.55)),
+                radius(4.0),
                 stroke,
                 egui::StrokeKind::Middle,
             );
-            painter.add(Shape::closed_line(vec![p(-0.3, -0.35), p(0.4, 0.0), p(-0.3, 0.35)], stroke));
+            painter.circle_stroke(p(-0.45, 0.0), s * 0.22, stroke);
+            painter.circle_stroke(p(0.45, 0.0), s * 0.22, stroke);
         }
         Section::Browse => {
             // A magnifying glass.
@@ -3469,6 +4075,15 @@ fn avatar_section(
                     .small(),
             );
         });
+        let mut reach = avatar.head_reach * 100.0;
+        if slider_row(ui, l, "Head movement", &mut reach, 0.0..=100.0, "%", 0).changed() {
+            avatar.head_reach = reach / 100.0;
+        }
+        ui.label(
+            RichText::new("How much of your head's turn this avatar's head makes. Lower it for one whose head pokes through a helmet, a hood or a collar.")
+                .color(l.text_faint)
+                .small(),
+        );
         ui.label(
             RichText::new(
                 "Where the avatar stands (position, size, turn) is part of the scene now: see Scene. \
@@ -4707,6 +5322,10 @@ fn voice_card(ui: &mut Ui, l: &Look, voice: &mut VoiceSettings, info: &PanelInfo
                     ],
                 );
             });
+            row(ui, l, "Consonants", |ui| {
+                toggle(ui, l, &mut voice.consonants);
+                ui.label(RichText::new("The mouth closes on \"p\" and \"b\", narrows on \"s\" and \"f\"").color(l.text_dim).small());
+            });
             row(ui, l, "Vowel shapes", |ui| {
                 toggle(ui, l, &mut voice.vowels);
                 if voice.vowels {
@@ -5277,29 +5896,6 @@ fn output_section(
         },
     );
 
-    card(
-        ui,
-        l,
-        "Background",
-        |_| {},
-        |ui| {
-            row(ui, l, "Presets", |ui| {
-                for (color, name) in KEY_COLORS {
-                    if swatch(ui, l, color, output.background == color, name).clicked() {
-                        output.background = color;
-                    }
-                }
-            });
-            color_row(
-                ui,
-                l,
-                "Color",
-                &mut output.background,
-                state.hex("background"),
-                true,
-            );
-        },
-    );
 
     let mut reset = false;
     card(
@@ -5360,85 +5956,13 @@ fn output_section(
         },
     );
     if reset {
-        *output = OutputSettings {
-            background: output.background,
-            raw_camera: output.raw_camera,
-            ..OutputSettings::default()
-        };
+        // (The camera, lights and background are the scene's: kept.)
+        let look = crate::settings::SceneLook::of(output, "");
+        *output = OutputSettings { raw_camera: output.raw_camera, ..OutputSettings::default() };
+        look.apply(output, &mut String::new());
     }
 
-    card(
-        ui,
-        l,
-        "Lighting",
-        |_| {},
-        |ui| {
-            slider_row(
-                ui,
-                l,
-                "Key light",
-                &mut output.light_intensity,
-                0.0..=40_000.0,
-                " lx",
-                0,
-            );
-            slider_row(
-                ui,
-                l,
-                "Light turn",
-                &mut output.light_yaw,
-                -180.0..=180.0,
-                "°",
-                0,
-            );
-            slider_row(
-                ui,
-                l,
-                "Light height",
-                &mut output.light_pitch,
-                0.0..=90.0,
-                "°",
-                0,
-            );
-            slider_row(ui, l, "Ambient", &mut output.ambient, 0.0..=3000.0, "", 0);
-        },
-    );
 
-    card(
-        ui,
-        l,
-        "Framing",
-        |_| {},
-        |ui| {
-            slider_row(
-                ui,
-                l,
-                "Distance",
-                &mut output.camera_distance,
-                0.3..=6.0,
-                " m",
-                2,
-            );
-            slider_row(
-                ui,
-                l,
-                "Height",
-                &mut output.camera_height,
-                0.0..=2.5,
-                " m",
-                2,
-            );
-            slider_row(
-                ui,
-                l,
-                "Field of view",
-                &mut output.camera_fov,
-                10.0..=90.0,
-                "°",
-                0,
-            );
-        },
-    );
 
     card(
         ui,
@@ -5492,12 +6016,13 @@ pub(super) fn online_choices(ui: &mut Ui, l: &Look, online: &mut crate::settings
     choice(ui, &mut online.browse, "Browse", "Search and download free avatars and props (Poly Haven, Poly Pizza, Open Source Avatars, VRoid Hub, Sketchfab).");
     choice(ui, &mut online.twitch, "Twitch", "Chat commands, channel points, follows, subs, raids and bits can change your scene, pose and props.");
     choice(ui, &mut online.youtube, "YouTube", "Chat commands, Super Chats and memberships can do the same.");
+    choice(ui, &mut online.kick, "Kick", "Chat commands can do the same. No sign-in: Snapera listens to your channel's public chat.");
     choice(ui, &mut online.updates, "Check for updates", "Asks GitHub once at start whether there's a newer Snapera Live. Nothing is downloaded by itself.");
     ui.add_space(2.0);
     let mut offline = online.all_off();
     ui.horizontal(|ui| {
         if toggle(ui, l, &mut offline).changed() {
-            (online.browse, online.twitch, online.youtube, online.updates) = (!offline, !offline, !offline, !offline);
+            (online.browse, online.twitch, online.youtube, online.kick, online.updates) = (!offline, !offline, !offline, !offline, !offline);
         }
         ui.vertical(|ui| {
             ui.label(RichText::new("Turn all online features off").color(l.text));

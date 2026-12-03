@@ -67,13 +67,28 @@ bug reports are welcome in [Issues](../../issues).
 - **DLSS and FSR upscaling**, so the avatar costs less of your graphics
   card while you game.
 
-### Stream triggers
+### Triggers
 
-- **Twitch and YouTube**: chat commands, channel points, follows, subs,
-  Super Chats and memberships can switch your scene, change your pose, or
-  show and hide props.
+- **Twitch, YouTube and Kick**: chat commands, channel points, follows,
+  subs, Super Chats and memberships can switch your scene, change your
+  pose, play an animation, or show and hide props. (Kick: chat commands.)
+- **Hotkeys**: a trigger can go on a key you press.
+- **Each avatar keeps its own triggers**, and can import another's.
 - Sign-ins are optional and read-only. Snapera can't post or change
   anything on your channel.
+
+### Untested features
+
+These are in the app but were written without the hardware or the other
+program to try them on. They may work, half work, or not work at all. If
+you try one, please [say how it went](https://github.com/brockburling/Snapera-Live/issues).
+
+- **VR headsets through SteamVR** (head and controllers).
+- **VMC in and out** (body trackers and other tracking programs).
+- **iPhone face tracking** through the iFacialMocap app.
+- **Hotkeys pressed while another program has the keyboard**, and
+  **triggers set off by other programs** (a Stream Deck, a script).
+- **FSR 4 / 3.1 on Radeon cards.**
 
 ### Privacy and offline use
 
@@ -101,24 +116,22 @@ Details: [`Snapera Live/SYSTEM_REQUIREMENTS.md`](Snapera%20Live/SYSTEM_REQUIREME
 
 What's planned, roughly in this order. None of it has a date.
 
-- **Face-shape mapping editor.** Choose which of an avatar's face shapes is
-  the blink, the mouth, the smile, for characters whose shapes have no
-  usable names (most Sketchfab ones).
-- **YouTube without signing in.** Read chat the way the web page does, as
-  a fallback, and use less of the shared YouTube allowance while idle.
+- **YouTube without signing in.** Reading chat the way the web page does
+  isn't something YouTube offers apps; this waits on a way that is.
 - **More natural hands** when reaching for the desk, and steadier tracking
   in low light.
-- **Lighting controls, a free camera, and backgrounds** (an image or a room
-  behind the avatar).
-- **Custom animations** (`.vrma` and `.glb` clips).
-- **More ways to track:** the VMC protocol in and out (iPhone ARKit apps,
-  VSeeFace, SlimeVR and other mocap), and direct iPhone face tracking with
-  ARKit "perfect sync" avatars.
-- **VR Mode:** headset, controllers and trackers through SteamVR, with full
-  body, in its own section of the app.
-- **Control from outside:** hotkeys, and a small local API for Stream Deck
-  and similar.
-- **Sketchfab sign-in**, for downloads that need an account.
+- **A room behind the avatar** (a picture can be put there since 1.6.0),
+  and a camera you move with the mouse.
+- **Trackers, further:** VMC in and out, iPhone face tracking and
+  animations are in since 1.7.0, not yet tried against the real programs.
+  A headset read straight from SteamVR is in since 1.8.0 (head and
+  controllers), also untried. Next: where the body stands in the room,
+  hips that move in animations, fingers and body trackers from SteamVR.
+- **Kick, further:** chat commands are in since 1.7.0; follows, subs and
+  gifts next.
+- **More to control from outside:** keys and a local address that set off
+  triggers are in since 1.6.0; next, setting single things (a scene, a
+  prop) directly, and a Stream Deck plugin.
 
 Not planned: custom Unity shaders and physics (those need Unity), MMD
 models (convert them to VRM first), and a modding SDK (the source is right

@@ -84,6 +84,17 @@ pub struct BrowseSettings {
     pub vroidhub: SiteAccount,
     /// Sites left out of Browse searches.
     pub without: Vec<Site>,
+    /// Characters that turned out not to be usable as avatars, by site and
+    /// id: Browse doesn't show them again.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub not_avatars: Vec<String>,
+    /// And those that were made into avatars, the same way; with "|face"
+    /// after those that came with face expressions. Browse marks them.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub worked: Vec<String>,
+    /// Sketchfab avatars: everything tagged "rigged", not only characters
+    /// made for avatars.
+    pub sketchfab_all: bool,
 }
 
 impl BrowseSettings {
@@ -166,6 +177,9 @@ pub struct View {
     pub can_more: bool,
     pub accounts: BTreeMap<Site, Account>,
     pub downloads: HashMap<(Site, String), Download>,
+    /// Characters that were made into avatars before (see [`item_key`]),
+    /// and whether with face expressions.
+    pub worked: HashMap<String, bool>,
     /// Whether anything has been searched for yet.
     pub searched: bool,
 }
@@ -193,7 +207,20 @@ struct State {
     /// Finished downloads, for the library to look again.
     saved: Vec<String>,
     thumbs_asked: HashSet<String>,
+    /// Those wanted at the preview's size, not a tile's.
+    big_pictures: HashSet<String>,
     thumbs_ready: Vec<(String, Picture)>,
+    /// Characters that couldn't be made into an avatar ("sketchfab:<id>"):
+    /// not shown again. `new_not_avatars`: the ones to add to the settings.
+    not_avatars: HashSet<String>,
+    new_not_avatars: Vec<String>,
+    /// And those that worked (with face expressions or not), the same way.
+    worked: HashMap<String, bool>,
+    new_worked: Vec<String>,
+    /// Characters to make into avatars whatever bones they lack.
+    anyway: HashSet<(Site, String)>,
+    /// The last character refused for lacking bones, as downloaded.
+    kept_character: Option<((Site, String), Vec<u8>)>,
     /// Sign-ins under way can be called off.
     cancel_sign_in: HashMap<Site, Arc<std::sync::atomic::AtomicBool>>,
 }
@@ -282,6 +309,20 @@ impl Browse {
         self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
+    /// Forgets which characters couldn't be made into avatars: they show
+    /// in results again.
+    pub fn show_hidden(&self) {
+        let mut s = self.lock();
+        s.not_avatars.clear();
+        s.new_not_avatars.clear();
+    }
+
+    /// Only who's signed in where: for Settings, which shows the
+    /// sign-ins without any results.
+    pub fn accounts_view(&self) -> View {
+        View { accounts: self.lock().accounts.clone(), ..Default::default() }
+    }
+
     pub fn view(&self) -> View {
         let s = match self.state.try_lock() {
             Ok(s) => s,
@@ -296,7 +337,11 @@ impl Browse {
         let longest = lists.iter().map(|l| l.len()).max().unwrap_or(0);
         for i in 0..longest {
             for list in &lists {
-                if let Some(item) = list.get(i) {
+                // (Not ones that already failed to become an avatar, unless
+                // that just happened and its message is still showing.)
+                if let Some(item) = list.get(i)
+                    && (!s.not_avatars.contains(&not_avatar_key(item)) || s.downloads.contains_key(&(item.site, item.id.clone())))
+                {
                     items.push(item.clone());
                 }
             }
@@ -309,6 +354,7 @@ impl Browse {
             can_more: !s.more_left.is_empty() && s.searching.is_empty(),
             accounts: s.accounts.clone(),
             downloads: s.downloads.clone(),
+            worked: s.worked.clone(),
             searched: s.searched,
         };
         drop(s);
@@ -324,6 +370,14 @@ impl Browse {
     }
 
     /// Fetches a thumbnail (once).
+    /// Asks for a picture at the preview's size (up to 1024 across).
+    pub fn want_big_picture(&self, url: &str) {
+        if !url.is_empty() {
+            self.lock().big_pictures.insert(url.to_owned());
+            self.want_picture(url);
+        }
+    }
+
     pub fn want_picture(&self, url: &str) {
         if url.is_empty() {
             return;
@@ -504,15 +558,18 @@ impl Browse {
                 for url in api::sketchfab_searches(query, more.sketchfab.as_deref()) {
                     let paid = url.contains("purchasable=true");
                     let answer = read_json(agent.get(&url).call()).map_err(|e| format!("Sketchfab {e}"))?;
-                    let (found, cursor) = api::sketchfab_items(&answer, paid);
                     // (Asked for rigged characters: avatars, made into VRM.)
                     let avatars = query.kind == Some(api::Kind::Avatar);
-                    items.extend(found.into_iter().map(|mut i| {
+                    let (found, cursor) = api::sketchfab_items(&answer, paid, avatars);
+                    for mut i in found {
                         if avatars {
                             i.kind = api::Kind::Avatar;
                         }
-                        i
-                    }));
+                        // (A character with two of the tags is found twice.)
+                        if !items.iter().any(|have: &Item| have.id == i.id) {
+                            items.push(i);
+                        }
+                    }
                     // (Both searches page together; the free one's cursor leads.)
                     next = next.or(cursor);
                 }
@@ -571,6 +628,8 @@ impl Browse {
     /// Shows the sign-ins as the settings have them (at start).
     pub fn know_accounts(&self, settings: &BrowseSettings) {
         let mut s = self.lock();
+        s.not_avatars = settings.not_avatars.iter().cloned().collect();
+        s.worked = settings.worked.iter().map(|w| worked_entry(w)).collect();
         for site in [Site::Sketchfab, Site::VroidHub] {
             let account = settings.account(site).cloned().unwrap_or_default();
             let shown = if settings.client(site).is_none() {
@@ -636,6 +695,62 @@ impl Browse {
         s.to_keep.push((site, SiteAccount::default()));
     }
 
+    /// Makes a downloaded character into an avatar. One that only lacks
+    /// some bones is refused the first time, and kept, so that
+    /// [`Browse::download_anyway`] needn't fetch it again.
+    fn convert(&self, item: &Item, glb: Vec<u8>, credit: &str) -> Result<String, String> {
+        let key = (item.site, item.id.clone());
+        let anyway = self.lock().anyway.contains(&key);
+        let made = save_converted(item, &glb, credit, anyway);
+        let mut s = self.lock();
+        s.kept_character = match &made {
+            Err(why) if why.contains(crate::glb_avatar::MISSING_BONES) => Some((key, glb)),
+            _ => None,
+        };
+        made
+    }
+
+    /// Makes a character into an avatar although some of its bones weren't
+    /// found (asked for after it was refused for that).
+    pub fn download_anyway(&self, item: Item, settings: &BrowseSettings) {
+        let key = (item.site, item.id.clone());
+        let kept = {
+            let mut s = self.lock();
+            s.anyway.insert(key.clone());
+            s.downloads.remove(&key);
+            match s.kept_character.take() {
+                Some((k, glb)) if k == key => Some(glb),
+                _ => None,
+            }
+        };
+        let Some(glb) = kept else {
+            // (Not kept any more: fetched again.)
+            return self.download(item, settings);
+        };
+        self.lock().downloads.insert(key.clone(), Download::Going(1.0));
+        let browse = self.clone();
+        std::thread::Builder::new()
+            .name("browse-convert".into())
+            .spawn(move || {
+                let result = browse.convert(&item, glb, &credit_text(&item));
+                let mut s = browse.lock();
+                match result {
+                    Ok(file) => {
+                        s.saved.push(file.clone());
+                        let name = not_avatar_key(&item);
+                        if s.worked.insert(name.clone(), has_expressions(&file)).is_none() {
+                            s.new_worked.push(name);
+                        }
+                        s.downloads.insert(key, Download::Done(file));
+                    }
+                    Err(why) => {
+                        s.downloads.insert(key, Download::Failed(why));
+                    }
+                }
+            })
+            .ok();
+    }
+
     /// Downloads an item into the library.
     pub fn download(&self, item: Item, settings: &BrowseSettings) {
         let key = (item.site, item.id.clone());
@@ -658,10 +773,26 @@ impl Browse {
                     Ok(file) => {
                         info!("Downloaded \"{}\" from {} to {file}", item.name, item.site.name());
                         s.saved.push(file.clone());
+                        // A character made into an avatar: remembered as one that works.
+                        if item.site.converts() && item.kind == api::Kind::Avatar {
+                            let face = has_expressions(&file);
+                            let name = not_avatar_key(&item);
+                            if s.worked.insert(name.clone(), face) != Some(face) {
+                                s.new_worked.push(if face { format!("{name}|face") } else { name });
+                            }
+                        }
                         s.downloads.insert(key, Download::Done(file));
                     }
                     Err(why) => {
                         warn!("Couldn't download \"{}\" from {}: {why}", item.name, item.site.name());
+                        // Not a character Snapera can use: not offered again.
+                        // (Unless it only lacks some bones: that one can be used anyway.)
+                        if why.starts_with(NOT_AN_AVATAR) && !why.contains(crate::glb_avatar::MISSING_BONES) {
+                            let name = not_avatar_key(&item);
+                            if s.not_avatars.insert(name.clone()) {
+                                s.new_not_avatars.push(name);
+                            }
+                        }
                         s.downloads.insert(key, Download::Failed(why));
                     }
                 }
@@ -707,7 +838,7 @@ impl Browse {
                     return Err("Poly Pizza sent something that isn't a .glb file".into());
                 }
                 if item.kind == api::Kind::Avatar {
-                    return save_converted(item, &bytes, &credit);
+                    return self.convert(item, bytes, &credit);
                 }
                 let dir = assets.join("props").join("Poly Pizza");
                 std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
@@ -725,7 +856,7 @@ impl Browse {
                 let (glb, _) = api::sketchfab_glb(&answer).ok_or("Sketchfab only has it as a zip, not one .glb file")?;
                 let bytes = fetch(&agent, &glb, None, &mut |n| self.progress(item, n as f32 / item.size.unwrap_or(n.max(1)) as f32))?;
                 if item.kind == api::Kind::Avatar {
-                    return save_converted(item, &bytes, &credit);
+                    return self.convert(item, bytes, &credit);
                 }
                 let dir = assets.join("props").join("Sketchfab");
                 std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
@@ -834,11 +965,45 @@ impl Browse {
     }
 }
 
+/// How a download's failure starts when the file was fetched but isn't a
+/// character Snapera can make into an avatar (no skeleton, or not a
+/// person's).
+const NOT_AN_AVATAR: &str = "Couldn't make it into an avatar";
+/// The most such characters remembered (the oldest are forgotten first).
+const MOST_NOT_AVATARS: usize = 3000;
+
+fn not_avatar_key(item: &Item) -> String {
+    format!("{}:{}", item.site.name().to_lowercase().replace(' ', ""), item.id)
+}
+
+/// The name a character is remembered by ("sketchfab:<id>").
+pub fn item_key(item: &Item) -> String {
+    not_avatar_key(item)
+}
+
+/// A remembered character that worked: its name, and whether it came with
+/// face expressions ("sketchfab:abc|face").
+fn worked_entry(entry: &str) -> (String, bool) {
+    match entry.strip_suffix("|face") {
+        Some(name) => (name.to_owned(), true),
+        None => (entry.to_owned(), false),
+    }
+}
+
+/// Whether an avatar in the library says which of its face shapes are its
+/// blink or its mouth.
+fn has_expressions(file: &str) -> bool {
+    let path = snapera_shared::paths::library_dir().join(file);
+    crate::avatar::read_glb_json(&path)
+        .and_then(|json| serde_json::from_slice::<serde_json::Value>(&json).ok())
+        .is_some_and(|json| json["extensions"]["VRMC_vrm"]["expressions"]["preset"].as_object().is_some_and(|p| !p.is_empty()))
+}
+
 /// A rigged character made into a VRM avatar (see `glb_avatar`), with its
 /// credit beside it.
-fn save_converted(item: &Item, glb: &[u8], credit: &str) -> Result<String, String> {
-    let (file, made) = crate::library::save_character(glb, &item.name, &item.author)
-        .map_err(|why| format!("Couldn't make it into an avatar: {why}"))?;
+fn save_converted(item: &Item, glb: &[u8], credit: &str, anyway: bool) -> Result<String, String> {
+    let (file, made) = crate::library::save_character(glb, &item.name, &item.author, anyway)
+        .map_err(|why| format!("{NOT_AN_AVATAR}: {why}"))?;
     info!("Browse: {file}: {}", crate::library::made_note(&made));
     let path = snapera_shared::paths::library_dir().join(&file);
     write_file(&path.with_file_name(format!("{}.credit.txt", path.file_name().and_then(|n| n.to_str()).unwrap_or("avatar"))), credit.as_bytes())?;
@@ -1155,7 +1320,8 @@ fn fetch_thumbs(rx: &Mutex<Receiver<String>>, state: &Mutex<State>) {
         if let Err(e) = &got {
             crate::log_line!("[browse] thumbnail {url}: {e}");
         }
-        let picture = got.ok().and_then(|bytes| decode_picture(&bytes));
+        let most = if state.lock().is_ok_and(|s| s.big_pictures.contains(&url)) { 1024 } else { 256 };
+        let picture = got.ok().and_then(|bytes| picture_within(&bytes, most));
         if let Some(picture) = picture
             && let Ok(mut s) = state.lock()
         {
@@ -1165,10 +1331,16 @@ fn fetch_thumbs(rx: &Mutex<Receiver<String>>, state: &Mutex<State>) {
 }
 
 /// A picture made small enough for a tile (at most 256 across).
+#[cfg(test)]
 pub fn decode_picture(bytes: &[u8]) -> Option<Picture> {
+    picture_within(bytes, 256)
+}
+
+/// A picture, shrunk to at most `most` across.
+fn picture_within(bytes: &[u8], most: u32) -> Option<Picture> {
     let image = image::load_from_memory(bytes).ok()?;
-    let image = if image.width() > 256 || image.height() > 256 {
-        image.resize(256, 256, image::imageops::FilterType::Triangle)
+    let image = if image.width() > most || image.height() > most {
+        image.resize(most, most, image::imageops::FilterType::Triangle)
     } else {
         image
     };
@@ -1187,13 +1359,30 @@ fn keep_and_tell(
         *started = true;
         browse.know_accounts(&settings.browse);
     }
-    let (to_keep, saved) = {
+    let (to_keep, saved, not_avatars, worked) = {
         let mut s = browse.lock();
-        if s.to_keep.is_empty() && s.saved.is_empty() {
+        if s.to_keep.is_empty() && s.saved.is_empty() && s.new_not_avatars.is_empty() && s.new_worked.is_empty() {
             return;
         }
-        (std::mem::take(&mut s.to_keep), std::mem::take(&mut s.saved))
+        (std::mem::take(&mut s.to_keep), std::mem::take(&mut s.saved), std::mem::take(&mut s.new_not_avatars), std::mem::take(&mut s.new_worked))
     };
+    for entry in worked {
+        let kept = &mut settings.browse.worked;
+        let name = worked_entry(&entry).0;
+        kept.retain(|w| worked_entry(w).0 != name);
+        kept.push(entry);
+        if kept.len() > MOST_NOT_AVATARS {
+            kept.remove(0);
+        }
+    }
+    if !not_avatars.is_empty() {
+        let kept = &mut settings.browse.not_avatars;
+        kept.extend(not_avatars);
+        if kept.len() > MOST_NOT_AVATARS {
+            let extra = kept.len() - MOST_NOT_AVATARS;
+            kept.drain(..extra);
+        }
+    }
     for (site, kept) in to_keep {
         if let Some(account) = settings.browse.account_mut(site) {
             account.refresh_token = kept.refresh_token;
@@ -1319,6 +1508,16 @@ mod tests {
         assert_eq!(view.notes, vec![(Site::PolyPizza, "Nothing found".to_owned())]);
         browse.finish_search(search, Site::PolyHaven, Ok((Vec::new(), None)));
         assert!(!browse.view().searching);
+    }
+
+    #[test]
+    fn remembers_what_worked_and_whether_with_a_face() {
+        assert_eq!(worked_entry("sketchfab:abc|face"), ("sketchfab:abc".into(), true));
+        assert_eq!(worked_entry("polypizza:x"), ("polypizza:x".into(), false));
+        let browse = Browse::default();
+        let settings = BrowseSettings { worked: vec!["sketchfab:abc|face".into()], ..Default::default() };
+        browse.know_accounts(&settings);
+        assert_eq!(browse.lock().worked.get("sketchfab:abc"), Some(&true));
     }
 
     #[test]

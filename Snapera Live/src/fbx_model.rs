@@ -111,31 +111,82 @@ pub(crate) fn strongest_four(mut weights: Vec<(u16, f32)>) -> ([u16; 4], [f32; 4
     (joints, shares)
 }
 
-/// A texture's picture: from inside the FBX, or the file it names, looked
-/// for beside the FBX (FBX files carry the path on their maker's computer).
-fn picture(texture: &ufbx::Texture, folder: &Path) -> Option<Vec<u8>> {
-    let known = |data: &[u8]| data.starts_with(b"\x89PNG") || data.starts_with(&[0xFF, 0xD8, 0xFF]);
-    if !texture.content.is_empty() && known(&texture.content) {
-        return Some(texture.content.to_vec());
-    }
-    let mut names: Vec<PathBuf> = Vec::new();
-    for name in [&*texture.relative_filename, &*texture.filename, &*texture.absolute_filename] {
-        if name.is_empty() {
-            continue;
-        }
-        let name = name.replace('\\', "/");
-        if !name.contains("..") && !Path::new(&name).is_absolute() && !name.contains(':') {
-            names.push(folder.join(&name));
-        }
-        if let Some(last) = name.rsplit('/').next().filter(|n| !n.is_empty()) {
-            names.push(folder.join(last));
-            names.push(folder.join("textures").join(last));
-            if let Some(up) = folder.parent() {
-                names.push(up.join("textures").join(last));
+/// The picture files beside an FBX: in its folder and the folders round
+/// it (a Sketchfab zip has the model in `source` and the pictures in
+/// `textures`), by their names in lower case.
+fn pictures_near(folder: &Path) -> HashMap<String, PathBuf> {
+    let mut found = HashMap::new();
+    let top = match folder.file_name().map(|n| n.to_string_lossy().to_lowercase()) {
+        Some(name) if name == "source" || name == "model" || name == "fbx" => folder.parent().unwrap_or(folder),
+        _ => folder,
+    };
+    let mut todo = vec![(top.to_path_buf(), 0)];
+    while let Some((dir, depth)) = todo.pop() {
+        for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                if depth < 3 {
+                    todo.push((path, depth + 1));
+                }
+            } else if matches!(path.extension().and_then(|e| e.to_str()).map(str::to_lowercase).as_deref(), Some("png" | "jpg" | "jpeg")) {
+                found.entry(entry.file_name().to_string_lossy().to_lowercase()).or_insert(path);
             }
         }
     }
-    names.into_iter().find_map(|file| std::fs::read(file).ok().filter(|data| known(data)))
+    found
+}
+
+/// What a color picture's name ends in, as different programs write it.
+const COLOR_WORDS: [&str; 6] = ["albedo", "diffuse", "basecolor", "base_color", "color", "col"];
+/// ...and what the other pictures of a material end in.
+const OTHER_WORDS: [&str; 9] = ["normal", "roughness", "metalness", "metallic", "rough", "metal", "nrm", "ao", "height"];
+
+/// The names a color picture may go by, given the name a file asks for:
+/// itself, then the same with the other words for "color"
+/// ("Suit_Diffuse.png" is "Suit_Albedo.png" once Sketchfab has had it).
+/// With `of_other`, the name is another picture of the same material
+/// ("Skin_Normal.png"), and its color picture is what's wanted.
+pub(crate) fn color_names(asked: &str, of_other: bool) -> Vec<String> {
+    let asked = asked.replace('\\', "/").to_lowercase();
+    let file = asked.rsplit('/').next().unwrap_or(&asked);
+    // (Blender numbers copies: "Suit_Normal.png.001".)
+    let file = match file.rsplit_once('.') {
+        Some((before, number)) if !number.is_empty() && number.chars().all(|c| c.is_ascii_digit()) => before,
+        _ => file,
+    };
+    let (stem, ext) = file.rsplit_once('.').unwrap_or((file, "png"));
+    let mut names = if of_other { Vec::new() } else { vec![format!("{stem}.{ext}")] };
+    let endings: &[&str] = if of_other { &OTHER_WORDS } else { &COLOR_WORDS };
+    if let Some(before) = endings.iter().find_map(|word| stem.strip_suffix(word)) {
+        for word in COLOR_WORDS {
+            for ext in [ext, "png", "jpg", "jpeg"] {
+                let name = format!("{before}{word}.{ext}");
+                if !names.contains(&name) {
+                    names.push(name);
+                }
+            }
+        }
+    }
+    names
+}
+
+fn is_picture(data: &[u8]) -> bool {
+    data.starts_with(b"\x89PNG") || data.starts_with(&[0xFF, 0xD8, 0xFF])
+}
+
+/// A texture's picture: from inside the FBX, or the file it names, looked
+/// for near the FBX (FBX files carry the path on their maker's computer).
+/// `of_other`: the texture is another of the material's pictures, and the
+/// color picture that goes with it is looked for.
+fn picture(texture: &ufbx::Texture, near: &HashMap<String, PathBuf>, of_other: bool) -> Option<Vec<u8>> {
+    if !of_other && !texture.content.is_empty() && is_picture(&texture.content) {
+        return Some(texture.content.to_vec());
+    }
+    [&*texture.relative_filename, &*texture.filename, &*texture.absolute_filename]
+        .into_iter()
+        .filter(|name| !name.is_empty())
+        .flat_map(|name| color_names(name, of_other))
+        .find_map(|name| std::fs::read(near.get(&name)?).ok().filter(|data| is_picture(data)))
 }
 
 /// An FBX file as binary glTF.
@@ -155,6 +206,7 @@ pub fn fbx_to_glb(path: &Path) -> Result<Vec<u8>, String> {
     let data = std::fs::read(path).map_err(|e| e.to_string())?;
     let scene = ufbx::load_memory(&data, opts).map_err(|e| format!("its FBX data can't be read ({})", &*e.description))?;
     let folder = path.parent().unwrap_or(Path::new("."));
+    let near = pictures_near(folder);
     let mut pack = Pack::default();
 
     // Materials, and the pictures they use (each picture once).
@@ -170,20 +222,41 @@ pub fn fbx_to_glb(path: &Path) -> Result<Vec<u8>, String> {
             base = [color.value_vec4.x as f32 * factor, color.value_vec4.y as f32 * factor, color.value_vec4.z as f32 * factor, 1.0];
         }
         let mut pbr = json!({ "baseColorFactor": base.map(|c| c.clamp(0.0, 1.0)), "metallicFactor": 0.0, "roughnessFactor": 0.9 });
+        // The color picture: the one the material names; or, when it names
+        // none (or one that isn't there), the one that goes with another
+        // of its pictures ("Skin_Normal" has a "Skin_Albedo").
+        let mut embed = |data: Vec<u8>| {
+            let mime = if data.starts_with(b"\x89PNG") { "image/png" } else { "image/jpeg" };
+            let view = pack.view(&data, None);
+            images.push(json!({ "bufferView": view, "mimeType": mime }));
+            textures.push(json!({ "source": images.len() - 1 }));
+            textures.len() - 1
+        };
+        let mut image = None;
         if let Some(texture) = color.texture.as_ref() {
-            let image = *image_of.entry(texture.element.element_id).or_insert_with(|| {
-                let data = picture(texture, folder)?;
-                let mime = if data.starts_with(b"\x89PNG") { "image/png" } else { "image/jpeg" };
-                let view = pack.view(&data, None);
-                images.push(json!({ "bufferView": view, "mimeType": mime }));
-                textures.push(json!({ "source": images.len() - 1 }));
-                Some(textures.len() - 1)
-            });
-            if let Some(index) = image {
-                pbr["baseColorTexture"] = json!({ "index": index });
-            }
+            image = *image_of.entry(texture.element.element_id).or_insert_with(|| picture(texture, &near, false).map(&mut embed));
         }
-        materials.push(json!({ "name": &*material.element.name, "pbrMetallicRoughness": pbr, "doubleSided": true }));
+        if image.is_none() {
+            image = material.textures.iter().find_map(|other| {
+                // (Numbered apart from the textures themselves.)
+                let key = other.texture.element.element_id | 0x8000_0000;
+                *image_of.entry(key).or_insert_with(|| picture(&other.texture, &near, true).map(&mut embed))
+            });
+        }
+        if let Some(index) = image {
+            pbr["baseColorFactor"] = json!([1.0, 1.0, 1.0, 1.0]);
+            pbr["baseColorTexture"] = json!({ "index": index });
+        }
+        let name = &*material.element.name;
+        let mut made = json!({ "name": name, "pbrMetallicRoughness": pbr, "doubleSided": true });
+        // Glass: FBX has no one way of saying "see-through", and what it
+        // has rarely survives; a material called glass is taken at its
+        // word.
+        if name.to_lowercase().contains("glass") {
+            made["alphaMode"] = json!("BLEND");
+            made["pbrMetallicRoughness"] = json!({ "baseColorFactor": [0.75, 0.9, 1.0, 0.22], "metallicFactor": 0.0, "roughnessFactor": 0.15 });
+        }
+        materials.push(made);
     }
 
     // Nodes, numbered as ufbx numbers them.
@@ -393,6 +466,22 @@ pub fn fbx_to_glb(path: &Path) -> Result<Vec<u8>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn finds_a_color_picture_whatever_its_called() {
+        // The name asked for, then its other spellings.
+        let names = color_names("C:\\Users\\me\\Textures\\Suit\\MrFreezeSuit_Diffuse.png", false);
+        assert_eq!(names[0], "mrfreezesuit_diffuse.png");
+        assert!(names.contains(&"mrfreezesuit_albedo.png".to_owned()) && names.contains(&"mrfreezesuit_basecolor.jpg".to_owned()));
+        // A name with no such word is only itself.
+        assert_eq!(color_names("HelmetGlass.png", false), ["helmetglass.png"]);
+        // Blender's numbered copies.
+        assert_eq!(color_names("Armor_Albedo.png.001", false)[0], "armor_albedo.png");
+        // From another picture of the material: its color picture, not itself.
+        let from_normal = color_names("Textures/Head/Untitled_Normal.png", true);
+        assert!(from_normal.contains(&"untitled_albedo.png".to_owned()) && !from_normal.contains(&"untitled_normal.png".to_owned()));
+        assert!(color_names("Untitled_Albedo.png", true).is_empty());
+    }
 
     #[test]
     fn keeps_the_four_strongest_bones() {

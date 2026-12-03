@@ -1,5 +1,5 @@
 ; The Snapera Live installer (Inno Setup 6). package.cmd builds it after it
-; has put dist\Snapera Live together:  ISCC /DAppVersion=<version> installer.iss
+; has put the program folder together:  ISCC /DAppVersion=<version> installer.iss
 ;
 ; - Installs to Program Files\Snapera\Snapera Live (other Snapera apps go
 ;   beside it, in the same Snapera folder and Start menu group).
@@ -11,6 +11,10 @@
 
 #ifndef AppVersion
   #define AppVersion "0.0.0"
+#endif
+; The put-together program folder (package.ps1 says where it is).
+#ifndef SourceDir
+  #define SourceDir "..\target\package\stage\Snapera Live"
 #endif
 
 [Setup]
@@ -46,11 +50,11 @@ RestartApplications=no
 Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [Tasks]
-Name: "desktopicon"; Description: "Put a Snapera Live icon on the desktop"; Flags: unchecked
+Name: "desktopicon"; Description: "Put a Snapera Live icon on the desktop"
 Name: "camera"; Description: "Install the Snapera Camera (shows your avatar as a webcam in Discord, Zoom and Teams)"; Check: IsWindows11
 
 [Files]
-Source: "..\dist\Snapera Live\*"; DestDir: "{app}"; Excludes: ".itch.toml"; Flags: recursesubdirs createallsubdirs ignoreversion
+Source: "{#SourceDir}\*"; DestDir: "{app}"; Excludes: ".itch.toml"; Flags: recursesubdirs createallsubdirs ignoreversion
 
 [Icons]
 Name: "{group}\Snapera Live"; Filename: "{app}\Snapera Live.exe"

@@ -184,6 +184,17 @@ pub(crate) fn msaa_of(o: &OutputSettings) -> Msaa {
     }
 }
 
+/// Where the output's camera stands and looks: in front of the avatar at
+/// the settings' height and distance, moved round it and to the side as
+/// they say.
+pub(crate) fn camera_transform(o: &OutputSettings) -> Transform {
+    let side = Vec3::X * o.camera_side.clamp(-5.0, 5.0);
+    let target = Vec3::new(0.0, o.camera_height - 0.05, 0.0) + side;
+    let round = Quat::from_euler(EulerRot::YXZ, o.camera_yaw.clamp(-180.0, 180.0).to_radians(), -o.camera_pitch.clamp(-80.0, 80.0).to_radians(), 0.0);
+    let eye = target + round * Vec3::new(0.0, 0.05, o.camera_distance.max(0.1));
+    Transform::from_translation(eye).looking_at(target, Vec3::Y)
+}
+
 fn background(o: &OutputSettings) -> Color {
     if o.transparent {
         // Nothing at all: what's drawn over it comes out with its own
@@ -260,9 +271,7 @@ pub(crate) fn apply_output(
         } else {
             ClearColorConfig::Custom(background(o))
         };
-        let eye = Vec3::new(0.0, o.camera_height, o.camera_distance.max(0.1));
-        let target = Vec3::new(0.0, o.camera_height - 0.05, 0.0);
-        *transform = Transform::from_translation(eye).looking_at(target, Vec3::Y);
+        *transform = camera_transform(o);
         if let Projection::Perspective(perspective) = projection.as_mut() {
             perspective.fov = o.camera_fov.clamp(5.0, 120.0).to_radians();
         }
@@ -270,6 +279,8 @@ pub(crate) fn apply_output(
 
     for (mut light, mut transform) in &mut lights {
         light.illuminance = o.light_intensity.max(0.0);
+        let [r, g, b] = o.light_color;
+        light.color = Color::srgb_u8(r, g, b);
         light.shadows_enabled = o.shadows;
         *transform = Transform::from_rotation(Quat::from_euler(
             EulerRot::YXZ,

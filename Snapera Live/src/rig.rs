@@ -54,10 +54,14 @@ impl Plugin for RigPlugin {
                     tracking_keys,
                     load_expressions,
                     find_bones,
-                    (follow_tracking, follow_voice, follow_hands, pose_bones.in_set(BonesPosed), pose_expressions).chain(),
+                    (follow_tracking, follow_voice, follow_hands, pose_bones.in_set(BonesPosed), crate::remote::apply_bones.in_set(BonesPosed), crate::animation::apply.in_set(BonesPosed), pose_expressions, crate::faceshapes::preview_shape)
+                        .chain(),
                 )
                     .chain(),
-            );
+            )
+            .init_resource::<crate::faceshapes::FaceShapes>()
+            .init_resource::<crate::faceshapes::ShapePreview>()
+            .init_resource::<crate::faceshapes::FaceTest>();
     }
 }
 
@@ -100,7 +104,7 @@ pub struct BonesPosed;
 pub(crate) struct HumanBone {
     pub(crate) name: BoneName,
     /// Rotation relative to the parent bone at rest.
-    rest_local: Quat,
+    pub(crate) rest_local: Quat,
     /// Rotation relative to the avatar root at rest.
     pub(crate) rest_in_root: Quat,
     /// Uniform scale relative to the avatar root (some exporters scale bones).
@@ -305,9 +309,18 @@ fn follow_tracking(
     time: Res<Time>,
     tracking: Res<Tracking>,
     settings: Res<AppSettings>,
+    remote: Res<crate::remote::Remote>,
     mut shown: ResMut<DisplayedPose>,
 ) {
-    let state = tracking.0.state();
+    let mut state = tracking.0.state();
+    // A face tracked by another program or a phone (see `remote`) comes
+    // before the webcam's while it arrives.
+    if (settings.remote.vmc_in || settings.remote.iphone || settings.remote.steamvr)
+        && let Some(face) = remote.face()
+    {
+        state.pose = face;
+        state.tracking = true;
+    }
     // Smoothing 0 follows almost instantly; 1 is slow and soft.
     let follow_rate = 40.0 - 35.0 * settings.tracking.smoothing.clamp(0.0, 1.0);
     let tracked = state.tracking && settings.tracking.enabled;
@@ -372,13 +385,24 @@ const HAND_TURN_MOST: f32 = 12.0;
 
 /// Eases the avatar's arms toward your tracked hands. The avatar mirrors
 /// you: your right hand moves its left arm.
-fn follow_hands(time: Res<Time>, tracking: Res<Tracking>, settings: Res<AppSettings>, mut shown: ResMut<ShownHands>) {
+fn follow_hands(
+    time: Res<Time>,
+    tracking: Res<Tracking>,
+    settings: Res<AppSettings>,
+    remote: Res<crate::remote::Remote>,
+    mut shown: ResMut<ShownHands>,
+) {
     let t = &settings.tracking;
-    let on = t.hands && t.enabled;
+    // A headset's controllers are hands too, whatever the webcam's switch.
+    let vr_hands = if settings.remote.steamvr { remote.hands() } else { None };
+    let on = (t.hands && t.enabled) || vr_hands.is_some();
     if !on && shown.0.iter().all(|h| h.weight == 0.0) && test_hand(0).or(test_hand(1)).is_none() {
         return;
     }
-    let state = tracking.0.state();
+    let mut state = tracking.0.state();
+    if let Some(hands) = vr_hands {
+        state.hands = hands;
+    }
     let dt = time.delta_secs();
     for (arm, side) in SIDES.into_iter().enumerate() {
         // The avatar's left arm (0) follows your right hand (1).
@@ -511,6 +535,8 @@ pub(crate) struct ShownVoice {
     pub(crate) level: f32,
     /// A, I, U, E, O; they add up to 1.
     pub(crate) vowels: [f32; VOWELS],
+    /// How much of each consonant the mouth shows (see `voice::CONSONANTS`).
+    pub(crate) consonants: [f32; voice::CONSONANTS],
 }
 
 impl Default for ShownVoice {
@@ -518,6 +544,7 @@ impl Default for ShownVoice {
         Self {
             level: 0.0,
             vowels: voice::Voice::default().vowels,
+            consonants: [0.0; voice::CONSONANTS],
         }
     }
 }
@@ -546,6 +573,18 @@ fn follow_voice(
     let heard = mic.voice();
     let face_tracked = tracking.0.state().tracking && settings.tracking.enabled;
     ease_voice(&mut shown, heard, v.mode, face_tracked, time.delta_secs());
+    // Consonants: quick to show, a little slower to go, and only while the
+    // voice has the mouth.
+    let voice_has_mouth = v.consonants && !(v.mode == VoiceMode::FaceLost && face_tracked);
+    let dt = time.delta_secs();
+    for (s, h) in shown.consonants.iter_mut().zip(heard.consonants) {
+        let target = if voice_has_mouth { h } else { 0.0 };
+        let rate = if target > *s { 60.0 } else { 22.0 };
+        *s += (target - *s) * (1.0 - (-rate * dt).exp());
+        if *s < 1e-3 {
+            *s = 0.0;
+        }
+    }
 }
 
 fn ease_voice(shown: &mut ShownVoice, heard: voice::Voice, mode: VoiceMode, face_tracked: bool, dt: f32) {
@@ -868,12 +907,14 @@ fn pose_bones(
         slides.0.clear();
     }
     let strength = settings.tracking.head_strength.clamp(0.0, 2.0);
+    // (This avatar's head may be held back: one inside a helmet.)
+    let head_strength = strength * settings.avatar.head_reach.clamp(0.0, 1.0);
     let turn = |p: &FacePose| {
         Quat::from_euler(
             EulerRot::YXZ,
-            p.yaw * strength,
-            p.pitch * strength,
-            p.roll * strength,
+            p.yaw * head_strength,
+            p.pitch * head_strength,
+            p.roll * head_strength,
         )
     };
     // The body follows the head, and the head keeps looking where it was
@@ -1272,8 +1313,9 @@ pub(crate) struct Bind {
     pub(crate) weight: f32,
 }
 
-/// The face shapes each driven expression moves, read from the avatar file.
-#[derive(Resource, Debug, Default, PartialEq)]
+/// The face shapes each driven expression moves: read from the avatar
+/// file, with the choices made by hand on top (`faceshapes`).
+#[derive(Resource, Debug, Default, PartialEq, Clone)]
 pub(crate) struct ExpressionBinds {
     pub(crate) mouth: Vec<Bind>,
     pub(crate) mouth_o: Vec<Bind>,
@@ -1290,6 +1332,12 @@ pub(crate) struct ExpressionBinds {
     pub(crate) brow_up: Vec<Bind>,
     pub(crate) brow_down: Vec<Bind>,
     pub(crate) smile: Vec<Bind>,
+    /// The consonants' mouth shapes (see `voice::CONSONANTS`), on avatars
+    /// that have them: VRChat's and Oculus' lip-sync shapes, by name.
+    pub(crate) consonants: [Vec<Bind>; voice::CONSONANTS],
+    /// The mouth at rest (lip-sync sets' "sil"), shown while nothing is
+    /// said.
+    pub(crate) silence: Vec<Bind>,
     /// Looking left, right, up and down (the avatar's own sides), for
     /// avatars whose eyes are moved by face shapes.
     pub(crate) look: [Vec<Bind>; 4],
@@ -1305,6 +1353,8 @@ impl ExpressionBinds {
         self.brow_up.is_empty()
             && self.brow_down.is_empty()
             && self.smile.is_empty()
+            && self.consonants.iter().all(Vec::is_empty)
+            && self.silence.is_empty()
             && self.look.iter().all(Vec::is_empty)
             && self.mouth.is_empty()
             && self.mouth_o.is_empty()
@@ -1317,21 +1367,45 @@ impl ExpressionBinds {
     }
 }
 
-fn read_binds(file: &str) -> ExpressionBinds {
+/// An avatar file's expressions, and every face shape it has.
+fn read_binds(file: &str) -> (ExpressionBinds, Vec<crate::faceshapes::ShapeInfo>) {
     let path = avatar::asset_file_path(file);
     avatar::read_glb_json(&path)
         .and_then(|json| serde_json::from_slice::<Value>(&json).ok())
-        .map(|json| parse_expressions(&json))
+        .map(|json| {
+            let binds = parse_expressions(&json);
+            let shapes = crate::faceshapes::shapes_in(&json, &binds);
+            (binds, shapes)
+        })
         .unwrap_or_default()
 }
 
-/// Reads the avatar's expressions whenever it changes.
-fn load_expressions(mut commands: Commands, current: Res<CurrentAvatar>, mut loaded: Local<u64>) {
-    if *loaded == current.generation {
+/// Reads the avatar's expressions whenever it changes, and puts the face
+/// shapes chosen by hand for it on top (again whenever those change).
+fn load_expressions(
+    mut commands: Commands,
+    current: Res<CurrentAvatar>,
+    settings: Res<AppSettings>,
+    mut shapes: ResMut<crate::faceshapes::FaceShapes>,
+    mut loaded: Local<(u64, Vec<crate::faceshapes::FaceChoice>)>,
+) {
+    let no_choices = Vec::new();
+    let choices = settings.face_maps.get(&current.file).unwrap_or(&no_choices);
+    let new_avatar = loaded.0 != current.generation;
+    if !new_avatar && loaded.1 == *choices {
         return;
     }
-    *loaded = current.generation;
-    let binds = read_binds(&current.file);
+    if new_avatar {
+        let (from_file, list) = read_binds(&current.file);
+        *shapes = crate::faceshapes::FaceShapes { file: current.file.clone(), shapes: list, from_file };
+    }
+    *loaded = (current.generation, choices.clone());
+    let binds = crate::faceshapes::with_choices(&shapes.from_file, choices);
+    if !new_avatar {
+        // (Only the choices changed: said once when the avatar loaded.)
+        commands.insert_resource(binds);
+        return;
+    }
     if binds.is_empty() {
         warn!("The avatar has no mouth or blink expressions; only the head will move");
     } else {
@@ -1452,6 +1526,8 @@ fn parse_expressions(json: &Value) -> ExpressionBinds {
                 Some(NamedShape::BrowUp) => &mut out.brow_up,
                 Some(NamedShape::BrowDown) => &mut out.brow_down,
                 Some(NamedShape::Smile) => &mut out.smile,
+                Some(NamedShape::Consonant(which)) => &mut out.consonants[which],
+                Some(NamedShape::Silence) => &mut out.silence,
                 None => continue,
             };
             for (i, node) in nodes.iter().enumerate() {
@@ -1478,12 +1554,44 @@ enum NamedShape {
     BrowUp,
     BrowDown,
     Smile,
+    /// A consonant's mouth shape (see `voice::CONSONANTS`).
+    Consonant(usize),
+    /// The mouth at rest, saying nothing.
+    Silence,
+}
+
+/// The consonant a lip-sync shape is for, by the end of its name:
+/// VRChat's ("vrc.v_ss") and Oculus' ("viseme_SS").
+fn consonant_shape(name: &str) -> Option<usize> {
+    let name = name.to_lowercase();
+    let end = ["vrc.v_", "vrc_v_", "viseme_"].iter().find_map(|mark| name.rfind(mark).map(|at| &name[at + mark.len()..]))?;
+    Some(match end {
+        "ss" => voice::SS,
+        "ch" => voice::CH,
+        "ff" => voice::FF,
+        "pp" => voice::PP,
+        "kk" => voice::KK,
+        "dd" => voice::DD,
+        "th" => voice::TH,
+        "nn" => voice::NN,
+        "rr" => voice::RR,
+        _ => return None,
+    })
 }
 
 /// What a face shape does, going by its name: VRoid Studio's names
 /// ("Fcl_BRW_Surprised") and ARKit's ("browInnerUp"), whatever an exporter
 /// put in front ("blendShape1.") and however it's capitalized.
 fn named_shape(name: &str) -> Option<NamedShape> {
+    if let Some(which) = consonant_shape(name) {
+        return Some(NamedShape::Consonant(which));
+    }
+    {
+        let name = name.to_lowercase();
+        if ["vrc.v_sil", "vrc_v_sil", "viseme_sil"].iter().any(|end| name.ends_with(end)) {
+            return Some(NamedShape::Silence);
+        }
+    }
     let name: String = name.chars().filter(char::is_ascii_alphanumeric).collect::<String>().to_lowercase();
     // (Exporters put the mesh's or material's name in front: VRoid Studio
     // writes "Face.M_F00_000_00_Fcl_BRW_Angry". The end is what counts.)
@@ -1604,8 +1712,10 @@ fn pose_expressions(
     mut levels: ResMut<FaceLevels>,
     mut meshes: Query<(&Name, &mut MorphWeights)>,
     bones: Query<&HumanBone>,
+    test: Res<crate::faceshapes::FaceTest>,
     mut values: Local<Vec<f32>>,
 ) {
+    use crate::faceshapes::FaceRole;
     use voice::{A, E, I, O, U};
     let empty = ExpressionBinds::default();
     let binds = binds.as_deref().unwrap_or(&empty);
@@ -1630,8 +1740,71 @@ fn pose_expressions(
     // Brows, smile and gaze, as far as they're wanted.
     let p = &shown.0;
     let gain = t.face_gain.clamp(0.0, 3.0);
-    let brow = if t.brows && !brows_covered { (p.brow_left + p.brow_right) / 2.0 * gain } else { 0.0 };
-    let smile = if t.smile && !mouth_covered { (p.smile * gain).clamp(0.0, 1.0) } else { 0.0 };
+    let mut consonants = spoken.consonants;
+    let mut test_silence = false;
+    let mut brow = if t.brows && !brows_covered { (p.brow_left + p.brow_right) / 2.0 * gain } else { 0.0 };
+    let mut smile = if t.smile && !mouth_covered { (p.smile * gain).clamp(0.0, 1.0) } else { 0.0 };
+    // The face-shape editor's test: one thing at a time, whatever the
+    // camera sees.
+    if let Some((role, amount)) = test.0.and_then(crate::faceshapes::test_step) {
+        (mouth, blink, brow, smile, consonants) = ([0.0; VOWELS], [0.0; 3], 0.0, 0.0, [0.0; voice::CONSONANTS]);
+        match role {
+            FaceRole::Blink => blink[0] = amount,
+            FaceRole::BlinkLeft => blink[1] = amount,
+            FaceRole::BlinkRight => blink[2] = amount,
+            FaceRole::MouthA => mouth[A] = amount,
+            FaceRole::MouthI => mouth[I] = amount,
+            FaceRole::MouthU => mouth[U] = amount,
+            FaceRole::MouthE => mouth[E] = amount,
+            FaceRole::MouthO => mouth[O] = amount,
+            FaceRole::Smile => smile = amount,
+            FaceRole::BrowUp => brow = amount,
+            FaceRole::BrowDown => brow = -amount,
+            FaceRole::NotUsed => {}
+            FaceRole::Consonant(which) => {
+                if let Some(c) = consonants.get_mut(which as usize) {
+                    *c = amount;
+                }
+            }
+            FaceRole::Silence => test_silence = amount > 0.5,
+        }
+    }
+    // A consonant takes the mouth from the vowels for its moment: its own
+    // shape where the avatar has one; where it hasn't, the mouth closes
+    // for a pop and narrows (toward "ee", teeth together) for a hiss.
+    if !mouth_covered {
+        for (which, &amount) in consonants.iter().enumerate() {
+            if amount <= 0.0 {
+                continue;
+            }
+            let has_shape = !binds.consonants[which].is_empty();
+            let keep = match which {
+                _ if has_shape => 1.0 - amount,
+                voice::PP => 1.0 - amount,
+                voice::FF | voice::TH => 1.0 - 0.75 * amount,
+                voice::NN => 1.0 - 0.7 * amount,
+                voice::RR => 1.0 - 0.35 * amount,
+                _ => 1.0 - 0.6 * amount,
+            };
+            for m in &mut mouth {
+                *m *= keep;
+            }
+            if has_shape {
+                continue;
+            }
+            // (An "r" rounds the lips a little; the hisses made with the
+            // teeth show them.)
+            if which == voice::RR {
+                if !binds.mouth_u.is_empty() {
+                    mouth[U] = (mouth[U] + 0.25 * amount).min(1.0);
+                }
+            } else if !matches!(which, voice::PP | voice::FF | voice::TH | voice::NN) && !binds.mouth_i.is_empty() {
+                mouth[I] = (mouth[I] + 0.3 * amount).min(1.0);
+            }
+        }
+    } else {
+        consonants = [0.0; voice::CONSONANTS];
+    }
     let (look_x, look_y) = if t.gaze && !eyes_covered && binds.look_by_shapes {
         let g = t.gaze_gain.clamp(0.0, 3.0);
         ((p.gaze_x * g).clamp(-1.0, 1.0), (p.gaze_y * g).clamp(-1.0, 1.0))
@@ -1657,6 +1830,9 @@ fn pose_expressions(
     if binds.is_empty() {
         return;
     }
+    // The mouth at rest, while the voice moves the mouth and says nothing.
+    let said = mouth.iter().copied().fold(0.0, f32::max).max(consonants.iter().copied().fold(0.0, f32::max));
+    let silence = if test_silence { 1.0 } else if settings.voice.enabled && !mouth_covered { (1.0 - said * 3.0).clamp(0.0, 1.0) } else { 0.0 };
     for (name, mut weights) in &mut meshes {
         let driven = [
             (&binds.mouth, mouth[A]),
@@ -1670,6 +1846,16 @@ fn pose_expressions(
             (&binds.brow_up, brow.clamp(0.0, 1.0)),
             (&binds.brow_down, (-brow).clamp(0.0, 1.0)),
             (&binds.smile, smile),
+            (&binds.consonants[voice::SS], consonants[voice::SS]),
+            (&binds.consonants[voice::CH], consonants[voice::CH]),
+            (&binds.consonants[voice::FF], consonants[voice::FF]),
+            (&binds.consonants[voice::PP], consonants[voice::PP]),
+            (&binds.consonants[voice::KK], consonants[voice::KK]),
+            (&binds.consonants[voice::DD], consonants[voice::DD]),
+            (&binds.consonants[voice::TH], consonants[voice::TH]),
+            (&binds.consonants[voice::NN], consonants[voice::NN]),
+            (&binds.consonants[voice::RR], consonants[voice::RR]),
+            (&binds.silence, silence),
             // (Turning like the head: positive is toward the avatar's left,
             // and down.)
             (&binds.look[LOOK_LEFT], look_x.max(0.0)),
@@ -2038,7 +2224,7 @@ mod tests {
     fn saying(vowel: usize, level: f32) -> ShownVoice {
         let mut vowels = [0.0; VOWELS];
         vowels[vowel] = 1.0;
-        ShownVoice { level, vowels }
+        ShownVoice { level, vowels, ..Default::default() }
     }
 
     #[test]
@@ -2105,7 +2291,7 @@ mod tests {
 
     #[test]
     fn the_voice_opens_fast_and_closes_softly() {
-        let loud = voice::Voice { level: 1.0, db: -20.0, vowels: [0.0, 0.0, 0.0, 0.0, 1.0] };
+        let loud = voice::Voice { level: 1.0, db: -20.0, vowels: [0.0, 0.0, 0.0, 0.0, 1.0], ..Default::default() };
         let quiet = voice::Voice::default();
         let mut shown = ShownVoice::default();
         // Three frames at 60 fps: most of the way open, and turning to "O".

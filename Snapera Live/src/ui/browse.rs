@@ -36,12 +36,15 @@ enum KindChoice {
     One(Kind),
 }
 
-pub fn browse_section(ui: &mut Ui, l: &Look, state: &mut BrowseUi, without: &mut Vec<Site>, info: &PanelInfo, actions: &mut Vec<Action>) {
+pub fn browse_section(ui: &mut Ui, l: &Look, state: &mut BrowseUi, kept: &mut crate::browse::BrowseSettings, info: &PanelInfo, actions: &mut Vec<Action>) {
     let view = &info.browse;
-    // (The sites left out are remembered in the settings.)
+    let crate::browse::BrowseSettings { without, sketchfab_all, not_avatars, .. } = kept;
+    // (The sites left out, and how wide Sketchfab is searched, are
+    // remembered in the settings.)
     if state.query.without != *without {
         state.query.without = without.clone();
     }
+    state.query.sketchfab_all = *sketchfab_all;
     // The first look searches by itself (what's popular).
     if !view.searched && !view.searching {
         actions.push(Action::BrowseSearch(state.query.clone()));
@@ -134,6 +137,33 @@ pub fn browse_section(ui: &mut Ui, l: &Look, state: &mut BrowseUi, without: &mut
                         state.dirty = true;
                     }
                 });
+                if !q.face_only && !without.contains(&crate::browse_api::Site::Sketchfab) {
+                    row(ui, l, "Sketchfab", |ui| {
+                        let mut strict = !q.sketchfab_all;
+                        if ui
+                            .checkbox(&mut strict, "Only characters made for avatars")
+                            .on_hover_text("Those tagged Mixamo, VRChat, VRM or VRoid: they nearly always have a whole human skeleton. Off: everything tagged \"rigged\", which is far more, but many are statues, creatures or have a few bones only.")
+                            .changed()
+                        {
+                            q.sketchfab_all = !strict;
+                            *sketchfab_all = !strict;
+                            state.dirty = true;
+                        }
+                    });
+                }
+                // Characters hidden for not having been usable: brought back
+                // on request (some can be used anyway now).
+                if !not_avatars.is_empty() {
+                    row(ui, l, "Hidden", |ui| {
+                        ui.label(
+                            RichText::new(format!("{} that couldn't be made into avatars", not_avatars.len())).color(l.text_dim).small(),
+                        );
+                        if ui.link(RichText::new("Show them again").small()).clicked() {
+                            not_avatars.clear();
+                            actions.push(Action::BrowseShowHidden);
+                        }
+                    });
+                }
             }
             if q.kind != Some(Kind::Avatar) {
                 row(ui, l, "Kind of prop", |ui| {
@@ -362,6 +392,16 @@ fn tile(ui: &mut Ui, l: &Look, state: &BrowseUi, info: &PanelInfo, item: &Item, 
         if response.on_hover_text("Show it in the preview").clicked() {
             actions.push(Action::BrowsePreview(Box::new(item.clone())));
         }
+        // One that was made into an avatar before: said on the picture.
+        if let Some(face) = info.browse.worked.get(&crate::browse::item_key(item)) {
+            let text = if *face { "✔ Worked · has face" } else { "✔ Worked" };
+            let font = egui::FontId::proportional(l.text_size * 0.72);
+            let at = rect.left_bottom() + Vec2::new(6.0, -6.0);
+            let galley = ui.painter().layout_no_wrap(text.to_owned(), font, l.good);
+            let back = egui::Rect::from_min_size(at - Vec2::new(3.0, galley.size().y + 2.0), galley.size() + Vec2::new(6.0, 4.0));
+            ui.painter().rect_filled(back, radius(4.0), with_alpha(Color32::BLACK, 0.7));
+            ui.painter().galley(at - Vec2::new(0.0, galley.size().y), galley, l.good);
+        }
         // A tag for where it's from, on the picture.
         ui.painter().text(
             rect.left_top() + Vec2::new(6.0, 6.0),
@@ -409,7 +449,15 @@ fn item_actions(ui: &mut Ui, l: &Look, info: &PanelInfo, item: &Item, actions: &
         }
         Some(Download::Failed(why)) => {
             ui.label(RichText::new(why).color(l.warn).small());
-            if button(ui, l, "Try again").clicked() {
+            // Only some bones weren't found: it can be used as it is.
+            if why.contains(crate::glb_avatar::MISSING_BONES) {
+                if button(ui, l, "Use it anyway")
+                    .on_hover_text("Makes it into an avatar as it is. The parts whose bones weren't found (named above) won't move.")
+                    .clicked()
+                {
+                    actions.push(Action::BrowseDownloadAnyway(Box::new(item.clone())));
+                }
+            } else if button(ui, l, "Try again").clicked() {
                 actions.push(Action::BrowseDownload(Box::new(item.clone())));
             }
         }
@@ -485,7 +533,8 @@ pub fn preview_card(ui: &mut Ui, l: &Look, state: &mut BrowseUi, info: &PanelInf
         };
         use crate::browse_preview::PreviewState as P;
         let picture = |ui: &mut Ui| {
-            if let Some(texture) = state.pictures.get(&item.thumb) {
+            // (The bigger picture once it's here; the tile's until then.)
+            if let Some(texture) = state.pictures.get(&item.big).or(state.pictures.get(&item.thumb)) {
                 let size = texture.size_vec2();
                 let scale = (square.width() / size.x).min(square.height() / size.y);
                 let shown = egui::Rect::from_center_size(square.center(), size * scale);

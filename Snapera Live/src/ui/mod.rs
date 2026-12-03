@@ -9,6 +9,7 @@
 
 pub mod bodymap;
 pub mod browse;
+pub mod faceshapes;
 pub mod panel;
 pub mod wizard;
 pub use snapera_shared::look::{theme, widgets};
@@ -149,6 +150,12 @@ struct Sources<'w> {
     output: Res<'w, OutputImage>,
     dialogs: Res<'w, Dialogs>,
     levels: Res<'w, FaceLevels>,
+    face_shapes: Res<'w, crate::faceshapes::FaceShapes>,
+    shape_preview: ResMut<'w, crate::faceshapes::ShapePreview>,
+    face_test: ResMut<'w, crate::faceshapes::FaceTest>,
+    control_problem: Res<'w, crate::shortcuts::ServerProblem>,
+    backdrop_pick: Res<'w, crate::backdrop::BackdropPick>,
+    backdrop_problem: Res<'w, crate::backdrop::BackdropProblem>,
     cutouts: Option<Res<'w, CutoutTextures>>,
     face: Res<'w, AvatarFace>,
     images: Res<'w, Assets<Image>>,
@@ -184,6 +191,11 @@ struct Link<'w, 's> {
     dlss_fetch: Res<'w, crate::dlss::LibraryFetch>,
     twitch: Res<'w, crate::twitch::Twitch>,
     youtube: Res<'w, crate::youtube::YouTube>,
+    kick: Res<'w, crate::kick::Kick>,
+    remote: Res<'w, crate::remote::Remote>,
+    clips: Res<'w, crate::animation::Clips>,
+    clip_playing: Res<'w, crate::animation::Playing>,
+    clip_pick: Res<'w, crate::animation::ClipPick>,
     stream_events: Res<'w, crate::triggers::StreamEvents>,
     trigger_log: Res<'w, crate::triggers::TriggerLog>,
     calibration: ResMut<'w, crate::calibrate::Calibration>,
@@ -203,6 +215,7 @@ struct SceneSnapshot {
     avatar: AvatarPlacement,
     hidden_limbs: Vec<String>,
     pose: crate::settings::PoseSettings,
+    look: crate::settings::SceneLook,
 }
 
 /// The prop to select: one that's new while every prop from before is
@@ -270,6 +283,7 @@ impl SceneSnapshot {
         settings.avatar.place(self.avatar);
         settings.scene.hidden_limbs.clone_from(&self.hidden_limbs);
         settings.pose.clone_from(&self.pose);
+        self.look.apply_to(settings);
     }
 
     fn of(settings: &Settings) -> Self {
@@ -278,6 +292,7 @@ impl SceneSnapshot {
             avatar: settings.avatar.placement(),
             hidden_limbs: settings.scene.hidden_limbs.clone(),
             pose: settings.pose.clone(),
+            look: crate::settings::SceneLook::of_settings(settings),
         }
     }
 
@@ -288,6 +303,7 @@ impl SceneSnapshot {
             avatar: Some(self.avatar),
             hidden_limbs: self.hidden_limbs.clone(),
             pose: Some(self.pose.clone()),
+            look: Some(self.look.clone()),
         }
     }
 
@@ -310,6 +326,8 @@ fn saved_snapshot(library: &Library, settings: &Settings) -> Option<SceneSnapsho
         avatar: scene.avatar.unwrap_or_else(|| settings.avatar.placement()),
         hidden_limbs: scene.hidden_limbs,
         pose: scene.pose.unwrap_or_else(|| settings.pose.clone()),
+        // (A scene from before 1.8 has none: whatever's on now isn't a change.)
+        look: scene.look.unwrap_or_else(|| crate::settings::SceneLook::of_settings(settings)),
     })
 }
 
@@ -323,6 +341,9 @@ pub(crate) fn apply_scene(settings: &mut Settings, scene: library::SavedScene, n
     }
     if let Some(pose) = scene.pose {
         settings.pose = pose;
+    }
+    if let Some(look) = scene.look {
+        look.apply_to(settings);
     }
     settings.scene.name = name.to_owned();
 }
@@ -356,6 +377,11 @@ fn draw_panel(
         dlss_fetch,
         twitch,
         youtube,
+        kick,
+        remote,
+        clips,
+        clip_playing,
+        clip_pick,
         stream_events,
         trigger_log,
         mut calibration,
@@ -444,6 +470,12 @@ fn draw_panel(
         output,
         dialogs,
         levels,
+        face_shapes,
+        mut shape_preview,
+        mut face_test,
+        control_problem,
+        backdrop_pick,
+        backdrop_problem,
         cutouts,
         face,
         images,
@@ -472,6 +504,7 @@ fn draw_panel(
                 paid: false,
                 license: "CC0".into(),
                 thumb: String::new(),
+                big: String::new(),
                 page: String::new(),
                 shop: None,
                 size: None,
@@ -486,7 +519,8 @@ fn draw_panel(
                 "tracking" => Section::Tracking,
                 "cutouts" => Section::Cutouts,
                 "triggers" | "twitch" => Section::Triggers,
-                "youtube" => Section::YouTube,
+                "youtube" => Section::Triggers,
+                "vr" => Section::Vr,
                 "browse" => Section::Browse,
                 "output" => Section::Output,
                 "style" | "settings" => Section::Settings,
@@ -527,6 +561,7 @@ fn draw_panel(
             avatar: avatar.to_owned(),
         })
         .collect();
+    let remote_notes = remote.notes();
     let info = PanelInfo {
         cameras: &status.cameras,
         camera_selected: status.selected,
@@ -563,7 +598,13 @@ fn draw_panel(
         )),
         upscale: upscale.clone(),
         // (Only built while Browse is open: it copies every result.)
-        browse: if panel.state.section == panel::Section::Browse { browse.view() } else { Default::default() },
+        browse: match panel.state.section {
+            panel::Section::Browse => browse.view(),
+            // (Settings shows the sign-ins: without them it said "sign in"
+            // to someone signed in.)
+            panel::Section::Settings => browse.accounts_view(),
+            _ => Default::default(),
+        },
         avatar_loading: !settings.avatar.file.is_empty()
             && bones.by_name.is_empty()
             && crate::avatar::asset_file_path(&settings.avatar.file).exists(),
@@ -573,6 +614,11 @@ fn draw_panel(
         dlss_fetch: dlss_fetch.state(),
         twitch: twitch.status(),
         youtube: youtube.status(),
+        kick: kick.status(),
+        remote_notes: (&remote_notes.0, &remote_notes.1, &remote_notes.2),
+        clips: &clips.list,
+        clip_playing: clip_playing.is_on().then(|| (clip_playing.file.as_str(), clip_playing.progress())),
+        clip_problem: clip_playing.problem.as_deref(),
         spout: spout.status(),
         spout_copy_reason: spout.copy_reason(),
         obs_plugin: (obs_plugin.installed(), obs_plugin.install_state()),
@@ -584,6 +630,10 @@ fn draw_panel(
         mouth_level: levels.mouth,
         blink_level: levels.blink,
         face_levels: (levels.brow, levels.smile, levels.gaze),
+        face_shapes: &face_shapes.shapes,
+        face_file: &face_shapes.file,
+        control_problem: control_problem.0.as_deref(),
+        background_problem: backdrop_problem.0.as_deref(),
         face_shows: levels.shows,
         mic: panel::MicView {
             devices: &mic_status.devices,
@@ -645,6 +695,12 @@ fn draw_panel(
                 browse.want_picture(&item.thumb);
             }
         }
+        // The one being looked at: its bigger picture.
+        if let Some(item) = &panel.state.browse.selected
+            && !panel.state.browse.pictures.contains_key(&item.big)
+        {
+            browse.want_big_picture(&item.big);
+        }
     }
     // Edit a copy, so the settings only count as changed when something changed.
     let mut edited = settings.0.clone();
@@ -678,6 +734,19 @@ fn draw_panel(
     if edited != settings.0 {
         settings.0 = edited;
     }
+    // The shape being tried in the face-shape editor is held on the avatar
+    // (only while that editor is open and showing).
+    let trying = crate::faceshapes::ShapePreview(
+        panel.state.face_editor.preview.clone().filter(|_| panel.state.face_editor.open && panel.state.section == Section::Avatar && panel.state.wizard.is_none()),
+    );
+    if *shape_preview != trying {
+        *shape_preview = trying;
+    }
+    let editing = panel.state.face_editor.open && panel.state.section == Section::Avatar && panel.state.wizard.is_none();
+    let testing = crate::faceshapes::FaceTest(panel.state.face_editor.test.filter(|_| editing));
+    if *face_test != testing {
+        *face_test = testing;
+    }
     // (The setup's camera page shows the webcam too.)
     let show_webcam = !panel.state.clean
         && match panel.state.wizard {
@@ -697,12 +766,16 @@ fn draw_panel(
     if !online.youtube {
         youtube.disconnect();
     }
+    if !online.kick && kick.status() != crate::kick::Status::Off {
+        kick.disconnect();
+    }
     for action in actions {
         if panel::goes_online(&action).is_some_and(|feature| !feature.allowed(&online)) {
             continue;
         }
         match action {
             Action::AddAvatar => dialogs.open(Kind::Avatar),
+            Action::PickBackground => backdrop_pick.open(),
             Action::AddProp => dialogs.open(Kind::Prop),
             Action::AddPropFromLibrary(file) => {
                 let prop = library::new_prop(&settings, &file);
@@ -897,6 +970,8 @@ fn draw_panel(
             Action::BrowseMore => browse.search(crate::browse_api::Query::default(), true, &settings.browse),
             Action::BrowseRetry(site) => browse.retry(site, &settings.browse),
             Action::BrowseDownload(item) => browse.download(*item, &settings.browse),
+            Action::BrowseDownloadAnyway(item) => browse.download_anyway(*item, &settings.browse),
+            Action::BrowseShowHidden => browse.show_hidden(),
             Action::BrowseSignIn(site) => browse.sign_in(site, &settings.browse),
             Action::BrowseSignOut(site) => browse.sign_out(site),
             Action::BrowseOpen(url) => crate::browse::open_link(&url),
@@ -929,6 +1004,18 @@ fn draw_panel(
             Action::InstallObsPlugin => obs_plugin.install(),
             Action::YouTubeConnect => youtube.connect(&settings.youtube, stream_events.clone()),
             Action::YouTubeDisconnect => youtube.disconnect(),
+            Action::KickConnect => kick.connect(&settings.kick, stream_events.clone()),
+            Action::KickDisconnect => kick.disconnect(),
+            Action::AddAnimation => clip_pick.open(),
+            Action::PlayAnimation(file, looped) => crate::animation::play(&file, looped),
+            Action::StopAnimation => crate::animation::stop(),
+            Action::RemoveAnimation(file) => {
+                crate::animation::stop();
+                match library::remove(&file) {
+                    Ok(()) => info!("Moved {file} to the Recycle Bin"),
+                    Err(err) => warn!("Could not remove {file}: {err}"),
+                }
+            }
             Action::YouTubeForget => {
                 youtube.disconnect();
                 settings.youtube.refresh_token.clear();
@@ -936,7 +1023,12 @@ fn draw_panel(
             }
             Action::TestTrigger(id) => {
                 if let Some(trigger) = settings.triggers.iter().find(|t| t.id == id) {
-                    stream_events.push(trigger.when.example());
+                    // (A key's trigger may have no key: it goes by itself.)
+                    let event = match trigger.when {
+                        crate::triggers::When::Shortcut { .. } => crate::triggers::StreamEvent::Run { id },
+                        _ => trigger.when.example(),
+                    };
+                    stream_events.push(event);
                 }
             }
             Action::InstallCamera(install) => crate::vcam::install(&vcam, install),

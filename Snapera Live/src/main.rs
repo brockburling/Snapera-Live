@@ -38,6 +38,13 @@ mod fsr_sdk;
 mod grip;
 mod handrig;
 mod hands;
+mod animation;
+mod backdrop;
+mod faceshapes;
+mod remote;
+mod steamvr;
+mod kick;
+mod shortcuts;
 mod fbx_model;
 mod glb_avatar;
 mod library;
@@ -202,6 +209,7 @@ fn main() {
             icon::IconPlugin,
         ))
         .add_plugins((upscale::UpscalePlugin, fsr_sdk::FsrSdkPlugin, dlss::DlssSetupPlugin))
-        .add_plugins((triggers::TriggersPlugin, twitch::TwitchPlugin, youtube::YouTubePlugin, obs_plugin::ObsPluginPlugin, advice::AdvicePlugin, alpha::AlphaPlugin, spout_direct::SpoutDirectPlugin, grip::GripPlugin, magnet::MagnetPlugin, collide::CollidePlugin, realmouse::RealMousePlugin, calibrate::CalibrationPlugin, browse::BrowsePlugin))
+        .add_plugins((kick::KickPlugin, remote::RemotePlugin, animation::AnimationPlugin, steamvr::SteamVrPlugin))
+        .add_plugins((triggers::TriggersPlugin, shortcuts::ShortcutsPlugin, backdrop::BackdropPlugin, twitch::TwitchPlugin, youtube::YouTubePlugin, obs_plugin::ObsPluginPlugin, advice::AdvicePlugin, alpha::AlphaPlugin, spout_direct::SpoutDirectPlugin, grip::GripPlugin, magnet::MagnetPlugin, collide::CollidePlugin, realmouse::RealMousePlugin, calibrate::CalibrationPlugin, browse::BrowsePlugin))
         .run();
 }

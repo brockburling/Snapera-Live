@@ -6,8 +6,12 @@ It builds a release copy with DLSS in its own build folder
 (`target\package`, with Microsoft's Visual C++ runtime built in so players
 install nothing), then makes:
 
-- `dist\Snapera Live\`: the folder players get;
-- `dist\Snapera-Live-<version>-windows.zip`: the same, zipped, to upload.
+- `dist\Snapera-Live-<version>-windows.zip`: the no-install version;
+- `dist\Snapera-Live-<version>-setup.exe` and `...-windows-setup.zip`: the
+  installer (see below).
+
+The program folder itself is put together in `target\package\stage` and
+taken away again: only the files to upload are left in `dist`.
 
 The first run is a full build (slow); later ones only rebuild what changed.
 
@@ -62,7 +66,4 @@ your own avatars, props, scenes or settings go in.
 
 ## Uploading
 
-On itch.io: Edit game → Uploads → upload the zip, tick **Windows**. Or with
-butler (itch's uploader, keeps updates small):
-
-    butler push "dist\Snapera Live" brockzilla/snaperalive:windows --userversion <version>
+On itch.io: Edit game → Uploads → upload the zip, tick **Windows**.

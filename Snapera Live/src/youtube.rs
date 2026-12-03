@@ -15,7 +15,8 @@
 //! Google gives each app a daily allowance of "units", shared by everyone
 //! who uses Snapera's built-in sign-in, so this module spends as few as it
 //! can: 1 to learn the channel, 1 to look for a live broadcast (every minute
-//! and a half while there is none), 5 per chat connection. The chat is only
+//! and a half while there is none, less often the longer there's none: see
+//! `look_wait`), 5 per chat connection. The chat is only
 //! listened to while the channel is live.
 //!
 //! Everything here runs on a thread of its own and costs nothing while
@@ -48,8 +49,23 @@ const CLIENT_SECRET: &str = env!("SNAPERA_YOUTUBE_CLIENT_SECRET");
 /// Read-only.
 const SCOPE: &str = "https://www.googleapis.com/auth/youtube.readonly";
 
-/// How often to look for a broadcast while there is none.
+/// How often to look for a broadcast while there is none, to begin with.
 const LOOK_EVERY: Duration = Duration::from_secs(90);
+
+/// How long to wait before looking for a broadcast again, after so many
+/// looks in a row found none. Each look costs a unit of the allowance
+/// everyone shares, and a Snapera left open all day with no stream would
+/// spend a tenth of it by itself at one look every minute and a half. So:
+/// that often for the first ten minutes or so (someone about to go live),
+/// then every six minutes for an hour, then every ten. Connecting again
+/// starts over.
+fn look_wait(base: Duration, empty_looks: u32) -> Duration {
+    match empty_looks {
+        0..=6 => base,
+        7..=16 => base * 4,
+        _ => base.mul_f32(6.67),
+    }
+}
 /// The least time between two chat connections.
 const CONNECT_GAP: Duration = Duration::from_secs(5);
 /// How often to ask for chat when Google's push doesn't hold (5 units a go).
@@ -313,6 +329,8 @@ impl Session {
         self.keep(&tokens, &channel);
 
         let mut failures = 0u32;
+        // Looks in a row that found no broadcast.
+        let mut empty_looks = 0u32;
         loop {
             if self.stopped() {
                 return Ok(());
@@ -359,12 +377,14 @@ impl Session {
             };
             let Some(id) = found else {
                 failures = 0;
+                empty_looks += 1;
                 self.youtube.set(self.mine, Status::Waiting { channel: channel.clone() });
-                if self.wait(self.pace.look).is_err() {
+                if self.wait(look_wait(self.pace.look, empty_looks)).is_err() {
                     return Ok(());
                 }
                 continue;
             };
+            empty_looks = 0;
             let mut chat = Chat {
                 id,
                 page: None,
@@ -906,6 +926,24 @@ mod tests {
         assert!(matches!(end_of_push(8, "too fast"), ChatEnd::Lost(_)));
         assert!(matches!(end_of_push(7, "forbidden"), ChatEnd::Lost(_)));
         assert!(matches!(end_of_push(14, "unavailable"), ChatEnd::Lost(_)));
+    }
+
+    #[test]
+    fn looks_less_often_the_longer_theres_no_stream() {
+        let base = Duration::from_secs(90);
+        assert_eq!(look_wait(base, 1), base);
+        assert_eq!(look_wait(base, 6), base);
+        assert_eq!(look_wait(base, 7), Duration::from_secs(360));
+        assert!((look_wait(base, 40).as_secs_f32() - 600.0).abs() < 1.0);
+        // A whole day with no stream: about a seventh of what looking every
+        // minute and a half would spend.
+        let (mut spent, mut time, mut looks) = (0u32, 0.0f32, 0u32);
+        while time < 24.0 * 3600.0 {
+            looks += 1;
+            spent += 1;
+            time += look_wait(base, looks).as_secs_f32();
+        }
+        assert!(spent < 170, "{spent}");
     }
 
     #[test]

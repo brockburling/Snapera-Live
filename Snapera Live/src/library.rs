@@ -147,6 +147,9 @@ struct SceneFile {
     /// The avatar's pose (0.13 on).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pose: Option<crate::settings::PoseSettings>,
+    /// The camera, lights and background (1.8 on).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    look: Option<crate::settings::SceneLook>,
 }
 
 /// A scene read from its file.
@@ -158,6 +161,8 @@ pub struct SavedScene {
     pub hidden_limbs: Vec<String>,
     /// The avatar's pose (none in scenes from before 0.13).
     pub pose: Option<crate::settings::PoseSettings>,
+    /// The camera, lights and background (none in scenes from before 1.8).
+    pub look: Option<crate::settings::SceneLook>,
 }
 
 /// A scene's name, from its path ("scenes/Kaiju/Desk.json" is "Desk").
@@ -197,6 +202,7 @@ fn write_scene(path: &Path, scene: &SavedScene) -> Result<(), String> {
         props: scene.props.clone(),
         hidden_limbs: scene.hidden_limbs.clone(),
         pose: scene.pose.clone(),
+        look: scene.look.clone(),
     };
     let text = serde_json::to_string_pretty(&file).map_err(|e| e.to_string())?;
     let tmp = path.with_extension("saving");
@@ -231,6 +237,7 @@ fn load_scene_in(assets: &Path, file: &str) -> Result<SavedScene, String> {
         avatar: scene.avatar,
         hidden_limbs: scene.hidden_limbs,
         pose: scene.pose,
+        look: scene.look,
     })
 }
 
@@ -599,7 +606,16 @@ fn files_under(folder: &Path) -> Vec<PathBuf> {
 
 fn unpack_into(zip: &Path, into: &Path, left: &mut u64) -> Result<(), String> {
     let file = std::fs::File::open(zip).map_err(|e| e.to_string())?;
-    let mut archive = zip::ZipArchive::new(std::io::BufReader::new(file)).map_err(|e| format!("it can't be read as a zip ({e})"))?;
+    let size = file.metadata().map_or(0, |m| m.len());
+    let mut archive = zip::ZipArchive::new(std::io::BufReader::new(file)).map_err(|e| {
+        // (A zip has its list of files at its end: one still being
+        // downloaded has none yet, or is empty.)
+        if size < 22 || e.to_string().contains("EOCD") {
+            "it isn't a whole zip. If it's still downloading, wait for it to finish and add it again; if not, download it again".to_owned()
+        } else {
+            format!("it can't be read as a zip ({e})")
+        }
+    })?;
     if archive.len() > ZIP_MOST_FILES {
         return Err("it has too many files in it".into());
     }
@@ -649,12 +665,14 @@ pub fn import_character(source: &Path) -> Result<(String, crate::glb_avatar::Mad
     if !gltf && !fbx && bytes.first() == Some(&b'{') {
         return Err("it's a text glTF saved with the wrong ending: rename it to .gltf and keep it with the files it came with".into());
     }
-    save_character(&bytes, &stem, "")
+    // (A file picked by hand is made into an avatar even when some of its
+    // arms' bones weren't found: the note says which.)
+    save_character(&bytes, &stem, "", true)
 }
 
 /// Makes a .glb character into a VRM and saves it in the avatars folder.
-pub fn save_character(glb: &[u8], name: &str, author: &str) -> Result<(String, crate::glb_avatar::Made), String> {
-    let (vrm, made) = crate::glb_avatar::to_vrm(glb, name, author)?;
+pub fn save_character(glb: &[u8], name: &str, author: &str, anyway: bool) -> Result<(String, crate::glb_avatar::Made), String> {
+    let (vrm, made) = crate::glb_avatar::to_vrm_with(glb, name, author, anyway)?;
     let dir = assets_dir().join("avatars");
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let file = free_name(&dir, &format!("{}.vrm", crate::edits::file_stem(name)));
@@ -672,7 +690,12 @@ pub fn made_note(made: &crate::glb_avatar::Made) -> String {
         format!("face shapes: {}", e.join(", "))
     };
     let legs = if made.no_legs { " It has no legs (fine at a desk)." } else { "" };
-    format!("Made it into a VRM avatar: {} bones, {face}.{legs}", made.bones)
+    let missing = if made.missing.is_empty() {
+        String::new()
+    } else {
+        format!(" Some bones weren't found ({}): those parts won't move.", made.missing.join(", "))
+    };
+    format!("Made it into a VRM avatar: {} bones, {face}.{legs}{missing}", made.bones)
 }
 
 /// Moves a library file (path inside `assets`) to the Recycle Bin, and the
@@ -778,6 +801,7 @@ mod scene_tests {
             avatar: Some(AvatarPlacement { position: [0.2, 0.0, -0.1], scale: 1.1, yaw: 15.0 }),
             hidden_limbs: vec!["leftArm".into()],
             pose: Some(PoseSettings { lean: 7.0, ..PoseSettings::default() }),
+            look: Some(crate::settings::SceneLook { camera_yaw: 20.0, background_image: "backgrounds/room.png".into(), ..Default::default() }),
         }
     }
 

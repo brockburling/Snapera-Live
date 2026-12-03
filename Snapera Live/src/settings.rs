@@ -30,11 +30,15 @@ pub struct Settings {
     /// Which saved scene the props came from.
     pub scene: SceneSettings,
     pub cutouts: CutoutSettings,
-    /// What stream events set off (see `triggers`).
+    /// What stream events and keys set off, for the avatar in use (see
+    /// `triggers`; the other avatars' are in `avatar_states`).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub triggers: Vec<crate::triggers::Trigger>,
     pub twitch: crate::twitch::TwitchSettings,
     pub youtube: crate::youtube::YouTubeSettings,
+    pub kick: crate::kick::KickSettings,
+    /// Tracking from other programs and devices (see `remote`).
+    pub remote: crate::remote::RemoteSettings,
     /// Sign-ins for Browse (Sketchfab, VRoid Hub).
     pub browse: crate::browse::BrowseSettings,
     /// Which features may go online.
@@ -43,6 +47,15 @@ pub struct Settings {
     pub collision: CollisionSettings,
     /// Where the window was (see `placement`).
     pub window: WindowPlace,
+    /// A picture behind the avatar (a file in the library, see
+    /// `backdrop`), or none.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub background_image: String,
+    /// Setting triggers off from other programs (see `shortcuts`).
+    pub control: crate::shortcuts::ControlSettings,
+    /// Face shapes chosen by hand, by avatar file (see `faceshapes`).
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub face_maps: BTreeMap<String, Vec<crate::faceshapes::FaceChoice>>,
     /// What each other avatar had when it was last used (its scene, pose
     /// and placement), by avatar name. The avatar in use has its own in
     /// `props`, `scene`, `pose` and `avatar`.
@@ -59,6 +72,10 @@ pub struct AvatarState {
     pub props: Vec<PropSettings>,
     pub placement: AvatarPlacement,
     pub flipped: bool,
+    /// How far its head turns (see `AvatarSettings::head_reach`); none
+    /// for avatars kept before 1.8: all the way.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub head_reach: Option<f32>,
     pub pose: PoseSettings,
     /// Its face cutouts (where they sit on this avatar, how big…); `None`
     /// for avatars kept before 0.45, which take the current ones.
@@ -67,6 +84,10 @@ pub struct AvatarState {
     /// How it follows you (mouth, blinks, hands' reach…).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tracking: Option<AvatarTracking>,
+    /// Its triggers (1.8 on; none for avatars kept before: they take the
+    /// ones in use when they're next picked).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub triggers: Option<Vec<crate::triggers::Trigger>>,
 }
 
 /// The tracking settings that belong to an avatar: how far its head turns,
@@ -496,6 +517,9 @@ pub struct VoiceSettings {
     /// Shape the mouth by the vowel you're saying (A, I, U, E, O), on
     /// avatars that have those shapes.
     pub vowels: bool,
+    /// Show the consonants heard ("p", "s", "f"…): the mouth closes,
+    /// narrows, or takes the avatar's own shape for them.
+    pub consonants: bool,
 }
 
 impl Default for VoiceSettings {
@@ -507,6 +531,7 @@ impl Default for VoiceSettings {
             sensitivity: 1.0,
             mode: VoiceMode::WithCamera,
             vowels: true,
+            consonants: true,
         }
     }
 }
@@ -574,6 +599,8 @@ pub struct OutputSettings {
     pub msaa: u32,
     pub background: Rgb,
     pub light_intensity: f32,
+    /// The key light's color.
+    pub light_color: Rgb,
     /// Light direction, in degrees.
     pub light_yaw: f32,
     pub light_pitch: f32,
@@ -583,6 +610,11 @@ pub struct OutputSettings {
     pub camera_distance: f32,
     pub camera_height: f32,
     pub camera_fov: f32,
+    /// The camera moved round the avatar (degrees: to the side, and up),
+    /// and shifted sideways (meters).
+    pub camera_yaw: f32,
+    pub camera_pitch: f32,
+    pub camera_side: f32,
     /// Send the output to "Snapera Camera", the virtual webcam.
     pub virtual_camera: bool,
     /// Share the output with other apps as a Spout2 sender (Windows).
@@ -619,6 +651,10 @@ impl Default for OutputSettings {
             low_priority: true,
             msaa: 4,
             background: [0, 255, 0],
+            light_color: [255, 255, 255],
+            camera_yaw: 0.0,
+            camera_pitch: 0.0,
+            camera_side: 0.0,
             light_intensity: 10_000.0,
             light_yaw: 0.0,
             light_pitch: 60.0,
@@ -657,6 +693,10 @@ pub struct AvatarSettings {
     pub yaw: f32,
     /// Extra 180-degree turn, for avatars that show their back.
     pub flipped: bool,
+    /// How much of your head's turn this avatar's head makes (1: all of
+    /// it), for avatars whose head sits inside something: a helmet, a
+    /// hood, a high collar.
+    pub head_reach: f32,
     /// Placement can't be changed (sliders greyed out, no dragging).
     pub locked: bool,
 }
@@ -713,6 +753,7 @@ impl Default for AvatarSettings {
             scale: 1.0,
             yaw: 0.0,
             flipped: false,
+            head_reach: 1.0,
             locked: false,
         }
     }
@@ -1069,12 +1110,15 @@ impl Settings {
             props: std::mem::replace(&mut self.props, next.props),
             placement: self.avatar.placement(),
             flipped: self.avatar.flipped,
+            head_reach: Some(self.avatar.head_reach),
             pose: std::mem::replace(&mut self.pose, next.pose),
             cutouts: Some(self.cutouts),
             tracking: Some(AvatarTracking::of(&self.tracking)),
+            triggers: Some(self.triggers.clone()),
         };
         self.avatar.place(next.placement);
         self.avatar.flipped = next.flipped;
+        self.avatar.head_reach = next.head_reach.unwrap_or(1.0);
         // Its own cutouts and tracking; one never used (or kept before
         // these were per avatar) starts from the current ones.
         if let Some(cutouts) = next.cutouts {
@@ -1083,7 +1127,35 @@ impl Settings {
         if let Some(tracking) = next.tracking {
             tracking.apply(&mut self.tracking);
         }
+        // Its own triggers; one that never had any starts with the ones
+        // in use (so nothing is lost the first time).
+        if let Some(triggers) = next.triggers {
+            self.triggers = triggers;
+        }
         self.avatar_states.insert(old, previous);
+    }
+
+    /// The other avatars that have triggers: (name, how many).
+    pub fn avatars_with_triggers(&self) -> Vec<(String, usize)> {
+        self.avatar_states
+            .iter()
+            .filter_map(|(name, state)| Some((name.clone(), state.triggers.as_ref()?.len())))
+            .filter(|(_, count)| *count > 0)
+            .collect()
+    }
+
+    /// Copies another avatar's triggers to this one's (after its own, as
+    /// new ones). Returns how many.
+    pub fn import_triggers(&mut self, from: &str) -> usize {
+        let Some(theirs) = self.avatar_states.get(from).and_then(|s| s.triggers.clone()) else { return 0 };
+        let mut id = self.triggers.iter().map(|t| t.id).max().unwrap_or(0);
+        let count = theirs.len();
+        for mut trigger in theirs {
+            id += 1;
+            trigger.id = id;
+            self.triggers.push(trigger);
+        }
+        count
     }
 
     /// An avatar file was renamed: what's kept for it goes by the new name,
@@ -1091,6 +1163,11 @@ impl Settings {
     pub fn avatar_renamed(&mut self, old: &str, new: &str) {
         if self.avatar.file == old {
             new.clone_into(&mut self.avatar.file);
+        }
+        if old != new
+            && let Some(choices) = self.face_maps.remove(old)
+        {
+            self.face_maps.insert(new.to_owned(), choices);
         }
         let (old, new) = (avatar_key(old), avatar_key(new));
         if old != new
@@ -1187,19 +1264,89 @@ pub struct OnlineSettings {
     pub browse: bool,
     pub twitch: bool,
     pub youtube: bool,
+    pub kick: bool,
     /// Asking GitHub whether there's a newer Snapera Live.
     pub updates: bool,
 }
 
 impl Default for OnlineSettings {
     fn default() -> Self {
-        Self { asked: false, browse: true, twitch: true, youtube: true, updates: true }
+        Self { asked: false, browse: true, twitch: true, youtube: true, kick: true, updates: true }
     }
 }
 
 impl OnlineSettings {
     pub fn all_off(&self) -> bool {
-        !(self.browse || self.twitch || self.youtube || self.updates)
+        !(self.browse || self.twitch || self.youtube || self.kick || self.updates)
+    }
+}
+
+/// A scene's camera, lights and background (in scenes saved since 1.8).
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(default)]
+pub struct SceneLook {
+    pub camera_distance: f32,
+    pub camera_height: f32,
+    pub camera_fov: f32,
+    pub camera_yaw: f32,
+    pub camera_pitch: f32,
+    pub camera_side: f32,
+    pub light_intensity: f32,
+    pub light_yaw: f32,
+    pub light_pitch: f32,
+    pub light_color: Rgb,
+    pub ambient: f32,
+    pub background: Rgb,
+    pub background_image: String,
+}
+
+impl Default for SceneLook {
+    fn default() -> Self {
+        Self::of(&OutputSettings::default(), "")
+    }
+}
+
+impl SceneLook {
+    pub fn of(o: &OutputSettings, background_image: &str) -> Self {
+        Self {
+            camera_distance: o.camera_distance,
+            camera_height: o.camera_height,
+            camera_fov: o.camera_fov,
+            camera_yaw: o.camera_yaw,
+            camera_pitch: o.camera_pitch,
+            camera_side: o.camera_side,
+            light_intensity: o.light_intensity,
+            light_yaw: o.light_yaw,
+            light_pitch: o.light_pitch,
+            light_color: o.light_color,
+            ambient: o.ambient,
+            background: o.background,
+            background_image: background_image.to_owned(),
+        }
+    }
+
+    pub fn apply(&self, o: &mut OutputSettings, background_image: &mut String) {
+        o.camera_distance = self.camera_distance;
+        o.camera_height = self.camera_height;
+        o.camera_fov = self.camera_fov;
+        o.camera_yaw = self.camera_yaw;
+        o.camera_pitch = self.camera_pitch;
+        o.camera_side = self.camera_side;
+        o.light_intensity = self.light_intensity;
+        o.light_yaw = self.light_yaw;
+        o.light_pitch = self.light_pitch;
+        o.light_color = self.light_color;
+        o.ambient = self.ambient;
+        o.background = self.background;
+        background_image.clone_from(&self.background_image);
+    }
+
+    pub fn of_settings(settings: &Settings) -> Self {
+        Self::of(&settings.output, &settings.background_image)
+    }
+
+    pub fn apply_to(&self, settings: &mut Settings) {
+        self.apply(&mut settings.output, &mut settings.background_image);
     }
 }
 

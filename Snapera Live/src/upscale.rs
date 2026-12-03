@@ -50,7 +50,20 @@ impl Plugin for UpscalePlugin {
         app.add_plugins(Material2dPlugin::<UpscaleMaterial>::default())
             .init_resource::<UpscaleInfo>()
             .add_systems(Startup, setup.after(crate::output::setup_scene))
-            .add_systems(Update, (apply, jitter_view).chain().after(crate::output::apply_output));
+            .add_systems(Update, (apply, jitter_view).chain().after(crate::output::apply_output))
+            .add_systems(Last, closed_properly);
+    }
+}
+
+/// Snapera being closed in the ordinary way isn't its upscaler failing to
+/// start. The "starting" note (`fsr_sdk::guard`) is only cleared once DLSS
+/// or AMD's SDK has run for a few seconds, so closing Snapera sooner than
+/// that (or with nothing drawn, as with Raw camera on) left the note
+/// behind, and the next start took it for a crash and went back to FSR 1.
+/// Closing clears it; only a crash or a hang leaves it now.
+fn closed_properly(mut exits: MessageReader<AppExit>) {
+    if exits.read().next().is_some() && fsr_sdk::guard::failed_last_time() {
+        fsr_sdk::guard::passed();
     }
 }
 
@@ -538,7 +551,7 @@ mod tests {
 
     #[test]
     fn systems_have_no_conflicts() {
-        crate::system_check::assert_valid((setup, apply, jitter_view));
+        crate::system_check::assert_valid((setup, apply, jitter_view, closed_properly));
     }
 
     #[test]
