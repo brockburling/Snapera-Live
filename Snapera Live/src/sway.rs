@@ -95,6 +95,31 @@ pub fn by_name(json: &Value, own: &HashSet<usize>) -> HashSet<usize> {
 /// run of them from a bone that doesn't sway down to its tip. Returns how
 /// many.
 pub fn add_springs(json: &mut Value, swaying: &HashSet<usize>) -> usize {
+    add_springs_with(json, swaying, &std::collections::HashMap::new())
+}
+
+/// How one swaying bone moves, as VRM's springs have it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Feel {
+    /// How hard it's pulled back to where it was made.
+    pub stiffness: f32,
+    /// How much it's pulled down (below 0: up).
+    pub gravity: f32,
+    /// How quickly its swing dies away, 0 to 1.
+    pub drag: f32,
+    /// How thick it is, in meters.
+    pub radius: f32,
+}
+
+impl Default for Feel {
+    fn default() -> Self {
+        Self { stiffness: 1.0, gravity: 0.1, drag: 0.4, radius: 0.02 }
+    }
+}
+
+/// The same, with how each bone moves where that's known (the rest move
+/// as `Feel::default`).
+pub fn add_springs_with(json: &mut Value, swaying: &HashSet<usize>, feels: &std::collections::HashMap<usize, Feel>) -> usize {
     if swaying.is_empty() || json["extensions"]["VRMC_springBone"].is_object() {
         return 0;
     }
@@ -152,7 +177,11 @@ pub fn add_springs(json: &mut Value, swaying: &HashSet<usize>) -> usize {
                 tip
             }
         };
-        let joint = |node: usize| json!({ "node": node, "hitRadius": 0.02, "stiffness": 1.0, "gravityPower": 0.1, "gravityDir": [0.0, -1.0, 0.0], "dragForce": 0.4 });
+        let joint = |node: usize| {
+            let feel = feels.get(&node).copied().unwrap_or_default();
+            let down = if feel.gravity < 0.0 { 1.0 } else { -1.0 };
+            json!({ "node": node, "hitRadius": feel.radius, "stiffness": feel.stiffness, "gravityPower": feel.gravity.abs(), "gravityDir": [0.0, down, 0.0], "dragForce": feel.drag })
+        };
         let mut joints: Vec<Value> = run.iter().map(|b| joint(*b)).collect();
         joints.push(json!({ "node": tip }));
         let name = json["nodes"][run[0]]["name"].as_str().unwrap_or("spring").to_owned();

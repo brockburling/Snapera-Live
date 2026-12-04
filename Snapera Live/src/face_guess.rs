@@ -6,7 +6,8 @@
 //! its points are (by the eyes, or below them), and what it does there.
 //! One that brings an eye's upper lid furthest down is a blink; one that opens the
 //! mouth is "aa", one that opens and narrows it "oh", one that only
-//! narrows it "ou", one that only widens it "ih".
+//! narrows it "ou", one that only widens it "ih", one that lifts its
+//! corners a smile; one that raises or lowers both brows is the brows'.
 //!
 //! A guess: a smiling "happy eyes" shape closes the lids too. The
 //! face-shape editor shows what was picked and lets it be changed.
@@ -38,6 +39,12 @@ struct Measured {
     /// movement is downward.
     drop: f32,
     downward: f32,
+    /// The same, upward.
+    rise: f32,
+    upward: f32,
+    /// How much of its movement is the sides of it going up (a mouth's
+    /// corners, in a smile).
+    corners_up: f32,
 }
 
 fn spread(values: impl Iterator<Item = f32> + Clone) -> f32 {
@@ -171,7 +178,10 @@ pub fn guess(doc: &GlbDoc, world: &[Mat4], eyes: Option<(usize, usize)>) -> Hash
             let wider = spread(part.iter().map(|(p, d)| across(*p + *d))) / spread(part.iter().map(|(p, _)| across(*p))).max(1e-6);
             let drop = shape.moves.iter().map(|(_, d)| -d.y).fold(0.0, f32::max);
             let downward = shape.moves.iter().map(|(_, d)| (-d.y).max(0.0)).sum::<f32>() / much;
-            measured.push(Measured { node: shape.node, morph: shape.morph, at, left, taller, wider, drop, downward });
+            let rise = shape.moves.iter().map(|(_, d)| d.y).fold(0.0, f32::max);
+            let upward = shape.moves.iter().map(|(_, d)| d.y.max(0.0)).sum::<f32>() / much;
+            let corners_up = shape.moves.iter().filter(|(i, _)| across(points[*i as usize]).abs() > between * 0.3).map(|(_, d)| d.y.max(0.0)).sum::<f32>() / much;
+            measured.push(Measured { node: shape.node, morph: shape.morph, at, left, taller, wider, drop, downward, rise, upward, corners_up });
         }
     }
 
@@ -203,10 +213,13 @@ pub fn guess(doc: &GlbDoc, world: &[Mat4], eyes: Option<(usize, usize)>) -> Hash
         // The mouth: what opens it most; then what opens and narrows it,
         // only narrows it, only widens it.
         type Fits = fn(&Measured) -> Option<f32>;
-        let mouths: [(&str, Fits); 4] = [
+        // (A smile before "ih": both widen the mouth, but only a smile
+        // lifts its corners.)
+        let mouths: [(&str, Fits); 5] = [
             ("aa", |m| (m.taller > 1.2 && (0.85..1.2).contains(&m.wider)).then_some(m.taller - 1.0)),
             ("oh", |m| (m.taller > 1.08 && m.wider < 0.93).then_some((m.taller - 1.0) + (1.0 - m.wider))),
             ("ou", |m| (m.wider < 0.9 && m.taller <= 1.2).then_some(1.0 - m.wider)),
+            ("smile", |m| (m.corners_up > 0.3 && m.wider > 1.0 && m.taller < 1.25).then_some(m.corners_up * m.rise)),
             ("ih", |m| (m.wider > 1.06 && m.taller < 1.2).then_some(m.wider - 1.0)),
         ];
         for (name, fits) in mouths {
@@ -220,6 +233,15 @@ pub fn guess(doc: &GlbDoc, world: &[Mat4], eyes: Option<(usize, usize)>) -> Hash
                 taken.push(best.morph);
                 out.entry(name.to_owned()).or_default().push((best.node, best.morph));
             }
+        }
+        // The brows: above the eyes, both sides alike, going up or down.
+        let by_brows = |m: &&&Measured| (0.3..1.3).contains(&height(m)) && (0.3..0.7).contains(&m.left);
+        if let Some(best) = of_mesh.iter().filter(by_brows).filter(|m| m.upward > 0.6 && m.rise > between * 0.04 && !taken.contains(&m.morph)).max_by(|a, b| a.rise.total_cmp(&b.rise)) {
+            taken.push(best.morph);
+            out.entry("browUp".to_owned()).or_default().push((best.node, best.morph));
+        }
+        if let Some(best) = of_mesh.iter().filter(by_brows).filter(|m| m.downward > 0.6 && m.drop > between * 0.04 && !taken.contains(&m.morph)).max_by(|a, b| a.drop.total_cmp(&b.drop)) {
+            out.entry("browDown".to_owned()).or_default().push((best.node, best.morph));
         }
     }
     out

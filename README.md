@@ -45,7 +45,13 @@ Avatars
 - Hair, tails and skirts sway as you move.
 - Unnamed face shapes are worked out from what they move, so characters
   that lost their labels can still blink and talk.
-- Unity packages keep their toon shading when the materials use Arktoon.
+- Unity packages keep their toon shading when the materials use Arktoon,
+  lilToon, Unity-chan Toon Shader or Poiyomi, and the sway they were set
+  up with (Dynamic Bone or PhysBones).
+- Each avatar has its own sway and shading sliders: how much its hair
+  and tail swing, how dark its toon shade is and how hard its edge.
+- Any piece of an avatar can be hidden, and avatars from Unity packages
+  bring the outfit switches from their VRChat menu (hat off, jacket off).
 - A face-shape editor for characters whose shapes have odd names or
   none: try each shape and say which one is the blink, the smile, the "o".
 - Plays animations (.vrma files, or a .glb that has one) on any avatar.
@@ -64,7 +70,9 @@ Finding avatars and props
 -------------------------
 
 - A built-in browser searches Sketchfab, Poly Pizza, Poly Haven, Open
-  Source Avatars and VRoid Hub.
+  Source Avatars, VRoid Hub and the Smithsonian's museum scans.
+- A list of other places (BOOTH, Niconi Solid, Mixamo and more) opens
+  them in your browser; their zips go in as they come.
 - One click downloads and adds what you pick. The maker's credit and
   license are kept next to the file.
 - Filters narrow it to avatars or props, free or paid, and avatars whose
@@ -106,6 +114,10 @@ them on. They might work, half work, or not work. If you try one, please
 - iPhone face tracking through the iFacialMocap app
 - Hotkeys pressed while another program has the keyboard
 - Kick follows, subs and gifted subs (Kick chat commands do work)
+- Toon shading from Poiyomi materials (Arktoon, lilToon and Unity-chan
+  Toon Shader have each been tried on one package)
+- Unity prefab variants, and sway colliders (hair and tails kept out of
+  the body): no avatar with either to try yet
 
 
 Privacy

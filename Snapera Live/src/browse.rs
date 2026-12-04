@@ -109,7 +109,7 @@ impl BrowseSettings {
         match site {
             Site::Sketchfab => Some(&self.sketchfab),
             Site::VroidHub => Some(&self.vroidhub),
-            Site::PolyHaven | Site::PolyPizza | Site::OpenAvatars => None,
+            Site::PolyHaven | Site::PolyPizza | Site::OpenAvatars | Site::Smithsonian => None,
         }
     }
 
@@ -117,7 +117,7 @@ impl BrowseSettings {
         match site {
             Site::Sketchfab => Some(&mut self.sketchfab),
             Site::VroidHub => Some(&mut self.vroidhub),
-            Site::PolyHaven | Site::PolyPizza | Site::OpenAvatars => None,
+            Site::PolyHaven | Site::PolyPizza | Site::OpenAvatars | Site::Smithsonian => None,
         }
     }
 
@@ -463,6 +463,7 @@ impl Browse {
             Site::PolyHaven => s.more.poly_haven = 0,
             Site::PolyPizza => s.more.poly_pizza = 0,
             Site::OpenAvatars => s.more.open_avatars = 0,
+            Site::Smithsonian => s.more.smithsonian = 0,
         }
         s.searching.insert(site);
         (s.search, s.query.clone())
@@ -483,6 +484,7 @@ impl Browse {
                     Site::PolyHaven => s.more.poly_haven += items.len(),
                     Site::PolyPizza => s.more.poly_pizza = next.map_or(0, |n| n.parse().unwrap_or(0)),
                     Site::OpenAvatars => s.more.open_avatars += items.len(),
+                    Site::Smithsonian => s.more.smithsonian = next.as_deref().map_or(0, |n| n.parse().unwrap_or(0)),
                 }
                 if more {
                     s.more_left.insert(site);
@@ -554,6 +556,22 @@ impl Browse {
                 let page: Vec<Item> = found.iter().skip(from).take(api::PAGE).map(|i| (*i).clone()).collect();
                 let next = (from + page.len() < found.len()).then(|| "more".to_owned());
                 Ok((page, next))
+            }
+            Site::Smithsonian => {
+                let answer = read_json(agent.get(&api::smithsonian_search(query, more.smithsonian)).call()).map_err(|e| format!("The Smithsonian {e}"))?;
+                let (mut items, total) = api::smithsonian_items(&answer);
+                // Each object's pictures are named in its own description.
+                // (One that can't be had just has no picture.)
+                for item in &mut items {
+                    if let Some(at) = api::smithsonian_document(item)
+                        && let Ok(document) = read_json(agent.get(&at).call())
+                    {
+                        (item.thumb, item.big) = api::smithsonian_pictures(&document, &at);
+                    }
+                }
+                let asked = answer["rows"].as_array().map_or(0, Vec::len);
+                let next = more.smithsonian + asked;
+                Ok((items, (asked > 0 && next < total).then(|| next.to_string())))
             }
             Site::PolyPizza => {
                 let url = api::poly_pizza_search(query, more.poly_pizza);
@@ -844,6 +862,17 @@ impl Browse {
                 write_file(&dir.join(format!("{main}.credit.txt")), credit.as_bytes())?;
                 Ok(format!("props/Poly Haven/{folder}/{main}"))
             }
+            Site::Smithsonian => {
+                if !item.id.starts_with(api::SMITHSONIAN_API) {
+                    return Err("that isn't one of the Smithsonian's files".into());
+                }
+                let bytes = fetch(&agent, &item.id, None, &mut |n| self.progress(item, n as f32 / 60_000_000.0))?;
+                let base = assets.join("props").join("Smithsonian");
+                std::fs::create_dir_all(&base).map_err(|e| e.to_string())?;
+                let (folder, main) = smithsonian_unzip(&bytes, &base, &stem)?;
+                write_file(&base.join(&folder).join(format!("{main}.credit.txt")), credit.as_bytes())?;
+                Ok(format!("props/Smithsonian/{folder}/{main}"))
+            }
             Site::PolyPizza => {
                 let answer = read_json(agent.get(&format!("{}/model/{}", api::POLY_PIZZA_API, api::url_part(&item.id))).set("X-Auth-Token", POLY_PIZZA_KEY).call())
                     .map_err(|e| format!("Poly Pizza {e}"))?;
@@ -1052,6 +1081,47 @@ fn poly_haven_list() -> String {
         return url.clone();
     }
     api::POLY_HAVEN_LIST.to_owned()
+}
+
+/// Unpacks one of the Smithsonian's glTF zips into a new folder under
+/// `base` named for `stem`: the `.gltf` and the files beside it (its mesh
+/// data and pictures). Returns the folder's and the `.gltf`'s names.
+fn smithsonian_unzip(zip: &[u8], base: &Path, stem: &str) -> Result<(String, String), String> {
+    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(zip)).map_err(|e| format!("the Smithsonian sent something that isn't a zip ({e})"))?;
+    let folder = crate::library::free_name(base, stem);
+    let dir = base.join(&folder);
+    let mut main = None;
+    let mut left: u64 = 2 << 30;
+    for i in 0..archive.len().min(500) {
+        let mut entry = archive.by_index(i).map_err(|e| e.to_string())?;
+        // (Only names that stay inside the folder.)
+        let Some(name) = entry.enclosed_name().map(|n| n.to_string_lossy().replace('\\', "/")) else { continue };
+        if entry.is_dir() {
+            continue;
+        }
+        let mut bytes = Vec::new();
+        std::io::Read::read_to_end(&mut std::io::Read::take(&mut entry, left + 1), &mut bytes).map_err(|e| e.to_string())?;
+        if bytes.len() as u64 > left {
+            let _ = std::fs::remove_dir_all(&dir);
+            return Err("it unpacks to more than 2 GB".into());
+        }
+        left -= bytes.len() as u64;
+        if name.to_lowercase().ends_with(".gltf") && main.is_none() {
+            if String::from_utf8_lossy(&bytes).contains("KHR_draco_mesh_compression") {
+                let _ = std::fs::remove_dir_all(&dir);
+                return Err("this one is packed in a way Snapera can't read (Draco)".into());
+            }
+            main = Some(name.clone());
+        }
+        write_file(&dir.join(&name), &bytes)?;
+    }
+    match main {
+        Some(main) => Ok((folder, main)),
+        None => {
+            let _ = std::fs::remove_dir_all(&dir);
+            Err("the Smithsonian's zip has no .gltf file in it".into())
+        }
+    }
 }
 
 fn credit_text(item: &Item) -> String {
@@ -1423,6 +1493,33 @@ impl Plugin for BrowsePlugin {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// With `SNAPERA_SI_TEST=<words>` and `SNAPERA_SI_OUT=<folder>` set:
+    /// searches the Smithsonian for real and downloads the first found.
+    #[test]
+    fn fetches_from_the_smithsonian_when_asked() {
+        let (Ok(words), Ok(out)) = (std::env::var("SNAPERA_SI_TEST"), std::env::var("SNAPERA_SI_OUT")) else { return };
+        let agent = agent();
+        let query = Query { text: words, ..Query::default() };
+        let url = api::smithsonian_search(&query, 0);
+        println!("asking {url}");
+        let answer = read_json(agent.get(&url).call()).unwrap();
+        let (items, total) = api::smithsonian_items(&answer);
+        println!("{} of {total} found", items.len());
+        for item in &items {
+            let at = api::smithsonian_document(item).unwrap();
+            let pictures = read_json(agent.get(&at).call()).map(|d| api::smithsonian_pictures(&d, &at));
+            println!("  {} | {} | {:?}", item.name, item.id, pictures);
+        }
+        let first = items.first().expect("something found");
+        let bytes = fetch(&agent, &first.id, None, &mut |_| {}).unwrap();
+        println!("zip: {} bytes", bytes.len());
+        let (folder, main) = smithsonian_unzip(&bytes, Path::new(&out), "si_test").unwrap();
+        let gltf: Value = serde_json::from_slice(&std::fs::read(Path::new(&out).join(&folder).join(&main)).unwrap()).unwrap();
+        let size = crate::library::model_size(&Path::new(&out).join(&folder).join(&main));
+        println!("size as made: {size:?}, shown at {:?}", size.and_then(crate::library::sensible_scale));
+        println!("unpacked {folder}/{main}: meshes {}, images {:?}, buffers {:?}, required {:?}", gltf["meshes"].as_array().map_or(0, Vec::len), gltf["images"], gltf["buffers"], gltf["extensionsRequired"]);
+    }
 
     #[test]
     fn reads_what_the_browser_brings_back() {

@@ -38,6 +38,8 @@ mod icon;
 /// Avatar files, shared with the other app.
 pub(crate) use snapera_shared::edits;
 mod vrm1_support;
+mod parts;
+mod translate;
 mod faceanchor;
 mod fsr_sdk;
 mod grip;
@@ -213,7 +215,7 @@ fn main() {
             devshot::DevShotPlugin,
             icon::IconPlugin,
         ))
-        .add_plugins((upscale::UpscalePlugin, fsr_sdk::FsrSdkPlugin, dlss::DlssSetupPlugin))
+        .add_plugins((upscale::UpscalePlugin, fsr_sdk::FsrSdkPlugin, dlss::DlssSetupPlugin, parts::PartsPlugin))
         .add_plugins((kick::KickPlugin, remote::RemotePlugin, animation::AnimationPlugin, steamvr::SteamVrPlugin))
         .add_plugins((triggers::TriggersPlugin, shortcuts::ShortcutsPlugin, backdrop::BackdropPlugin, twitch::TwitchPlugin, youtube::YouTubePlugin, obs_plugin::ObsPluginPlugin, advice::AdvicePlugin, alpha::AlphaPlugin, spout_direct::SpoutDirectPlugin, grip::GripPlugin, magnet::MagnetPlugin, collide::CollidePlugin, realmouse::RealMousePlugin, calibrate::CalibrationPlugin, browse::BrowsePlugin))
         .run();

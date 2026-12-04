@@ -208,7 +208,13 @@ pub fn face_shapes_card(ui: &mut Ui, l: &Look, settings: &mut Settings, state: &
             }
             let all_parts = editor.part.is_none() && shapes.iter().any(|s| s.node != shapes[0].node);
             let mut chosen: Option<(String, usize, Option<FaceRole>)> = None;
-            egui::ScrollArea::vertical().id_salt("face_shapes").max_height(l.text_size * 26.0).auto_shrink([false, true]).show(ui, |ui| {
+            // The list's height: ten rows to start with, never under five,
+            // and as tall as it's dragged to by the bar below it (kept for
+            // as long as the app runs).
+            let row = ui.spacing().interact_size.y + ui.spacing().item_spacing.y;
+            let height_id = egui::Id::new("face_shapes_height");
+            let mut height: f32 = ui.data(|d| d.get_temp(height_id)).unwrap_or(row * 10.0).max(row * 5.0);
+            egui::ScrollArea::vertical().id_salt("face_shapes").max_height(height).min_scrolled_height(height).auto_shrink([false, true]).show(ui, |ui| {
                 for shape in list {
                     ui.horizontal(|ui| {
                         // Its slider: held where it's left, on the avatar.
@@ -256,6 +262,14 @@ pub fn face_shapes_card(ui: &mut Ui, l: &Look, settings: &mut Settings, state: &
                     });
                 }
             });
+            let (bar, grip) = ui.allocate_exact_size(egui::Vec2::new(ui.available_width(), 10.0), egui::Sense::drag());
+            let grip = grip.on_hover_cursor(egui::CursorIcon::ResizeVertical).on_hover_text("Drag to make the list taller or shorter");
+            let color = if grip.hovered() || grip.dragged() { l.accent } else { l.text_faint };
+            ui.painter().line_segment([bar.center() - egui::Vec2::new(18.0, 0.0), bar.center() + egui::Vec2::new(18.0, 0.0)], egui::Stroke::new(2.0_f32, color));
+            if grip.dragged() {
+                height = (height + grip.drag_delta().y).clamp(row * 5.0, row * 60.0);
+                ui.data_mut(|d| d.insert_temp(height_id, height));
+            }
             if let Some((node, morph, role)) = chosen {
                 let list = settings.face_maps.entry(file.clone()).or_default();
                 list.retain(|c| !(c.node == node && c.morph == morph));

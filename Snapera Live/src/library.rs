@@ -455,12 +455,65 @@ pub fn new_prop(settings: &crate::settings::Settings, file: &str) -> PropSetting
     let name = Path::new(file)
         .file_stem()
         .map_or_else(|| "Prop".to_owned(), |s| s.to_string_lossy().into_owned());
-    PropSettings {
+    let mut prop = PropSettings {
         id: settings.next_prop_id(),
         name,
         file: file.to_owned(),
         ..PropSettings::default()
+    };
+    // One made in other units (a museum scan in millimeters, a toy in
+    // kilometers) comes in at a size that can be seen and handled.
+    if let Some(size) = model_size(&assets_dir().join(file))
+        && let Some(scale) = sensible_scale(size)
+    {
+        info!("{file} is {size:.3} m across as made: shown at {scale:.4} of that");
+        prop.scale = scale;
     }
+    prop
+}
+
+/// The scale a new prop this big (its longest side, in meters as made)
+/// is given, if it's too big or too small to be meant: over 4 m comes in
+/// a meter long, under 2 cm comes in 20 cm long.
+pub(crate) fn sensible_scale(size: f32) -> Option<f32> {
+    if !size.is_finite() || size <= 0.0 {
+        None
+    } else if size > 4.0 {
+        Some(1.0 / size)
+    } else if size < 0.02 {
+        Some(0.2 / size)
+    } else {
+        None
+    }
+}
+
+/// How big a model is as made: the longest side of the box around its
+/// meshes, where they sit in the file. A `.glb`, `.vrm` or `.gltf`.
+pub(crate) fn model_size(path: &Path) -> Option<f32> {
+    let json: serde_json::Value = if has_ext(path, &["gltf"]) {
+        serde_json::from_slice(&std::fs::read(path).ok()?).ok()?
+    } else {
+        snapera_shared::edits::GlbDoc::parse(&std::fs::read(path).ok()?).ok()?.json
+    };
+    let world = crate::glb_avatar::world_matrices(&json);
+    let (mut low, mut high) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
+    for (node, matrix) in json["nodes"].as_array()?.iter().zip(&world) {
+        let Some(mesh) = node["mesh"].as_u64() else { continue };
+        for primitive in json["meshes"][mesh as usize]["primitives"].as_array().into_iter().flatten() {
+            let Some(accessor) = primitive["attributes"]["POSITION"].as_u64() else { continue };
+            let corner = |which: &str| -> Option<Vec3> {
+                let v = json["accessors"][accessor as usize][which].as_array()?;
+                Some(Vec3::new(v.first()?.as_f64()? as f32, v.get(1)?.as_f64()? as f32, v.get(2)?.as_f64()? as f32))
+            };
+            let (Some(least), Some(most)) = (corner("min"), corner("max")) else { continue };
+            for i in 0..8 {
+                let at = matrix.transform_point3(Vec3::new(if i & 1 == 0 { least.x } else { most.x }, if i & 2 == 0 { least.y } else { most.y }, if i & 4 == 0 { least.z } else { most.z }));
+                low = low.min(at);
+                high = high.max(at);
+            }
+        }
+    }
+    (low.x <= high.x).then(|| (high - low).max_element())
 }
 
 fn finish_dialogs(
@@ -468,21 +521,56 @@ fn finish_dialogs(
     mut library: ResMut<Library>,
     mut settings: ResMut<AppSettings>,
 ) {
-    let picked: Vec<(Kind, PathBuf)> = {
-        let mut guard = dialogs.picked.lock().unwrap_or_else(|p| p.into_inner());
-        if guard.is_empty() {
-            return;
+    // (For pictures in tests: `SNAPERA_TEST_ADD=<file>` adds that file as
+    // an avatar when the app starts, as if it were picked.)
+    static HOOKED: std::sync::Once = std::sync::Once::new();
+    HOOKED.call_once(|| {
+        if let Ok(file) = std::env::var("SNAPERA_TEST_ADD") {
+            dialogs.picked.lock().unwrap_or_else(|p| p.into_inner()).push((Kind::Avatar, PathBuf::from(file)));
         }
-        guard.drain(..).collect()
+    });
+    // (Each: what it's added as, its file, the folder to take away after,
+    // and the version chosen of a model with several in its package.)
+    let mut picked: Vec<(Kind, PathBuf, Option<Arc<Tidy>>, Option<PathBuf>)> = {
+        let mut guard = dialogs.picked.lock().unwrap_or_else(|p| p.into_inner());
+        guard.drain(..).map(|(kind, path)| (kind, path, None, None)).collect()
     };
+    // The characters chosen from a zip that had several.
+    if let Some(chosen) = CHOSEN.lock().unwrap_or_else(|p| p.into_inner()).take()
+        && let Some(choosing) = CHOOSING.lock().unwrap_or_else(|p| p.into_inner()).take()
+    {
+        // (The folder goes when the last of them is added, or at once
+        // when none was chosen.)
+        let tidy = Arc::new(Tidy(Some(choosing.folder)));
+        picked.extend(chosen.into_iter().filter_map(|i| choosing.models.get(i)).map(|(model, version)| (Kind::Avatar, model.clone(), Some(tidy.clone()), version.as_ref().map(|(_, prefab)| prefab.clone()))));
+    }
+    if picked.is_empty() {
+        return;
+    }
     let mut notice = None;
-    for (kind, path) in picked {
+    for (kind, path, tidy, version) in picked {
+        if has_ext(&path, &["fbx"]) {
+            crate::unity_package::choose_prefab(&path, version.as_deref());
+        }
         // A zip as it was downloaded: unpacked to a folder of its own (taken
         // away again below), and the model inside is what's added.
         let mut unpacked = None;
         let path = if has_ext(&path, &["zip", "unitypackage"]) {
-            match unpack(&path) {
-                Ok((folder, model)) => {
+            match unpack_all(&path) {
+                Ok((folder, models)) if kind == Kind::Avatar && choices(models.clone()).len() > 1 => {
+                    // Several characters, or versions of one: the panel
+                    // asks which.
+                    let models = choices(models);
+                    info!("Unpacked {}: {} to choose between, asking which", path.display(), models.len());
+                    let from = path.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+                    let earlier = CHOOSING.lock().unwrap_or_else(|p| p.into_inner()).replace(Choosing { from, folder, models });
+                    if let Some(earlier) = earlier {
+                        let _ = std::fs::remove_dir_all(earlier.folder);
+                    }
+                    continue;
+                }
+                Ok((folder, mut models)) => {
+                    let model = models.remove(0);
                     info!("Unpacked {}: adding {}", path.display(), model.display());
                     unpacked = Some(folder);
                     model
@@ -496,7 +584,7 @@ fn finish_dialogs(
         } else {
             path
         };
-        let _tidy = Tidy(unpacked);
+        let _tidy = (Tidy(unpacked), tidy);
         if kind == Kind::Avatar && has_ext(&path, &["glb", "gltf", "fbx", "pmx"]) {
             match import_character(&path) {
                 Ok((file, made)) => {
@@ -536,6 +624,65 @@ fn finish_dialogs(
     library.notice = notice;
 }
 
+/// A zip with several characters in it, unpacked and waiting for the
+/// panel to ask which is wanted.
+struct Choosing {
+    /// The zip's name.
+    from: String,
+    folder: PathBuf,
+    /// Each: the model's file, and for a model with several versions in
+    /// its Unity package, the version's prefab and name.
+    models: Vec<(PathBuf, Option<(String, PathBuf)>)>,
+}
+
+/// The things to choose between in an unpacked zip: its models, and for
+/// a model with several versions in its Unity package, each version.
+fn choices(models: Vec<PathBuf>) -> Vec<(PathBuf, Option<(String, PathBuf)>)> {
+    let mut out = Vec::new();
+    for model in models {
+        let versions = if has_ext(&model, &["fbx"]) { crate::unity_package::prefab_choices(&model) } else { Vec::new() };
+        if versions.is_empty() {
+            out.push((model, None));
+        } else {
+            out.extend(versions.into_iter().map(|v| (model.clone(), Some(v))));
+        }
+    }
+    out
+}
+
+static CHOOSING: Mutex<Option<Choosing>> = Mutex::new(None);
+/// Which of them were chosen (none: the zip is dropped).
+static CHOSEN: Mutex<Option<Vec<usize>>> = Mutex::new(None);
+
+/// The characters to choose between, if a zip with several is waiting:
+/// the zip's name, and for each a name to show and its size in bytes.
+pub fn choosing() -> Option<(String, Vec<(String, u64)>)> {
+    let guard = CHOOSING.lock().unwrap_or_else(|p| p.into_inner());
+    let choosing = guard.as_ref()?;
+    // (Two with the same name are told apart by their folders.)
+    let stem = |m: &(PathBuf, Option<(String, PathBuf)>)| match m {
+        (_, Some((version, _))) => version.clone(),
+        (model, None) => model.file_stem().map_or_else(String::new, |s| s.to_string_lossy().into_owned()),
+    };
+    let names = choosing
+        .models
+        .iter()
+        .map(|m| {
+            let name = stem(m);
+            let twice = choosing.models.iter().filter(|o| stem(o) == name).count() > 1;
+            let folder = m.0.parent().and_then(Path::file_name).map(|f| f.to_string_lossy().into_owned()).filter(|_| twice);
+            (folder.map_or_else(|| name.clone(), |f| format!("{name} (in {f})")), std::fs::metadata(&m.0).map_or(0, |d| d.len()))
+        })
+        .collect();
+    Some((choosing.from.clone(), names))
+}
+
+/// Adds these of the characters waiting to be chosen (by their places in
+/// `choosing`'s list); none drops the zip.
+pub fn choose(which: Vec<usize>) {
+    *CHOSEN.lock().unwrap_or_else(|p| p.into_inner()) = Some(which);
+}
+
 /// Takes an unpacked zip's folder away again when the adding is done.
 struct Tidy(Option<PathBuf>);
 
@@ -554,9 +701,19 @@ const ZIP_MOST_FILES: usize = 5000;
 /// Unpacks a downloaded zip into a new folder among the temporary files and
 /// finds the model in it: a .vrm before a .glb before a .gltf before a
 /// .fbx, the biggest of its kind. Sites wrap things differently (Sketchfab
-/// puts the original in a zip inside the zip), so a zip inside is unpacked
-/// too. Returns the folder (to take away afterwards) and the model's file.
+/// puts the original in a zip inside the zip, avatar shops a Unity package),
+/// so a zip or a Unity package inside is unpacked too. Returns the folder (to take away afterwards) and the model's file.
+#[cfg(test)]
 pub(crate) fn unpack(zip: &Path) -> Result<(PathBuf, PathBuf), String> {
+    unpack_all(zip).map(|(folder, mut models)| (folder, models.remove(0)))
+}
+
+/// The same, with every model in it that could be the one meant, the
+/// likeliest first: a zip can hold several characters, or one in several
+/// versions. Models of the best kind found, the biggest first; cut-down
+/// versions (for phones, fallbacks) and ones much smaller than the
+/// biggest (parts, animations) only when there's nothing else.
+pub(crate) fn unpack_all(zip: &Path) -> Result<(PathBuf, Vec<PathBuf>), String> {
     static COUNT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     let n = COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let folder = std::env::temp_dir().join(format!("snapera-unzip-{}-{n}", std::process::id()));
@@ -574,20 +731,42 @@ pub(crate) fn unpack(zip: &Path) -> Result<(PathBuf, PathBuf), String> {
             let beside = inner.with_extension("");
             unpack_into(&inner, &beside, &mut left)?;
         }
+        // Unity packages inside, when there's no avatar ready-made beside
+        // them (shops zip the package with a readme; some add the shader's
+        // installer, which has no model in it and is passed over).
+        let files = files_under(&into);
+        if !files.iter().any(|f| has_ext(f, &["vrm"])) {
+            for inner in files.iter().filter(|f| has_ext(f, &["unitypackage"])) {
+                let _ = crate::unity_package::unpack_into(inner, &inner.with_extension(""), &mut left);
+            }
+        }
         let files = files_under(&into);
         for kind in ["vrm", "glb", "gltf", "fbx", "pmx"] {
-            let best = files.iter().filter(|f| has_ext(f, &[kind])).max_by_key(|f| std::fs::metadata(f).map_or(0, |m| m.len()));
-            if let Some(best) = best {
-                return Ok(best.clone());
+            let size = |f: &PathBuf| std::fs::metadata(f).map_or(0, |m| m.len());
+            let mut found: Vec<PathBuf> = files.iter().filter(|f| has_ext(f, &[kind])).cloned().collect();
+            if found.is_empty() {
+                continue;
             }
+            found.sort_by_key(|f| std::cmp::Reverse(size(f)));
+            let lesser = |f: &PathBuf| {
+                let inside = f.strip_prefix(&into).unwrap_or(f).to_string_lossy().to_lowercase();
+                crate::unity_package::LESSER.iter().any(|w| inside.contains(w))
+            };
+            if found.iter().any(|f| !lesser(f)) {
+                found.retain(|f| !lesser(f));
+            }
+            let biggest = size(&found[0]);
+            found.retain(|f| size(f) >= biggest / 4);
+            found.truncate(12);
+            return Ok(found);
         }
         if files.iter().any(|f| has_ext(f, &["rar", "7z"])) {
             return Err("the model inside is in a .rar or .7z archive, which Snapera can't open: unpack that one yourself and add the model file".to_owned());
         }
-        Err("there's no model in it Snapera can use (.vrm, .glb, .gltf, .fbx or .pmx)".to_owned())
+        Err("there's no model in it Snapera can use (.vrm, .glb, .gltf, .fbx, .pmx, or a Unity package with one of those)".to_owned())
     })();
     match result {
-        Ok(model) => Ok((folder, model)),
+        Ok(models) => Ok((folder, models)),
         Err(why) => {
             let _ = std::fs::remove_dir_all(&folder);
             Err(why)
@@ -665,6 +844,22 @@ pub fn import_character(source: &Path) -> Result<(String, crate::glb_avatar::Mad
         if toon > 0 {
             info!("{toon} materials given the toon shading they had in Unity");
         }
+        // (What its prefab says of how it's shown: parts off, its
+        // menu's switches, its eyes. Before the shapes are renamed.)
+        let (off, switches) = crate::unity_package::extras(&mut glb, source);
+        if off + switches > 0 {
+            info!("{off} parts off as it comes, {switches} switches from its menu");
+        }
+        // (With its face shapes named as its own settings say.)
+        let named = crate::unity_package::face_shapes(&mut glb, source);
+        if named > 0 {
+            info!("{named} face shapes named from the package's own settings");
+        }
+        // (And with the sway it was set up with there.)
+        let springs = crate::unity_package::sway_bones(&mut glb, source);
+        if springs > 0 {
+            info!("{springs} springs made from the package's own sway settings");
+        }
         glb
     } else if has_ext(source, &["pmx"]) {
         crate::pmx_model::pmx_to_glb(source)?
@@ -674,6 +869,8 @@ pub fn import_character(source: &Path) -> Result<(String, crate::glb_avatar::Mad
     // (Sketchfab's are all called "scene.gltf": the folder has the name.)
     let named = if gltf && source.file_stem().is_some_and(|s| s.eq_ignore_ascii_case("scene")) { source.parent().unwrap_or(source) } else { source };
     let stem = named.file_stem().map_or_else(|| "Character".to_owned(), |s| s.to_string_lossy().into_owned());
+    // (One of several versions in a Unity package: named for the one chosen.)
+    let stem = if fbx { crate::unity_package::chosen_name(source).unwrap_or(stem) } else { stem };
     // A .glb that's really something else: say what, not just "not glTF".
     if !gltf && !fbx && bytes.starts_with(b"PK") {
         return Err("it's a zip archive: unpack it first, then add the .glb or .gltf file inside".into());
@@ -825,6 +1022,20 @@ mod scene_tests {
             pose: Some(PoseSettings { lean: 7.0, ..PoseSettings::default() }),
             look: Some(crate::settings::SceneLook { camera_yaw: 20.0, background_image: "backgrounds/room.png".into(), ..Default::default() }),
         }
+    }
+
+    #[test]
+    fn a_new_prop_made_too_big_or_small_comes_in_at_a_sensible_size() {
+        assert_eq!(sensible_scale(1.2), None);
+        assert_eq!(sensible_scale(1000.0), Some(0.001));
+        assert_eq!(sensible_scale(0.002), Some(100.0));
+        // (A model's size: its mesh's box, where its node puts it.)
+        let dir = std::env::temp_dir().join(format!("snapera-size-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("box.gltf");
+        std::fs::write(&file, r#"{"nodes":[{"mesh":0,"scale":[2,2,2]}],"meshes":[{"primitives":[{"attributes":{"POSITION":0}}]}],"accessors":[{"min":[0,0,0],"max":[1,3,1]}]}"#).unwrap();
+        assert_eq!(model_size(&file), Some(6.0));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

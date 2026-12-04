@@ -279,10 +279,12 @@ fn rotation_in_root(
 /// Developer check: a face held a given way without a camera, as in
 /// `SNAPERA_TEST_FACE="brow=1,smile=1,gaze_x=-1,yaw=0.3"` (anything left
 /// out is at rest), to see what an avatar does with it.
+static SWING: std::sync::Mutex<f32> = std::sync::Mutex::new(0.0);
+
 fn test_face() -> Option<FacePose> {
     use std::sync::OnceLock;
     static FACE: OnceLock<Option<FacePose>> = OnceLock::new();
-    *FACE.get_or_init(|| {
+    (*FACE.get_or_init(|| {
         let text = std::env::var("SNAPERA_TEST_FACE").ok()?;
         let mut face = FacePose::default();
         for part in text.split(',') {
@@ -301,10 +303,22 @@ fn test_face() -> Option<FacePose> {
                 "gaze_y" => face.gaze_y = value,
                 "shift" => face.body_shift = value,
                 "near" => face.body_near = value,
+                // (Swings the head's turns to and fro, once in this many
+                // seconds: to see what sways.)
+                "swing" => *SWING.lock().unwrap_or_else(|p| p.into_inner()) = value,
                 _ => return None,
             }
         }
         Some(face)
+    }))
+    .map(|mut face| {
+        let every = *SWING.lock().unwrap_or_else(|p| p.into_inner());
+        if every > 0.0 {
+            static START: OnceLock<std::time::Instant> = OnceLock::new();
+            let turn = (START.get_or_init(std::time::Instant::now).elapsed().as_secs_f32() / every * std::f32::consts::TAU).sin();
+            (face.yaw, face.pitch, face.roll) = (face.yaw * turn, face.pitch * turn, face.roll * turn);
+        }
+        face
     })
 }
 

@@ -76,6 +76,16 @@ pub struct AvatarState {
     /// for avatars kept before 1.8: all the way.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub head_reach: Option<f32>,
+    /// How much it sways (see `AvatarSettings::sway`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sway: Option<f32>,
+    /// Its toon shading (see `AvatarSettings::shade`): strength, edge.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub shade: Option<[f32; 2]>,
+    /// Its switches and parts as the user has them (see
+    /// `AvatarSettings::toggles`, `parts`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parts: Option<(BTreeMap<String, bool>, BTreeMap<String, bool>)>,
     pub pose: PoseSettings,
     /// Its face cutouts (where they sit on this avatar, how big…); `None`
     /// for avatars kept before 0.45, which take the current ones.
@@ -87,6 +97,10 @@ pub struct AvatarState {
     /// Its triggers (1.8 on).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub triggers: Option<Vec<crate::triggers::Trigger>>,
+    /// Its camera, lights and background (1.9.4 on); none for avatars
+    /// kept before, which take the current ones.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub look: Option<SceneLook>,
 }
 
 /// The tracking settings that belong to an avatar: how far its head turns,
@@ -696,6 +710,22 @@ pub struct AvatarSettings {
     /// it), for avatars whose head sits inside something: a helmet, a
     /// hood, a high collar.
     pub head_reach: f32,
+    /// How much its hair, tails and cloth swing (1: as the avatar was
+    /// made; 0: held still; 2: loose).
+    pub sway: f32,
+    /// How strong its toon shading is: 0 lit flat, 1 as made, 2 deep.
+    pub shade: f32,
+    /// How hard the edge of that shade is: 0 a soft fade, 1 as made, 2 a
+    /// hard line.
+    pub shade_edge: f32,
+    /// Its menu's switches the user has turned (by name: on or off; one
+    /// not here is as it starts). See `parts`.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub toggles: BTreeMap<String, bool>,
+    /// Its parts the user has shown or hidden (by the mesh's name; one
+    /// not here is as the avatar came, or as its switches leave it).
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub parts: BTreeMap<String, bool>,
     /// Placement can't be changed (sliders greyed out, no dragging).
     pub locked: bool,
 }
@@ -753,6 +783,11 @@ impl Default for AvatarSettings {
             yaw: 0.0,
             flipped: false,
             head_reach: 1.0,
+            sway: 1.0,
+            shade: 1.0,
+            shade_edge: 1.0,
+            toggles: BTreeMap::new(),
+            parts: BTreeMap::new(),
             locked: false,
         }
     }
@@ -1104,20 +1139,33 @@ impl Settings {
             return;
         }
         let next = self.avatar_states.remove(&new).unwrap_or_default();
+        let look = SceneLook::of_settings(self);
         let previous = AvatarState {
             scene: std::mem::replace(&mut self.scene, next.scene),
             props: std::mem::replace(&mut self.props, next.props),
             placement: self.avatar.placement(),
             flipped: self.avatar.flipped,
             head_reach: Some(self.avatar.head_reach),
+            sway: Some(self.avatar.sway),
+            shade: Some([self.avatar.shade, self.avatar.shade_edge]),
+            parts: Some((std::mem::take(&mut self.avatar.toggles), std::mem::take(&mut self.avatar.parts))),
             pose: std::mem::replace(&mut self.pose, next.pose),
             cutouts: Some(self.cutouts),
             tracking: Some(AvatarTracking::of(&self.tracking)),
             triggers: Some(self.triggers.clone()),
+            look: Some(look),
         };
+        // Its own camera, lights and background; one never used starts
+        // from the current ones.
+        if let Some(look) = &next.look {
+            look.apply_to(self);
+        }
         self.avatar.place(next.placement);
         self.avatar.flipped = next.flipped;
         self.avatar.head_reach = next.head_reach.unwrap_or(1.0);
+        self.avatar.sway = next.sway.unwrap_or(1.0);
+        [self.avatar.shade, self.avatar.shade_edge] = next.shade.unwrap_or([1.0, 1.0]);
+        (self.avatar.toggles, self.avatar.parts) = next.parts.unwrap_or_default();
         // Its own cutouts and tracking; one never used (or kept before
         // these were per avatar) starts from the current ones.
         if let Some(cutouts) = next.cutouts {
@@ -1470,6 +1518,20 @@ impl OutputSettings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn each_avatar_keeps_its_own_camera() {
+        let mut s = Settings::default();
+        s.output.camera_yaw = 30.0;
+        s.swap_avatar_state("avatars/a.vrm", "avatars/b.vrm");
+        // (One never used starts from the current camera.)
+        assert_eq!(s.output.camera_yaw, 30.0);
+        s.output.camera_yaw = -12.0;
+        s.swap_avatar_state("avatars/b.vrm", "avatars/a.vrm");
+        assert_eq!(s.output.camera_yaw, 30.0);
+        s.swap_avatar_state("avatars/a.vrm", "avatars/b.vrm");
+        assert_eq!(s.output.camera_yaw, -12.0);
+    }
 
     #[test]
     fn props_are_told_apart_by_name() {

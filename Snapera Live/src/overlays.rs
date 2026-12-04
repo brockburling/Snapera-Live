@@ -21,6 +21,29 @@ pub fn keep_out() {
         // SAFETY: called before any other thread exists.
         unsafe { std::env::set_var("VK_LOADER_LAYERS_DISABLE", "~implicit~") };
     }
+    // The loader on a test computer (December 2026) took no notice of
+    // that and put Overwolf's and OBS's layers in all the same, whether or
+    // not those programs were running. So each is also switched off by the
+    // name its own file gives for that, which every loader honors.
+    for name in [
+        "DISABLE_VULKAN_OBS_CAPTURE",
+        "DISABLE_VULKAN_OW_OVERLAY_LAYER_V2",
+        "DISABLE_VULKAN_OW_OBS_CAPTURE_V2",
+        "DISABLE_VULKAN_OW_OVERLAY_LAYER",
+        "DISABLE_VULKAN_OW_OBS_CAPTURE",
+        "DISABLE_RTSS_LAYER",
+    ] {
+        if std::env::var_os(name).is_none() {
+            // SAFETY: called before any other thread exists.
+            unsafe { std::env::set_var(name, "1") };
+        }
+    }
+    // Developer check: `SNAPERA_VULKAN_DEBUG=1` has the Vulkan loader say
+    // (in the terminal) which layers it finds and what it does with them.
+    if std::env::var_os("SNAPERA_VULKAN_DEBUG").is_some() {
+        // SAFETY: called before any other thread exists.
+        unsafe { std::env::set_var("VK_LOADER_DEBUG", "layer") };
+    }
     #[cfg(windows)]
     block_extension_points();
 }

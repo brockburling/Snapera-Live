@@ -619,6 +619,45 @@ pub(super) const ACCENTS: [([u8; 3], &str); 7] = [
 ];
 
 /// Draws the whole panel for one frame.
+/// A zip that was added had several characters in it: asks which.
+fn choose_character(ctx: &Context, l: &Look) {
+    let Some((from, models)) = crate::library::choosing() else { return };
+    let mut chosen: Option<Vec<usize>> = None;
+    let modal = egui::Modal::new(egui::Id::new("choose_character_modal")).show(ctx, |ui| {
+        ui.set_width(l.text_size * 26.0);
+        ui.label(RichText::new("Which character?").color(l.text).strong());
+        ui.add_space(6.0);
+        ui.add(egui::Label::new(RichText::new(format!("{from} has {} characters or versions in it. Pick the one to add, or add them all.", models.len())).color(l.text_dim)).wrap());
+        ui.add_space(8.0);
+        egui::ScrollArea::vertical().max_height(l.text_size * 22.0).show(ui, |ui| {
+            for (i, (name, bytes)) in models.iter().enumerate() {
+                ui.horizontal(|ui| {
+                    if primary_button(ui, l, "Add").clicked() {
+                        chosen = Some(vec![i]);
+                    }
+                    ui.label(RichText::new(name).color(l.text));
+                    ui.label(RichText::new(format!("{:.1} MB", *bytes as f64 / 1_048_576.0)).color(l.text_faint).small());
+                });
+            }
+        });
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            if button(ui, l, "Add all").clicked() {
+                chosen = Some((0..models.len()).collect());
+            }
+            if button(ui, l, "Cancel").clicked() {
+                chosen = Some(Vec::new());
+            }
+        });
+    });
+    if chosen.is_none() && modal.should_close() {
+        chosen = Some(Vec::new());
+    }
+    if let Some(chosen) = chosen {
+        crate::library::choose(chosen);
+    }
+}
+
 pub fn draw(
     ctx: &Context,
     settings: &mut Settings,
@@ -635,6 +674,7 @@ pub fn draw(
         return actions;
     }
     theme::paint_backdrop(ctx, &settings.theme);
+    choose_character(ctx, &l);
     if super::wizard::show(ctx, &l, settings, state, info, &mut actions) {
         return actions;
     }
@@ -2211,6 +2251,7 @@ fn triggers_section(
     {
         ui.add_space(10.0);
         let mut remove = false;
+        let mut copy = false;
         // The other triggers' keys, to say when one is taken.
         let used: Vec<(String, String)> = settings
             .triggers
@@ -2227,10 +2268,23 @@ fn triggers_section(
             ui,
             l,
             "Selected trigger",
-            |ui| remove = button(ui, l, "Delete").clicked(),
+            |ui| {
+                copy = button(ui, l, "Copy").on_hover_text("Makes another trigger just like this one, to change from there").clicked();
+                remove = button(ui, l, "Delete").clicked();
+            },
             |ui| trigger_editor(ui, l, trigger, &props, info, platform, &used),
         );
-        if remove {
+        if copy {
+            // Right under the one it's a copy of, and picked, ready to
+            // change. (Everything is the same, its key or command too:
+            // both go until one is changed.)
+            let id = settings.triggers.iter().map(|t| t.id).max().unwrap_or(0) + 1;
+            let mut twin = settings.triggers[index].clone();
+            twin.id = id;
+            twin.name = format!("{} copy", twin.name);
+            settings.triggers.insert(index + 1, twin);
+            state.selected_trigger = Some(id);
+        } else if remove {
             settings.triggers.remove(index);
             state.selected_trigger = None;
         }
@@ -4023,7 +4077,8 @@ fn prop_library_card(
 const AVATAR_FORMATS: &str = "VRM (.vrm), version 0.x or 1.0, or a character Snapera makes into one: rigged .glb, .fbx or .gltf with its files, an MMD model (.pmx), a Unity package (.unitypackage), or the .zip any of them came in";
 const AVATAR_NOTE: &str = "VRoid Studio, VRoid Hub, Open Source Avatars and most VTuber avatar shops (BOOTH, Gumroad) offer VRM. \
 A rigged .glb or .fbx character (Mixamo, Sketchfab, games) is made into a VRM when added: its bones and face shapes are found by their names. \
-Other formats (PMX, Blender files, Unity packages) need converting first, for example with Blender or UniVRM.";
+MMD models (.pmx) and Unity packages are made into one too; a package's Arktoon, lilToon or Poiyomi materials keep their toon shading. \
+Blender files need exporting first (as .glb or .fbx).";
 
 fn formats_note(ui: &mut Ui, l: &Look, formats: &str, note: &str) {
     ui.horizontal_wrapped(|ui| {
@@ -4250,6 +4305,24 @@ fn avatar_section(
                 .color(l.text_faint)
                 .small(),
         );
+        let mut sway = avatar.sway * 100.0;
+        if slider_row(ui, l, "Sway", &mut sway, 0.0..=200.0, "%", 0).changed() {
+            avatar.sway = sway / 100.0;
+        }
+        ui.label(RichText::new("How much its hair, tails and cloth swing as you move, on avatars that have such parts. 0 holds them still; 100 is as the avatar was made.").color(l.text_faint).small());
+        let mut shade = avatar.shade * 100.0;
+        if slider_row(ui, l, "Shading", &mut shade, 0.0..=200.0, "%", 0).changed() {
+            avatar.shade = shade / 100.0;
+        }
+        let mut edge = avatar.shade_edge * 100.0;
+        if slider_row(ui, l, "Shade edge", &mut edge, 0.0..=200.0, "%", 0).changed() {
+            avatar.shade_edge = edge / 100.0;
+        }
+        ui.label(
+            RichText::new("Its toon shading: how dark the shaded side is (0 is lit flat), and how hard the line between light and shade is (0 a soft fade, 200 a cartoon line). 100 is as the avatar was made. For avatars with toon materials (VRM, and characters made into one with theirs kept); where the shade falls follows the scene's light.")
+                .color(l.text_faint)
+                .small(),
+        );
         ui.label(
             RichText::new(
                 "Where the avatar stands (position, size, turn) is part of the scene now: see Scene. \
@@ -4259,6 +4332,68 @@ fn avatar_section(
             .small(),
         );
     });
+    parts_card(ui, l, avatar);
+}
+
+/// The avatar's parts and its own menu's switches (see `parts`).
+fn parts_card(ui: &mut Ui, l: &Look, avatar: &mut AvatarSettings) {
+    let parts = crate::parts::current();
+    if parts.file != avatar.file || (parts.parts.len() < 2 && parts.toggles.is_empty()) {
+        return;
+    }
+    ui.add_space(10.0);
+    let mut reset = false;
+    let touched = !avatar.toggles.is_empty() || !avatar.parts.is_empty();
+    card(
+        ui,
+        l,
+        "Parts",
+        |ui| {
+            if touched {
+                reset = button(ui, l, "As it came").on_hover_text("Every switch and part back to how the avatar came").clicked();
+            }
+        },
+        |ui| {
+            if !parts.toggles.is_empty() {
+                ui.label(RichText::new("Its own switches, from the avatar's VRChat menu:").color(l.text_faint).small());
+                let mut group = "";
+                for toggle_of in &parts.toggles {
+                    if toggle_of.group != group {
+                        group = &toggle_of.group;
+                        if !group.is_empty() {
+                            let shown = group.split(" / ").map(crate::translate::shown).collect::<Vec<_>>().join(" / ");
+                            ui.label(RichText::new(shown).color(l.text_dim).small());
+                        }
+                    }
+                    let mut on = avatar.toggles.get(&toggle_of.name).copied().unwrap_or(toggle_of.starts_on);
+                    ui.horizontal(|ui| {
+                        if toggle(ui, l, &mut on).changed() {
+                            avatar.toggles.insert(toggle_of.name.clone(), on);
+                        }
+                        ui.label(RichText::new(crate::translate::shown(&toggle_of.name)).color(l.text));
+                    });
+                }
+                ui.add_space(6.0);
+            }
+            // What's shown now: as it came, as the switches leave it, as
+            // set by hand.
+            let (shown, _) = crate::parts::wanted(&parts, &avatar.toggles, &avatar.parts);
+            ui.label(RichText::new("Each piece it's made of. Switch one off to hide it.").color(l.text_faint).small());
+            for (name, _) in &parts.parts {
+                let mut on = shown.get(name).copied().unwrap_or(true);
+                ui.horizontal(|ui| {
+                    if toggle(ui, l, &mut on).changed() {
+                        avatar.parts.insert(name.clone(), on);
+                    }
+                    ui.label(RichText::new(crate::translate::shown(name)).color(l.text));
+                });
+            }
+        },
+    );
+    if reset {
+        avatar.toggles.clear();
+        avatar.parts.clear();
+    }
 }
 
 /// Where the avatar stands in this scene.
@@ -6179,7 +6314,7 @@ pub(super) fn online_choices(ui: &mut Ui, l: &Look, online: &mut crate::settings
         });
         ui.add_space(4.0);
     };
-    choice(ui, &mut online.browse, "Browse", "Search and download free avatars and props (Poly Haven, Poly Pizza, Open Source Avatars, VRoid Hub, Sketchfab).");
+    choice(ui, &mut online.browse, "Browse", "Search and download free avatars and props (Poly Haven, Poly Pizza, Open Source Avatars, VRoid Hub, Sketchfab, the Smithsonian).");
     choice(ui, &mut online.twitch, "Twitch", "Chat commands, channel points, follows, subs, raids and bits can change your scene, pose and props.");
     choice(ui, &mut online.youtube, "YouTube", "Chat commands, Super Chats and memberships can do the same.");
     choice(ui, &mut online.kick, "Kick", "Chat commands can do the same. No sign-in: Snapera listens to your channel's public chat.");

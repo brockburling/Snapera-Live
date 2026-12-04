@@ -19,7 +19,7 @@ use bevy::asset::AssetPath;
 use bevy::prelude::*;
 use bevy_vrm::BoneName;
 use bevy_vrm::mtoon::{MtoonMaterial, VrmOutlineMode as OutlineMode};
-use bevy_vrm::spring_bones::{SpringBone, SpringBoneLogicState, SpringBones};
+use bevy_vrm::spring_bones::{SpringBone, SpringBones};
 use serde_json::Value;
 
 use crate::avatar::{Avatar, AvatarFile};
@@ -31,7 +31,7 @@ pub struct Vrm1Plugin;
 impl Plugin for Vrm1Plugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<FileCache>()
-            .add_systems(Update, ((set_up_bones_and_materials, set_up_springs).chain(), world_outlines_on_screen));
+            .add_systems(Update, ((set_up_bones_and_materials, set_up_springs).chain(), world_outlines_on_screen, tune_sway, sway_springs, tune_shade));
     }
 }
 
@@ -312,6 +312,262 @@ fn mtoon_from(
     m
 }
 
+/// A toon material's shade as it was made, at this strength and edge (the
+/// avatar's Shading sliders: 1 is as made). Weaker fades the shade's color
+/// toward none; stronger darkens it. A softer edge widens the fade from
+/// light to shade; a harder one narrows it to a line.
+pub(crate) fn shade_at(made: (LinearRgba, f32), strength: f32, edge: f32) -> (LinearRgba, f32) {
+    let (color, toony) = made;
+    let channel = |v: f32| if strength <= 1.0 { 1.0 + (v - 1.0) * strength } else { v * (1.0 - 0.6 * (strength - 1.0)) };
+    let color = LinearRgba::new(channel(color.red), channel(color.green), channel(color.blue), color.alpha);
+    let toony = if edge <= 1.0 { toony * edge } else { toony + (1.0 - toony) * (edge - 1.0) };
+    (color, toony.clamp(0.0, 0.97))
+}
+
+/// A plain material that's toon-shaded while the Shading sliders are
+/// moved: the plain one, to go back to.
+#[derive(Component)]
+struct WasPlain(Handle<StandardMaterial>);
+
+/// The shade a plain material is given as its own "as made" when the
+/// sliders make it a toon one: a soft, slightly cool shade.
+const PLAIN_SHADE: (LinearRgba, f32) = (LinearRgba::new(0.5, 0.5, 0.56, 1.0), 0.6);
+
+/// The avatar's Shading sliders (`AvatarSettings::shade`, `shade_edge`)
+/// on its toon materials. A material that isn't a toon one is lit by the
+/// scene's lights as it is while both sliders are at 1; moved, it's shown
+/// as a toon one (its color and pictures kept) so that the sliders work
+/// on every avatar, and it's the plain one again back at 1.
+#[allow(clippy::too_many_arguments)]
+fn tune_shade(
+    mut commands: Commands,
+    settings: Res<crate::persist::AppSettings>,
+    avatars: Query<Entity, With<Avatar>>,
+    children: Query<&Children>,
+    used: Query<&MeshMaterial3d<MtoonMaterial>>,
+    plain_used: Query<&MeshMaterial3d<StandardMaterial>>,
+    were_plain: Query<&WasPlain>,
+    plain_materials: Res<Assets<StandardMaterial>>,
+    mut materials: ResMut<Assets<MtoonMaterial>>,
+    mut as_made: Local<HashMap<AssetId<MtoonMaterial>, (LinearRgba, f32)>>,
+    mut last: Local<(f32, f32, usize)>,
+    mut wait: Local<f32>,
+    time: Res<Time>,
+) {
+    let (strength, edge) = (settings.0.avatar.shade.clamp(0.0, 2.0), settings.0.avatar.shade_edge.clamp(0.0, 2.0));
+    let changed = (strength - last.0).abs() > 1e-4 || (edge - last.1).abs() > 1e-4;
+    // (New materials are looked for a few times a second: an avatar's
+    // arrive a little after it does.)
+    *wait -= time.delta_secs();
+    if !changed && *wait > 0.0 {
+        return;
+    }
+    *wait = 0.3;
+    let plain = (strength - 1.0).abs() < 1e-4 && (edge - 1.0).abs() < 1e-4;
+    let mut ids = Vec::new();
+    let mut fresh = false;
+    let mut todo: Vec<Entity> = avatars.iter().collect();
+    while let Some(entity) = todo.pop() {
+        if let Ok(kids) = children.get(entity) {
+            todo.extend(kids.iter());
+        }
+        if let Ok(material) = used.get(entity) {
+            match were_plain.get(entity) {
+                // Back at 1 and 1: the plain material again.
+                Ok(was) if plain => {
+                    as_made.remove(&material.id());
+                    commands.entity(entity).remove::<(MeshMaterial3d<MtoonMaterial>, WasPlain)>().insert(MeshMaterial3d(was.0.clone()));
+                }
+                _ => ids.push(material.id()),
+            }
+        } else if !plain
+            && let Ok(handle) = plain_used.get(entity)
+            && let Some(base) = plain_materials.get(handle.id())
+            // (Not the ones lifted off the skin they lie on, eyes and such
+            // drawn as stickers: a toon material can't be lifted.)
+            && base.depth_bias == 0.0
+        {
+            let toon = materials.add(MtoonMaterial {
+                base_color: base.base_color,
+                base_color_texture: base.base_color_texture.clone(),
+                emissive_factor: Color::LinearRgba(base.emissive),
+                emissive_texture: base.emissive_texture.clone(),
+                normal_map_texture: base.normal_map_texture.clone(),
+                alpha_mode: base.alpha_mode,
+                double_sided: base.double_sided,
+                shade_factor: Color::LinearRgba(PLAIN_SHADE.0),
+                shade_multiply_texture: base.base_color_texture.clone(),
+                shading_shift_factor: 0.0,
+                shading_toony_factor: PLAIN_SHADE.1,
+                gi_equalization_factor: 0.9,
+                ..default()
+            });
+            as_made.insert(toon.id(), PLAIN_SHADE);
+            ids.push(toon.id());
+            fresh = true;
+            commands.entity(entity).remove::<MeshMaterial3d<StandardMaterial>>().insert((MeshMaterial3d(toon), WasPlain(handle.0.clone())));
+        }
+    }
+    for id in &ids {
+        if !as_made.contains_key(id)
+            && let Some(material) = materials.get(*id)
+        {
+            as_made.insert(*id, (material.shade_factor.to_linear(), material.shading_toony_factor));
+            fresh = true;
+        }
+    }
+    if as_made.len() > 4096 {
+        as_made.retain(|id, _| ids.contains(id));
+    }
+    // (As made at 1 and 1: nothing to touch until a slider moves.)
+    if !(changed || fresh && !plain) {
+        return;
+    }
+    *last = (strength, edge, ids.len());
+    for id in ids {
+        let Some(made) = as_made.get(&id).copied() else { continue };
+        let (color, toony) = shade_at(made, strength, edge);
+        if let Some(material) = materials.get_mut(id) {
+            material.shade_factor = Color::LinearRgba(color);
+            material.shading_toony_factor = toony;
+        }
+    }
+}
+
+/// A shape a swaying part is kept out of: a ball, or a capsule from `at`
+/// to `end`, in the space of the bone it's on.
+#[derive(Clone, Copy)]
+struct SwayCollider {
+    on: Entity,
+    at: Vec3,
+    end: Option<Vec3>,
+    radius: f32,
+}
+
+/// An avatar's springs' colliders, in the order of its `SpringBones`.
+#[derive(Component)]
+struct SwayColliders(Vec<Vec<SwayCollider>>);
+
+/// Where a tip ends up when it's pushed out of a ball or capsule (ends
+/// `a` and `b`, the same for a ball) it has got into: on its surface,
+/// `reach` from the middle line. Unmoved if it's outside.
+fn pushed_out(tip: Vec3, a: Vec3, b: Vec3, reach: f32) -> Vec3 {
+    let along = b - a;
+    let t = if along.length_squared() > 1e-10 { ((tip - a).dot(along) / along.length_squared()).clamp(0.0, 1.0) } else { 0.0 };
+    let nearest = a + along * t;
+    let away = tip - nearest;
+    if away.length_squared() >= reach * reach {
+        return tip;
+    }
+    nearest + away.try_normalize().unwrap_or(Vec3::Y) * reach
+}
+
+/// Where a swaying bone's tip is and was, and how the bone was made: as
+/// bevy_vrm's own state for VRM 0.x avatars, kept apart so that its
+/// springs leave these bones to `sway_springs`.
+#[derive(Component)]
+struct SwayState {
+    prev_tail: Vec3,
+    current_tail: Vec3,
+    bone_axis: Vec3,
+    bone_length: f32,
+    initial_local_matrix: Mat4,
+    initial_local_rotation: Quat,
+}
+
+/// The springs of VRM 1.0 avatars and of characters made into avatars
+/// here. bevy_vrm's springs pull a bone back toward its parent's own
+/// direction, which is right only for a bone made with no turn of its own
+/// (as every bone of a VRM 0.x avatar is). These bones have turns: a tail
+/// made hanging down was pulled straight up along the spine. Here a bone
+/// is pulled back to where it was made.
+fn sway_springs(
+    mut transforms: Query<(&mut GlobalTransform, &mut Transform)>,
+    mut states: Query<&mut SwayState>,
+    parents: Query<&ChildOf>,
+    avatars: Query<(&SpringBones, Option<&SwayColliders>)>,
+    time: Res<Time>,
+) {
+    let dt = time.delta_secs();
+    for (springs, colliders) in &avatars {
+        for (number, spring) in springs.0.iter().enumerate() {
+            // Where this spring's colliders are now.
+            let shapes: Vec<(Vec3, Vec3, f32)> = colliders
+                .and_then(|c| c.0.get(number))
+                .into_iter()
+                .flatten()
+                .filter_map(|c| {
+                    let (global, _) = transforms.get(c.on).ok()?;
+                    let size = global.to_scale_rotation_translation().0.abs().max_element();
+                    let a = global.transform_point(c.at);
+                    Some((a, c.end.map_or(a, |e| global.transform_point(e)), c.radius * size + spring.hit_radius))
+                })
+                .collect();
+            for &bone in &spring.bones {
+                let Ok(mut state) = states.get_mut(bone) else { continue };
+                let Ok(parent) = parents.get(bone).map(ChildOf::parent) else { continue };
+                let (Ok((global, _)), Ok((parent_global, _))) = (transforms.get(bone), transforms.get(parent)) else { continue };
+                let (at, parent_global) = (global.translation(), *parent_global);
+                let parent_turn = parent_global.to_scale_rotation_translation().1;
+                let inertia = (state.current_tail - state.prev_tail) * (1.0 - spring.drag_force);
+                let stiffness = dt * (parent_turn * state.initial_local_rotation * state.bone_axis) * spring.stiffness;
+                let external = dt * spring.gravity_dir * spring.gravity_power;
+                let reach = state.current_tail + inertia + stiffness + external - at;
+                let Some(reach) = reach.try_normalize() else { continue };
+                let mut next_tail = at + reach * state.bone_length;
+                for (a, b, radius) in &shapes {
+                    let out = pushed_out(next_tail, *a, *b, *radius);
+                    if out != next_tail {
+                        // (Out of the shape, and still the bone's length away.)
+                        next_tail = at + (out - at).try_normalize().unwrap_or(reach) * state.bone_length;
+                    }
+                }
+                state.prev_tail = state.current_tail;
+                state.current_tail = next_tail;
+                let Some(to) = (parent_global.to_matrix() * state.initial_local_matrix).inverse().transform_point3(next_tail).try_normalize() else { continue };
+                let Ok((mut global, mut local)) = transforms.get_mut(bone) else { continue };
+                local.rotation = state.initial_local_rotation * Quat::from_rotation_arc(state.bone_axis, to);
+                *global = parent_global.mul_transform(*local);
+            }
+        }
+    }
+}
+
+/// An avatar's springs as it was made: stiffness, drag and gravity each.
+#[derive(Component)]
+struct SwayAsMade(Vec<[f32; 3]>);
+
+/// The avatar's Sway setting (`AvatarSettings::sway`) on its springs:
+/// looser or stiffer than made, or held still.
+fn tune_sway(
+    mut commands: Commands,
+    settings: Res<crate::persist::AppSettings>,
+    mut avatars: Query<(Entity, &mut SpringBones, Option<&SwayAsMade>)>,
+    mut last: Local<f32>,
+) {
+    let sway = settings.0.avatar.sway.clamp(0.0, 2.0);
+    for (entity, mut springs, made) in &mut avatars {
+        let as_made: Vec<[f32; 3]> = match made {
+            Some(_) if (sway - *last).abs() < 1e-4 => continue,
+            Some(made) => made.0.clone(),
+            None => {
+                let made: Vec<[f32; 3]> = springs.0.iter().map(|s| [s.stiffness, s.drag_force, s.gravity_power]).collect();
+                commands.entity(entity).insert(SwayAsMade(made.clone()));
+                made
+            }
+        };
+        for (spring, [stiffness, drag, gravity]) in springs.0.iter_mut().zip(as_made) {
+            if sway < 0.01 {
+                // Held still: pulled straight back, with nothing carried on.
+                (spring.stiffness, spring.drag_force, spring.gravity_power) = (stiffness.max(4.0), 1.0, 0.0);
+            } else {
+                (spring.stiffness, spring.drag_force, spring.gravity_power) = (stiffness / sway.powf(1.5), (drag / sway.max(1.0)).clamp(0.0, 1.0), gravity * sway.min(1.5));
+            }
+        }
+    }
+    *last = sway;
+}
+
 /// Spring bones, once the rig has found an avatar's bones (so the scene's
 /// world transforms are in place).
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
@@ -343,13 +599,14 @@ fn set_up_springs(
             continue;
         };
         let (_, nodes) = descendants(root, &children, &names);
-        set_up_springs_of(&mut commands, root, springs, summary, &nodes, &children, &transforms);
+        set_up_springs_of(&mut commands, root, &json["extensions"]["VRMC_springBone"], springs, summary, &nodes, &children, &transforms);
     }
 }
 
 fn set_up_springs_of(
     commands: &mut Commands,
     root: Entity,
+    ext: &Value,
     springs: &[Value],
     summary: &AvatarSummary,
     nodes: &HashMap<String, Entity>,
@@ -357,6 +614,16 @@ fn set_up_springs_of(
     transforms: &Query<(&Transform, &GlobalTransform)>,
 ) {
     let mut list = Vec::new();
+    // The shapes each spring is kept out of, in the springs' order.
+    let mut kept_out: Vec<Vec<SwayCollider>> = Vec::new();
+    let collider = |number: usize| -> Option<SwayCollider> {
+        let c = &ext["colliders"][number];
+        let on = *nodes.get(index(&c["node"]).and_then(|n| summary.node_names.get(n))?)?;
+        let point = |v: &Value| Vec3::new(f(&v[0], 0.0), f(&v[1], 0.0), f(&v[2], 0.0));
+        let (shape, capsule) = if c["shape"]["capsule"].is_object() { (&c["shape"]["capsule"], true) } else { (&c["shape"]["sphere"], false) };
+        let radius = f(&shape["radius"], 0.0);
+        (radius > 0.0).then(|| SwayCollider { on, at: point(&shape["offset"]), end: capsule.then(|| point(&shape["tail"])), radius })
+    };
     for spring in springs {
         let joints = spring["joints"].as_array().map_or(&[][..], Vec::as_slice);
         let Some(first) = joints.first() else {
@@ -379,6 +646,16 @@ fn set_up_springs_of(
         if bones.is_empty() {
             continue;
         }
+        kept_out.push(
+            spring["colliderGroups"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(index)
+                .flat_map(|g| ext["colliderGroups"][g]["colliders"].as_array().into_iter().flatten().filter_map(index))
+                .filter_map(&collider)
+                .collect(),
+        );
         list.push(SpringBone {
             bones,
             bone_names,
@@ -405,7 +682,7 @@ fn set_up_springs_of(
             let axis = next_local.translation.normalize_or_zero();
             let length = next_local.translation.length();
             let tail = global.translation() + global.rotation() * axis * length;
-            commands.entity(bone).insert(SpringBoneLogicState {
+            commands.entity(bone).insert(SwayState {
                 prev_tail: tail,
                 current_tail: tail,
                 bone_axis: axis,
@@ -418,13 +695,35 @@ fn set_up_springs_of(
     }
     if !list.is_empty() {
         info!("VRM 1.0 avatar: {} spring chains, {states} joints", list.len());
-        commands.entity(root).insert(SpringBones(list));
+        commands.entity(root).insert((SpringBones(list), SwayColliders(kept_out)));
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_tip_is_pushed_out_of_a_ball_and_a_capsule() {
+        // Inside a ball: out to its surface. Outside: left alone.
+        let out = pushed_out(Vec3::new(0.05, 0.0, 0.0), Vec3::ZERO, Vec3::ZERO, 0.2);
+        assert!((out - Vec3::new(0.2, 0.0, 0.0)).length() < 1e-5);
+        assert_eq!(pushed_out(Vec3::new(0.5, 0.0, 0.0), Vec3::ZERO, Vec3::ZERO, 0.2), Vec3::new(0.5, 0.0, 0.0));
+        // Beside a capsule's middle: straight out from its line.
+        let out = pushed_out(Vec3::new(0.05, 0.5, 0.0), Vec3::ZERO, Vec3::Y, 0.2);
+        assert!((out - Vec3::new(0.2, 0.5, 0.0)).length() < 1e-5);
+    }
+
+    #[test]
+    fn shading_sliders_leave_as_made_at_one() {
+        let made = (LinearRgba::new(0.5, 0.6, 0.7, 1.0), 0.6);
+        assert_eq!(shade_at(made, 1.0, 1.0), made);
+        // Flat: no shade color at all. Deep: darker. Soft and hard edges.
+        assert_eq!(shade_at(made, 0.0, 1.0).0, LinearRgba::new(1.0, 1.0, 1.0, 1.0));
+        assert!(shade_at(made, 2.0, 1.0).0.red < 0.25);
+        assert_eq!(shade_at(made, 1.0, 0.0).1, 0.0);
+        assert!(shade_at(made, 1.0, 2.0).1 > 0.95);
+    }
 
     #[test]
     fn a_world_outline_stays_thin_on_screen() {

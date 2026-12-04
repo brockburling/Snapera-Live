@@ -29,8 +29,194 @@ say how it went: https://github.com/brockburling/Snapera-Live/issues
 - **YouTube's slower checking while nobody chats** (1.6.0): not watched on
   a live channel.
 
+## 1.13.1
+
+- Parts: Japanese names of an avatar's switches, menus and pieces are
+  shown in English with the name as written after it in brackets ("Hat
+  off (帽子オフ)"). It's a list of the words avatar makers use, kept in
+  the app (nothing is sent anywhere), not a translator: a katakana word
+  that isn't on it is spelled out in Latin letters, and any other word
+  that isn't stays as written.
+
+## 1.13.0
+
+- Parts (Avatar & pose, under Facing): every piece an avatar is made of
+  has a switch to show or hide it. For any avatar with more than one
+  piece. Each avatar keeps its own; "As it came" puts everything back.
+- An avatar from a Unity package brings its own switches there too, read
+  from its VRChat menu: hat off, armor off, and the like, under the
+  menus they were in. They hide parts or set shapes as the avatar's
+  maker made them to. On one avatar eight were found, and hat off and
+  apron off were seen to work. Switches that swap materials or move
+  bones aren't read. They can't be set off by a trigger yet.
+- Parts a Unity package has switched off come in switched off, and
+  shapes it has set come in set. **Untested**: the avatar tried has
+  neither.
+- A Unity package with several versions of an avatar (dressed, bare,
+  T-pose) asks which to add, like a zip with several characters. Seen:
+  the four versions of one avatar listed. Each is named for its version.
+- Unity packages: an avatar's eyes are the bones its own settings name,
+  and turn as far as they say (on the one tried: 7° across, 5.5° down,
+  8° up, where Snapera's own is 10° each way). **Untested** by eye.
+- Names in Japanese, Korean and Chinese show as written, not as boxes:
+  Windows' own fonts for them are used for the letters Snapera's font
+  lacks.
+- The log says which of a Unity package's prefabs was read, whether it
+  was a variant, and what it had (sway settings, collision shapes), to
+  tell what happened when one comes in right or wrong.
+
+## 1.12.0
+
+- Unity packages: a VRChat avatar's face shapes are read from its own
+  settings (which shape is each mouth sound, which is the blink), so
+  they're found whatever their maker called them. On one avatar this
+  found a blink with a Japanese name that names alone had missed.
+- A face with two shapes for the same sound (VRChat's "vrc.v_aa" and a
+  "mouth_a" beside it) used both and opened its mouth twice as far. One
+  is used now, VRChat's own first. For every character made into an
+  avatar; ones added before need adding again.
+- The Shading sliders work on plain (non-toon) materials too: moved off
+  100, such a material is shown toon-shaded with its color and pictures
+  kept, and it's the plain one again when both are back at 100. Seen on
+  one avatar. It looks brighter toon-shaded than plain: toon materials
+  don't take the scene's shine and roughness.
+- Unity packages: a prefab that only lists changes to another prefab (a
+  "variant") is read with those changes made: its materials, its bones'
+  poses, what it adds to sway. And of several prefabs for one model, the
+  one with the most set up to sway is used. **Untested** on a real
+  package (neither of the two tried has a variant); a variant made
+  straight from the model's file still falls back to names.
+- Sway is kept out of the body: the shapes set up for that are read
+  from Unity packages (PhysBone and Dynamic Bone colliders, balls and
+  capsules) and from VRM 1.0 avatars, and hair and tails are pushed out
+  of them. **Untested** on a real avatar: neither package tried has
+  any.
+- A new prop made far too big or too small (a museum scan measured in
+  millimeters) comes in a meter long, or 20 cm for a tiny one, instead
+  of filling the scene or vanishing. A Smithsonian chair 957 units tall
+  comes in a meter tall. Props already added aren't changed.
+
+## 1.11.1
+
+- Triggers: Copy, beside Delete on the selected trigger, makes another
+  just like it, right under it and picked, ready to change. The copy
+  has the same key or command, so both go until one is changed.
+  **Untested** by hand: it builds and the button is there.
+
+## 1.11.0
+
+- Shading, per avatar (Avatar & pose, Facing, under Sway): how dark the
+  shaded side of its toon materials is, from lit flat (0) through as
+  made (100) to deep (200), and how hard the line between light and
+  shade is, from a soft fade (0) to a cartoon line (200). For any
+  avatar with toon materials: VRM avatars, and characters made into one
+  with their toon shading kept. Seen on one avatar at 0, 100 and 200.
+  Plain (non-toon) materials aren't changed by it.
+- lilToon materials with their shadows off come in with a darker,
+  crisper shade than before. Avatars added before need adding again for
+  that; the sliders work on them as they are.
+
+## 1.10.2
+
+- Sway pulled every swaying part of a converted character (and of a VRM
+  1.0 avatar) back toward the wrong direction: along the bone it hangs
+  from, not to where the part was made. A tail stood straight up the
+  back, ears lay flat, hair streamed out sideways. Snapera runs these
+  springs itself now and they settle where they were made. Seen on one
+  Unity-package avatar, front and side; nothing needs adding again.
+  VRM 0.x avatars are as before.
+
+## 1.10.1
+
+- Unity packages: the bones that sway are posed as the package's prefab
+  has them, not as the model's file drew them. One avatar's tail is
+  drawn straight up in its file and curled down by its prefab; here it
+  stood straight up, through the head. Avatars added before need adding
+  again.
+- Browse, "More places": only places whose things aren't found in Browse
+  already (BOOTH, Niconi Solid, BowlRoll, Mixamo). Quaternius, Kenney
+  and KayKit are gone from it (they come through Poly Pizza), and so is
+  the second BOOTH button above the results.
+
+## 1.10.0
+
+- Browse searches the Smithsonian's 3D scans too: museum objects
+  (statues, fossils, furniture, spacecraft), free for any use, no
+  account. They come in as props. Tried: searching, the tiles' pictures,
+  and downloading and unpacking one; how one looks placed in a scene is
+  **untested**. Some are scanned without color, and many are far bigger
+  or smaller than life until resized.
+- Browse has a "More places" list: BOOTH, Niconi Solid, BowlRoll,
+  and Mixamo, with what each has and a button to open it. None of them lets a program search it, so they open in
+  your browser; what you download there goes in with Add avatar or Add
+  prop, zip and all.
+
+## 1.9.4
+
+- The camera, lights and background are each avatar's own now, like its
+  pose and placement: turning the camera for one no longer turns it for
+  the others. An avatar keeps its own from the first time you switch
+  away from it; one not used since this version starts from whatever is
+  set when you switch to it.
+- Sway read from PhysBones is calmer: more drag (full "spring" there
+  left almost none here, and hair and ears whipped about) and less
+  gravity. Avatars added before need adding again to get it.
+- lilToon materials with their shadows off: the soft shade is darker and
+  covers more, so the avatar reads less flat.
+
+## 1.9.3
+
+- Unity packages: an avatar set up with Dynamic Bone or VRChat's
+  PhysBones sways as it was set up to: the same bones, and how stiff,
+  heavy and springy each is, as near as VRM's springs come. Before, the
+  bones were picked by their names and all moved alike. Tried on two
+  avatars for which bones and what settings are read; how the swing
+  looks next to VRChat's is **untested**. Colliders aren't read, and a
+  prefab that only lists changes to another (a "variant") falls back to
+  the bones' names.
+- A zip or Unity package with more than one character in it asks which
+  to add, or adds them all. Cut-down versions (for Quest, fallbacks) are
+  left out of the list when there's a full one.
+- lilToon: a material with its shadows switched off gets a soft shade in
+  its own shadow color instead of being lit flat, which looked like a
+  paper cutout here.
+
+## 1.9.2
+
+- A zip with a Unity package inside it (how most Booth avatars come) is
+  added like any other: before, it gave "there's no model in it Snapera
+  can use".
+- Unity packages: each material is now the one the package's own prefab
+  gives that part of the model, not only one with the same name, and it
+  brings its color picture when the model's file named none. Tried on a
+  lilToon avatar whose materials had other names than the model's: all
+  four are found now (one was, before).
+- Unity packages: Unity-chan Toon Shader 2 materials keep their toon
+  shading too (shade color, where it starts, outline). Tried on one
+  avatar.
+- lilToon: an outline that is switched off stays off.
+
+## 1.9.1
+
+- Sway, per avatar (Avatar & pose, Facing): how much its hair, tails and
+  cloth swing, from held still (0) through as made (100) to loose (200).
+  For VRM avatars with spring bones too. **Untested** by hand.
+- Unnamed face shapes: a smile is found too (the shape that lifts the
+  mouth's corners), and the brows' up and down where a character has
+  shapes that move both brows together. Tried on one character: it found
+  the smile, and no brow shapes.
+- Unity packages: materials made with lilToon or Poiyomi Toon keep their
+  toon shading as well (shade, outline, rim light, glow). **Untested**:
+  written from those shaders' setting names, with no package to try.
+- The face-shape list shows ten rows, never fewer than five, and the bar
+  under it drags it taller or shorter.
+
 ## 1.9.0
 
+- Overwolf's and OBS's capture hooks are kept out of Snapera. They
+  were being loaded into it through the graphics system whether or not
+  those programs were running, and were inside it at every freeze on
+  record; the earlier way of keeping them out wasn't working.
 - The log says which other programs are hooked into Snapera (overlays
   and recorders, which can stall it): half a minute after starting,
   whenever that changes, and when the window freezes.

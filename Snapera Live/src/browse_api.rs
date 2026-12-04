@@ -14,19 +14,20 @@ pub enum Site {
     OpenAvatars,
     Sketchfab,
     VroidHub,
+    Smithsonian,
 }
 
 impl Site {
     /// The kind of file a download from it is.
     pub fn file_kind(self) -> &'static str {
         match self {
-            Self::PolyHaven | Self::Sketchfab => "glTF",
+            Self::PolyHaven | Self::Sketchfab | Self::Smithsonian => "glTF",
             Self::PolyPizza => "GLB",
             Self::OpenAvatars | Self::VroidHub => "VRM",
         }
     }
 
-    pub const ALL: [Site; 5] = [Site::PolyHaven, Site::PolyPizza, Site::OpenAvatars, Site::Sketchfab, Site::VroidHub];
+    pub const ALL: [Site; 6] = [Site::PolyHaven, Site::PolyPizza, Site::OpenAvatars, Site::Sketchfab, Site::VroidHub, Site::Smithsonian];
 
     pub fn name(self) -> &'static str {
         match self {
@@ -35,13 +36,14 @@ impl Site {
             Site::OpenAvatars => "Open Source Avatars",
             Site::Sketchfab => "Sketchfab",
             Site::VroidHub => "VRoid Hub",
+            Site::Smithsonian => "Smithsonian",
         }
     }
 
     /// Whether the site has the kind of thing asked for.
     /// Sites with nothing to sell, and no account to sign in to.
     pub fn free_only(self) -> bool {
-        matches!(self, Site::PolyHaven | Site::PolyPizza | Site::OpenAvatars)
+        matches!(self, Site::PolyHaven | Site::PolyPizza | Site::OpenAvatars | Site::Smithsonian)
     }
 
     pub fn has(self, kind: Option<Kind>) -> bool {
@@ -50,7 +52,7 @@ impl Site {
             (Site::VroidHub | Site::OpenAvatars, Some(k)) => k == Kind::Avatar,
             // Rigged characters, made into VRM when downloaded.
             (Site::PolyPizza | Site::Sketchfab, Some(_)) => true,
-            (Site::PolyHaven, Some(k)) => k == Kind::Prop,
+            (Site::PolyHaven | Site::Smithsonian, Some(k)) => k == Kind::Prop,
         }
     }
 
@@ -232,6 +234,8 @@ pub struct More {
     pub vroid: Option<String>,
     /// The next Poly Pizza page (0 before the first search).
     pub poly_pizza: usize,
+    /// How many of the Smithsonian's were taken.
+    pub smithsonian: usize,
 
     /// How many of Poly Haven's (all read at once) have been shown.
     pub poly_haven: usize,
@@ -527,6 +531,101 @@ pub fn poly_pizza_items(answer: &Value, page: usize, kind: Kind) -> (Vec<Item>, 
     (items, next)
 }
 
+// -- Smithsonian -------------------------------------------------------------
+
+/// The Smithsonian's 3D scans (3d.si.edu): museum objects, free for any
+/// use (its Open Access, CC0), no account. Its files' search gives each
+/// object in several makes; the one taken is the plain glTF in a zip (the
+/// `.glb` ones are packed in a way Snapera can't read).
+pub const SMITHSONIAN_API: &str = "https://3d-api.si.edu";
+
+/// How many it's asked for at a time (each one's picture is another ask).
+pub const SMITHSONIAN_PAGE: usize = 12;
+
+/// A search of it from the `from`th found. It has no "popular" list, so
+/// with nothing typed it searches the kind of prop, or sculptures.
+pub fn smithsonian_search(query: &Query, from: usize) -> String {
+    let words = query.text.trim();
+    let words = if !words.is_empty() {
+        words
+    } else {
+        match query.prop_kind {
+            PropKind::Any | PropKind::Decor => "sculpture",
+            PropKind::Furniture => "chair",
+            PropKind::Tech => "machine",
+            PropKind::Plants => "orchid",
+            PropKind::Food => "bowl",
+            PropKind::Music => "instrument",
+            PropKind::Clothes => "hat",
+            PropKind::Animals => "skull",
+        }
+    };
+    format!("{SMITHSONIAN_API}/api/v1.0/content/file/search?q={}&file_type=zip&model_type=gltf&start={from}&rows={SMITHSONIAN_PAGE}", url_part(words))
+}
+
+/// Its answer: the objects with a glTF zip (the item's `id` is the zip's
+/// address; its picture is found after, see `smithsonian_picture`), and
+/// how many there are in all.
+pub fn smithsonian_items(answer: &Value) -> (Vec<Item>, usize) {
+    let mut items: Vec<Item> = Vec::new();
+    for row in answer["rows"].as_array().into_iter().flatten() {
+        let content = &row["content"];
+        let (zip, package) = (text(&content["uri"]), text(&content["model_url"]));
+        if !zip.starts_with("https://") || !zip.to_lowercase().ends_with(".zip") || package.is_empty() {
+            continue;
+        }
+        let page = format!("{SMITHSONIAN_API}/voyager/{package}");
+        // (One object can have more than one zip: the first is taken.)
+        if items.iter().any(|i| i.page == page) {
+            continue;
+        }
+        items.push(Item {
+            site: Site::Smithsonian,
+            name: text(&row["title"]),
+            author: "Smithsonian Institution".into(),
+            kind: Kind::Prop,
+            free: true,
+            paid: false,
+            license: "CC0 (Smithsonian Open Access)".into(),
+            thumb: String::new(),
+            big: String::new(),
+            page,
+            shop: None,
+            size: None,
+            id: zip,
+        });
+    }
+    (items, answer["rowCount"].as_u64().unwrap_or(0) as usize)
+}
+
+/// Where an object's own description is (it names its pictures).
+pub fn smithsonian_document(item: &Item) -> Option<String> {
+    let package = item.page.rsplit('/').next().filter(|p| p.starts_with("3d_package"))?;
+    Some(format!("{SMITHSONIAN_API}/content/document/{package}/document.json"))
+}
+
+/// The object's pictures in its description: a small one for its tile
+/// and a bigger one for the preview.
+pub fn smithsonian_pictures(document: &Value, at: &str) -> (String, String) {
+    let folder = at.rsplit_once('/').map_or(at, |(f, _)| f);
+    let mut found: Vec<(u64, String)> = document["models"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .flat_map(|m| m["derivatives"].as_array().into_iter().flatten())
+        .filter(|d| d["usage"].as_str() == Some("Image2D"))
+        .flat_map(|d| d["assets"].as_array().into_iter().flatten())
+        .filter_map(|a| {
+            let uri = a["uri"].as_str().filter(|u| !u.contains("..") && !u.contains("://"))?;
+            Some((a["imageSize"].as_u64().unwrap_or(0), format!("{folder}/{uri}")))
+        })
+        .collect();
+    found.sort();
+    let pick = |least: u64| found.iter().find(|(size, _)| *size >= least).or(found.last()).map(|(_, u)| u.clone()).unwrap_or_default();
+    let (thumb, big) = (pick(300), pick(1000));
+    (thumb.clone(), if big == thumb { String::new() } else { big })
+}
+
 // -- Open Source Avatars -----------------------------------------------------
 
 /// Open Source Avatars (opensourceavatars.com, by ToxSam): free VRM avatars,
@@ -775,6 +874,27 @@ mod tests {
         assert_eq!(query("").sites(), Site::ALL.to_vec());
         let avatars = Query { kind: Some(Kind::Avatar), ..query("") };
         assert_eq!(avatars.sites(), vec![Site::PolyPizza, Site::OpenAvatars, Site::Sketchfab, Site::VroidHub]);
+        // The Smithsonian: its glTF zips, one of each object, and the
+        // pictures its description names.
+        let answer = serde_json::json!({ "rowCount": 40, "rows": [
+            { "title": "Side Chair", "content": { "uri": "https://3d-api.si.edu/content/document/3d_package:aa/resources/chair-gltf.zip", "model_url": "3d_package:aa" } },
+            { "title": "Side Chair", "content": { "uri": "https://3d-api.si.edu/content/document/3d_package:aa/resources/chair-hd-gltf.zip", "model_url": "3d_package:aa" } },
+            { "title": "No zip", "content": { "uri": "https://3d-api.si.edu/x.glb", "model_url": "3d_package:bb" } },
+        ] });
+        let (found, total) = smithsonian_items(&answer);
+        assert_eq!((found.len(), total), (1, 40));
+        assert_eq!(found[0].id, "https://3d-api.si.edu/content/document/3d_package:aa/resources/chair-gltf.zip");
+        let at = smithsonian_document(&found[0]).unwrap();
+        assert_eq!(at, "https://3d-api.si.edu/content/document/3d_package:aa/document.json");
+        let document = serde_json::json!({ "models": [{ "derivatives": [
+            { "usage": "Web3D", "assets": [{ "uri": "a.glb" }] },
+            { "usage": "Image2D", "assets": [{ "uri": "scene-image-thumb.jpg", "imageSize": 320 }] },
+            { "usage": "Image2D", "assets": [{ "uri": "scene-image-medium.jpg", "imageSize": 1280 }] },
+        ] }] });
+        let (thumb, big) = smithsonian_pictures(&document, &at);
+        assert_eq!(thumb, "https://3d-api.si.edu/content/document/3d_package:aa/scene-image-thumb.jpg");
+        assert_eq!(big, "https://3d-api.si.edu/content/document/3d_package:aa/scene-image-medium.jpg");
+        assert!(smithsonian_search(&query("woolly mammoth"), 12).ends_with("q=woolly%20mammoth&file_type=zip&model_type=gltf&start=12&rows=12"));
         let with_faces = Query { face_only: true, ..avatars.clone() };
         assert_eq!(with_faces.sites(), vec![Site::OpenAvatars, Site::Sketchfab, Site::VroidHub]);
         assert!(sketchfab_searches(&with_faces, None).iter().any(|u| u.contains("&tags=blendshapes")));

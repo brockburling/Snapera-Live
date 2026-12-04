@@ -219,7 +219,15 @@ pub fn to_vrm_with(glb: &[u8], name: &str, author: &str, anyway: bool) -> Result
     if !ext["VRMC_vrm"].is_null() || !ext["VRM"].is_null() {
         return Err("it's already a VRM avatar (add it as one)".into());
     }
-    let bones = found_bones(&doc.json)?;
+    let mut bones = found_bones(&doc.json)?;
+    // Its eyes, where the file says which bones they are (a Unity
+    // package's own settings, see `unity_package::extras`).
+    let said = doc.json["extras"]["snapera"]["eyes"].clone();
+    for (bone, side) in [("leftEye", "left"), ("rightEye", "right")] {
+        if let Some(node) = said[side].as_str().and_then(|name| doc.json["nodes"].as_array()?.iter().position(|n| n["name"].as_str() == Some(name))) {
+            bones.insert(bone, node);
+        }
+    }
     let missing = missing_bones(&bones);
     if !missing.is_empty() && !(anyway && bones.contains_key("hips") && bones.contains_key("head")) {
         return Err(format!("{MISSING_BONES} (no {})", missing.join(", ")));
@@ -233,6 +241,30 @@ pub fn to_vrm_with(glb: &[u8], name: &str, author: &str, anyway: bool) -> Result
     if !expressions.contains_key("aa") || !(expressions.contains_key("blink") || expressions.contains_key("blinkLeft")) {
         let eyes = bones.get("leftEye").copied().zip(bones.get("rightEye").copied());
         for (name, binds) in crate::face_guess::guess(&doc, &world, eyes) {
+            // A smile and the brows aren't VRM expressions here: the app
+            // knows them by their shapes' names (`rig::named_shape`), so
+            // the shapes found are given names it knows.
+            let known_as = match name.as_str() {
+                "smile" => Some("mouthSmileLeft"),
+                "browUp" => Some("eyeBrowUp"),
+                "browDown" => Some("eyeBrowDown"),
+                _ => None,
+            };
+            if let Some(known_as) = known_as {
+                for (node, morph) in binds {
+                    let Some(mesh) = doc.json["nodes"][node]["mesh"].as_u64().map(|m| m as usize) else { continue };
+                    let count = doc.json["meshes"][mesh]["primitives"][0]["targets"].as_array().map_or(0, Vec::len);
+                    let mesh = &mut doc.json["meshes"][mesh];
+                    if !mesh["extras"]["targetNames"].is_array() {
+                        mesh["extras"]["targetNames"] = (1..=count).map(|i| format!("Shape {i}")).collect::<Vec<_>>().into();
+                    }
+                    if morph < count {
+                        mesh["extras"]["targetNames"][morph] = known_as.into();
+                        guessed = true;
+                    }
+                }
+                continue;
+            }
             if !expressions.contains_key(&name) {
                 expressions.insert(name, binds);
                 guessed = true;
@@ -301,6 +333,19 @@ pub fn to_vrm_with(glb: &[u8], name: &str, author: &str, anyway: bool) -> Result
         "humanoid": { "humanBones": human_bones },
         "expressions": { "preset": preset },
     });
+    let mut vrm = vrm;
+    // How far its eyes turn, where the file says (else the app's own).
+    let degrees = |way: &str| said[way].as_f64().filter(|d| *d > 0.5 && *d < 90.0);
+    if degrees("across").is_some() || degrees("up").is_some() || degrees("down").is_some() {
+        let map = |d: Option<f64>| json!({ "inputMaxValue": 90.0, "outputScale": d.unwrap_or(10.0) });
+        vrm["lookAt"] = json!({
+            "type": "bone",
+            "rangeMapHorizontalInner": map(degrees("across")),
+            "rangeMapHorizontalOuter": map(degrees("across")),
+            "rangeMapVerticalDown": map(degrees("down")),
+            "rangeMapVerticalUp": map(degrees("up")),
+        });
+    }
     let json = &mut doc.json;
     if !json["extensions"].is_object() {
         json["extensions"] = json!({});
@@ -735,7 +780,7 @@ const VRM_BONES: [&str; 55] = [
 
 /// A face shape's VRM expression, by its name. Single letters only count
 /// alone ("A" is the mouth; "...ia" isn't).
-fn expression_of(name: &str) -> Option<&'static str> {
+pub(crate) fn expression_of(name: &str) -> Option<&'static str> {
     let n: String = name.chars().filter(char::is_ascii_alphanumeric).collect::<String>().to_lowercase();
     let exact = |list: &[&str]| list.iter().any(|w| n == *w);
     let ends = |list: &[&str]| list.iter().any(|w| n.ends_with(w));
@@ -782,8 +827,22 @@ fn expressions(json: &Value) -> HashMap<String, Vec<(usize, usize)>> {
     let mut out: HashMap<String, Vec<(usize, usize)>> = HashMap::new();
     for (mesh_index, mesh) in json["meshes"].as_array().into_iter().flatten().enumerate() {
         let names = mesh["extras"]["targetNames"].as_array().or(mesh["primitives"][0]["extras"]["targetNames"].as_array());
+        // One shape of a mesh for each expression: a face with two named
+        // for the same sound (VRChat's "vrc.v_aa" and a "mouth_a" beside
+        // it) would open its mouth twice as far. VRChat's own names win,
+        // then the first.
+        let mut of_mesh: Vec<(&'static str, usize, bool)> = Vec::new();
         for (morph, name) in names.into_iter().flatten().enumerate() {
-            let Some(expression) = expression_of(name.as_str().unwrap_or("")) else { continue };
+            let name = name.as_str().unwrap_or("");
+            let Some(expression) = expression_of(name) else { continue };
+            let vrchats = name.to_lowercase().starts_with("vrc");
+            match of_mesh.iter_mut().find(|(e, _, _)| *e == expression) {
+                Some(had) if vrchats && !had.2 => *had = (expression, morph, true),
+                Some(_) => {}
+                None => of_mesh.push((expression, morph, vrchats)),
+            }
+        }
+        for (expression, morph, _) in of_mesh {
             for (i, node) in nodes.iter().enumerate() {
                 if node["mesh"].as_u64() == Some(mesh_index as u64) {
                     out.entry(expression.to_owned()).or_default().push((i, morph));
@@ -1125,6 +1184,9 @@ mod tests {
         let body = MIXAMO.len();
         assert_eq!(found["aa"], vec![(body, 3)]);
         assert_eq!(found["blink"], vec![(body, 1), (body, 2)], "both eyes make a blink");
+        // Two shapes for one sound: one is taken, VRChat's before another.
+        let found = expressions(&character(&MIXAMO, &["mouth_a", "vrc.v_aa", "mouth_o"]));
+        assert_eq!((found["aa"].clone(), found["oh"].clone()), (vec![(body, 1)], vec![(body, 2)]));
     }
 
     #[test]

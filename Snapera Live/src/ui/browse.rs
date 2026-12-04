@@ -1,4 +1,4 @@
-//! The Browse section: search Poly Haven, Poly Pizza, Open Source Avatars, Sketchfab and VRoid Hub, sign in
+//! The Browse section: search Poly Haven, Poly Pizza, Open Source Avatars, Sketchfab, VRoid Hub and the Smithsonian, sign in
 //! to the sites that need it, and download into the library.
 
 use std::collections::HashMap;
@@ -12,7 +12,7 @@ use crate::browse::{Account, Download};
 use crate::browse_api::{Item, Kind, Price, PropKind, Query, Site};
 
 /// BOOTH's 3D characters that mention VRM.
-const BOOTH_VRM: &str = "https://booth.pm/en/browse/3D%20Characters?q=VRM";
+const BOOTH_VRM: &str = "https://booth.pm/en/browse/3D%20Characters";
 
 /// What the Browse section remembers between frames.
 #[derive(Default)]
@@ -20,6 +20,8 @@ pub struct BrowseUi {
     pub query: Query,
     /// Thumbnails, as the interface draws them (by address).
     pub pictures: HashMap<String, egui::TextureHandle>,
+    /// The "More places" list is open.
+    pub places_open: bool,
     /// A new search is due (the filters changed).
     dirty: bool,
     /// Every sign-in shown, not only the ones that need something.
@@ -215,23 +217,11 @@ pub fn browse_section(ui: &mut Ui, l: &Look, state: &mut BrowseUi, kept: &mut cr
             ui.label(
                 RichText::new(
                     "Avatars come from Open Source Avatars (all free) and VRoid Hub as VRM, and from Poly Pizza and Sketchfab as rigged characters \
-                     (made into VRM when downloaded). Props come from Poly Haven and Poly Pizza (all free) and Sketchfab. Only files Snapera can use are shown.",
+                     (made into VRM when downloaded). Props come from Poly Haven, Poly Pizza and the Smithsonian's museum scans (all free) and Sketchfab. Only files Snapera can use are shown.",
                 )
                 .color(l.text_faint)
                 .small(),
             );
-            if q.kind != Some(Kind::Prop) {
-                ui.horizontal_wrapped(|ui| {
-                    if button(ui, l, "More VRM avatars on BOOTH ↗").clicked() {
-                        actions.push(Action::BrowseOpen(BOOTH_VRM.into()));
-                    }
-                    ui.label(
-                        RichText::new("BOOTH (pixiv's shop) has thousands, many free. It has no way for apps to search it, so it opens in your browser: add what you download with \"+ Add avatar\".")
-                            .color(l.text_faint)
-                            .small(),
-                    );
-                });
-            }
             if go || std::mem::take(&mut state.dirty) {
                 actions.push(Action::BrowseSearch(state.query.clone()));
             }
@@ -239,6 +229,7 @@ pub fn browse_section(ui: &mut Ui, l: &Look, state: &mut BrowseUi, kept: &mut cr
     );
 
     accounts_card(ui, l, state, info, actions);
+    more_places(ui, l, state);
 
     // What's found.
     ui.add_space(6.0);
@@ -368,7 +359,7 @@ fn accounts_card(ui: &mut Ui, l: &Look, state: &mut BrowseUi, info: &PanelInfo, 
                 });
             }
             if state.all_sign_ins {
-                row(ui, l, "Poly Haven, Poly Pizza, Open Source Avatars", |ui| {
+                row(ui, l, "Poly Haven, Poly Pizza, Open Source Avatars, Smithsonian", |ui| {
                     ui.label(RichText::new("No account needed").color(l.text_faint).small());
                 });
             }
@@ -617,4 +608,52 @@ pub fn preview_card(ui: &mut Ui, l: &Look, state: &mut BrowseUi, info: &PanelInf
         ui.add_space(8.0);
         item_actions(ui, l, info, &item, actions);
     });
+}
+
+
+/// Places with avatars and props that can't be searched from here (they
+/// have no way for a program to ask): what each has, and a button to
+/// open it. What's downloaded there is added with "Add avatar" or "Add
+/// prop", zip and all. (Only places whose things aren't already found
+/// here: Quaternius, Kenney and KayKit come through Poly Pizza.)
+const PLACES: [(&str, &str, &str); 4] = [
+    ("BOOTH", BOOTH_VRM, "The biggest shop for VRChat and VTuber avatars, many free. Its zips hold a VRM or a Unity package: add the zip as it is."),
+    ("Niconi Solid", "https://3d.nicovideo.jp/", "MMD models (.pmx), free with a Niconico account. Read each model's rules: many forbid changing it or using it to earn."),
+    ("BowlRoll", "https://bowlroll.net/", "More MMD models and stages (.pmx)."),
+    ("Mixamo", "https://www.mixamo.com/", "Adobe's free rigged characters and animations (.fbx), with an Adobe account."),
+];
+
+fn more_places(ui: &mut Ui, l: &Look, state: &mut BrowseUi) {
+    let open = state.places_open;
+    let mut toggle = false;
+    card(
+        ui,
+        l,
+        "More places",
+        |ui| toggle = button(ui, l, if open { "Hide" } else { "Show" }).clicked(),
+        |ui| {
+            if !open {
+                ui.label(RichText::new("BOOTH, Niconi Solid, Mixamo and others that can't be searched from here.").color(l.text_faint).small());
+                return;
+            }
+            ui.add(
+                egui::Label::new(
+                    RichText::new("These can't be searched from here. Open one, download there, then use + Add avatar or + Add prop: Snapera takes the zip as it comes (VRM, Unity package, MMD, FBX, glTF).")
+                        .color(l.text_faint)
+                        .small(),
+                )
+                .wrap(),
+            );
+            for (name, url, what) in PLACES {
+                ui.horizontal(|ui| {
+                    if button(ui, l, format!("Open {name}")).clicked() {
+                        ui.ctx().open_url(egui::OpenUrl::new_tab(url));
+                    }
+                    ui.add(egui::Label::new(RichText::new(what).color(l.text_dim).small()).wrap());
+                });
+            }
+        },
+    );    if toggle {
+        state.places_open = !open;
+    }
 }

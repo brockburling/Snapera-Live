@@ -447,7 +447,7 @@ fn pictures(folder: &Path) -> (HashMap<String, PathBuf>, HashMap<String, PathBuf
 }
 
 /// A picture as PNG (MMD's are often .bmp or .tga, which glTF can't hold).
-fn as_png(path: &Path) -> Option<Vec<u8>> {
+pub(crate) fn as_png(path: &Path) -> Option<Vec<u8>> {
     let data = std::fs::read(path).ok()?;
     if data.starts_with(b"\x89PNG") || data.starts_with(&[0xFF, 0xD8, 0xFF]) {
         return Some(data);

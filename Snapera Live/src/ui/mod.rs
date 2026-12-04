@@ -494,6 +494,7 @@ fn draw_panel(
         // New fonts only take effect from egui's next pass, so draw nothing
         // this frame; drawing now would ask for the bold font too early.
         theme::install_fonts(ctx);
+        add_world_fonts(ctx);
         panel.fonts_installed = true;
         // Developer check: start on a given section (see `devshot`).
         if let Some(file) = crate::devshot::preview_file() {
@@ -1115,5 +1116,30 @@ mod tests {
             ..ThemeSettings::default()
         };
         assert!((ui_zoom(&fixed, DESIGN_SIZE * 2.0) - 1.2).abs() < 1e-6);
+    }
+}
+
+
+/// Adds Windows' own fonts for Japanese, Korean and Chinese after the
+/// app's, so names in those scripts (an avatar's parts and switches, a
+/// model's title) show as written and not as boxes. Each is used only
+/// for letters the app's font lacks; one that isn't on the PC is left
+/// out.
+fn add_world_fonts(ctx: &bevy_egui::egui::Context) {
+    use bevy_egui::egui::epaint::text::{FontInsert, FontPriority, InsertFontFamily};
+    use bevy_egui::egui::{FontData, FontFamily};
+    let folder = std::path::PathBuf::from(std::env::var_os("WINDIR").unwrap_or_else(|| "C:\\Windows".into())).join("Fonts");
+    // (The first of each that's there.)
+    for (name, files) in [("japanese", &["YuGothM.ttc", "meiryo.ttc", "msgothic.ttc"][..]), ("korean", &["malgun.ttf"][..]), ("chinese", &["msyh.ttc", "simsun.ttc"][..])] {
+        let Some(bytes) = files.iter().find_map(|f| std::fs::read(folder.join(f)).ok()) else { continue };
+        ctx.add_font(FontInsert::new(
+            name,
+            FontData::from_owned(bytes),
+            vec![
+                InsertFontFamily { family: FontFamily::Proportional, priority: FontPriority::Lowest },
+                InsertFontFamily { family: FontFamily::Name(theme::BOLD.into()), priority: FontPriority::Lowest },
+                InsertFontFamily { family: FontFamily::Monospace, priority: FontPriority::Lowest },
+            ],
+        ));
     }
 }
