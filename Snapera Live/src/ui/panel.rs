@@ -170,6 +170,8 @@ pub enum Action {
     /// Download the Spout2 plugin for OBS and start its installer (asked
     /// for, and confirmed, in the Spout card).
     InstallObsPlugin,
+    /// Pack the Stream Deck plugin and open it for the Stream Deck app.
+    InstallStreamDeck,
     YouTubeConnect,
     YouTubeDisconnect,
     /// Forget the YouTube sign-in.
@@ -311,6 +313,9 @@ pub struct PanelInfo<'a> {
     /// The Spout2 plugin for OBS: whether it's installed, and where
     /// installing it from Snapera stands.
     pub obs_plugin: (bool, crate::obs_plugin::Install),
+    /// The Stream Deck app and the Snapera plugin: what's on this PC, and
+    /// where installing the plugin stands.
+    pub stream_deck: (crate::streamdeck::Found, crate::streamdeck::Install),
     /// How the last "Fit fingers" went: the prop, the hand, and what to say.
     pub grip_result: Option<(u64, crate::handrig::Side, String)>,
     /// The output suggested for this PC, and why (none: still looking).
@@ -789,7 +794,7 @@ pub fn draw(
                         Section::Props => {
                             props_section(ui, &l, settings, state, info, &mut actions);
                             ui.add_space(10.0);
-                            scene_look_cards(ui, &l, &mut settings.output, &mut settings.background_image, state, info, &mut actions);
+                            scene_look_cards(ui, &l, &mut settings.output, &mut settings.background_image, &mut settings.scene.camera_locked, state, info, &mut actions);
                         }
                         Section::Tracking => {
                             tracking_section(
@@ -997,6 +1002,8 @@ fn then_words(then: &Then) -> String {
         Then::Prop { name, show } => format!("{} {name}", if *show { "show" } else { "hide" }),
         Then::Animation { file } if file.is_empty() => "play an animation (none picked)".to_owned(),
         Then::Animation { file } => format!("play {}", file.rsplit('/').next().unwrap_or(file)),
+        Then::Part { name, .. } if name.is_empty() => "turn a switch of the avatar (none picked)".to_owned(),
+        Then::Part { name, piece, on } => format!("{} {}", match (*piece, *on) { (true, true) => "show", (true, false) => "hide", (false, true) => "turn on", (false, false) => "turn off" }, crate::translate::shown(name)),
         Then::Avatar { file, .. } if file.is_empty() => "switch avatar (none picked)".to_owned(),
         Then::Avatar { file, animation } if animation.is_empty() => format!("switch to {}", crate::settings::avatar_key(file)),
         Then::Avatar { file, animation } => format!("switch to {} and play {}", crate::settings::avatar_key(file), animation.rsplit('/').next().unwrap_or(animation)),
@@ -1489,8 +1496,23 @@ fn trigger_editor(
         Then::Prop { show: false, .. } => 3,
         Then::Animation { .. } => 4,
         Then::Avatar { .. } => 5,
+        Then::Part { piece: false, on: true, .. } => 6,
+        Then::Part { piece: false, on: false, .. } => 7,
+        Then::Part { piece: true, on: true, .. } => 8,
+        Then::Part { piece: true, on: false, .. } => 9,
     };
-    let names = ["Load a scene", "Take a scene's pose", "Show a prop", "Hide a prop", "Play an animation", "Switch to another avatar"];
+    let names = [
+        "Load a scene",
+        "Take a scene's pose",
+        "Show a prop",
+        "Hide a prop",
+        "Play an animation",
+        "Switch to another avatar",
+        "Turn one of the avatar's switches on",
+        "Turn one of the avatar's switches off",
+        "Show a piece of the avatar",
+        "Hide a piece of the avatar",
+    ];
     row(ui, l, "Do", |ui| {
         egui::ComboBox::from_id_salt("trigger_do")
             .width(ui.available_width())
@@ -1502,14 +1524,21 @@ fn trigger_editor(
                         let (file, prop) = match &trigger.then {
                             Then::Scene { file } | Then::Pose { file } => (file.clone(), String::new()),
                             Then::Prop { name, .. } => (String::new(), name.clone()),
-                            Then::Animation { .. } | Then::Avatar { .. } => (String::new(), String::new()),
+                            Then::Animation { .. } | Then::Avatar { .. } | Then::Part { .. } => (String::new(), String::new()),
                         };
                         let clip = match &trigger.then {
                             Then::Animation { file } => file.clone(),
                             Then::Avatar { animation, .. } => animation.clone(),
                             _ => String::new(),
                         };
+                        // (A switch or a piece stays picked between on and
+                        // off, and show and hide.)
+                        let part = match &trigger.then {
+                            Then::Part { name, piece, .. } if *piece == (i >= 8) => name.clone(),
+                            _ => String::new(),
+                        };
                         trigger.then = match i {
+                            6..=9 => Then::Part { name: part, piece: i >= 8, on: i % 2 == 0 },
                             0 => Then::Scene { file },
                             1 => Then::Pose { file },
                             4 => Then::Animation { file: clip },
@@ -1595,6 +1624,26 @@ fn trigger_editor(
                 )
                 .wrap(),
             );
+        }
+        Then::Part { name, piece, .. } => {
+            let has = crate::parts::current();
+            let list: Vec<&String> = if *piece { has.parts.iter().map(|(n, _)| n).collect() } else { has.toggles.iter().map(|t| &t.name).collect() };
+            row(ui, l, if *piece { "Piece" } else { "Switch" }, |ui| {
+                let shown = if name.is_empty() { if *piece { "Pick a piece" } else { "Pick a switch" }.to_owned() } else { crate::translate::shown(name) };
+                egui::ComboBox::from_id_salt("trigger_part").width(ui.available_width()).selected_text(shown).show_ui(ui, |ui| {
+                    for one in &list {
+                        if ui.selectable_label(name == *one, crate::translate::shown(one)).clicked() {
+                            name.clone_from(one);
+                        }
+                    }
+                });
+            });
+            let note = if list.is_empty() && !*piece {
+                "This avatar has no switches of its own. Avatars added from Unity packages bring the ones in their VRChat menu."
+            } else {
+                "Of the avatar in use (Avatar & pose, Parts). On another avatar the trigger does nothing unless it has one of the same name."
+            };
+            ui.add(egui::Label::new(RichText::new(note).color(l.text_faint).small()).wrap());
         }
         Then::Prop { name, .. } => {
             row(ui, l, "Prop", |ui| {
@@ -1755,6 +1804,7 @@ fn scene_look_cards(
     l: &Look,
     output: &mut OutputSettings,
     background_image: &mut String,
+    camera_locked: &mut bool,
     state: &mut PanelState,
     info: &PanelInfo,
     actions: &mut Vec<Action>,
@@ -1764,12 +1814,14 @@ fn scene_look_cards(
         egui::Label::new(RichText::new("Part of the scene: saved with it, and brought back when it's loaded.").color(l.text_faint).small()).wrap(),
     );
     ui.add_space(6.0);
+    let mut locked = *camera_locked;
     card(
         ui,
         l,
         "Framing",
-        |_| {},
+        |ui| lock_toggle(ui, l, Locks::Camera, &mut locked),
         |ui| {
+            ui.add_enabled_ui(!*camera_locked, |ui| {
             slider_row(
                 ui,
                 l,
@@ -1800,6 +1852,7 @@ fn scene_look_cards(
             slider_row(ui, l, "Turn", &mut output.camera_yaw, -180.0..=180.0, "°", 0);
             slider_row(ui, l, "Tilt", &mut output.camera_pitch, -60.0..=60.0, "°", 0);
             slider_row(ui, l, "Side", &mut output.camera_side, -2.0..=2.0, " m", 2);
+            });
             ui.add(
                 egui::Label::new(
                     RichText::new("Turn and Tilt move the camera round the avatar; Side slides it. By mouse, over the picture: hold the right button to turn, the middle one (or Shift and the right) to slide, Shift and the wheel for nearer and farther. Dragging the avatar and the face cutouts are made for the view from the front.")
@@ -1810,6 +1863,7 @@ fn scene_look_cards(
             );
         },
     );
+    *camera_locked = locked;
     ui.add_space(10.0);
     card(
         ui,
@@ -2142,7 +2196,7 @@ fn triggers_section(
                 )
                 .wrap(),
             );
-            if settings.control.api {
+            if settings.control.listening() {
                 if let Some(problem) = info.control_problem {
                     ui.label(RichText::new(problem).color(l.warn).small());
                 }
@@ -2155,7 +2209,31 @@ fn triggers_section(
                         }
                     });
                 }
+                // Without a trigger: one thing, by its name.
+                ui.add_space(4.0);
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(
+                            "Or one thing directly, with no trigger to make: change \"trigger\" in the address to scene, pose, prop, animation, avatar, switch (the avatar's own, like hat off) or piece, then its name. A prop, switch or piece goes the other way each time; add /show or /hide (/on or /off) to say which.",
+                        )
+                        .color(l.text_faint)
+                        .small(),
+                    )
+                    .wrap(),
+                );
+                let base = format!("http://127.0.0.1:{}", crate::shortcuts::API_PORT);
+                let example = settings.props.first().map_or_else(|| format!("{base}/scene/<name>"), |p| format!("{base}/prop/{}/hide", p.name.trim().replace(' ', "%20")));
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(&example).color(l.text_dim).small());
+                    if button(ui, l, "Copy").clicked() {
+                        ui.ctx().copy_text(example.clone());
+                    }
+                });
             }
+            ui.add_space(8.0);
+            ui.separator();
+            ui.add_space(4.0);
+            stream_deck_rows(ui, l, settings, info, actions);
         });
     }
     ui.add_space(10.0);
@@ -2543,12 +2621,64 @@ fn output_image(ui: &mut Ui, rect: egui::Rect, info: &PanelInfo, rounding: egui:
     }
 }
 
+
+/// The Stream Deck switch, what's on this PC, and installing the plugin
+/// (in Triggers, and in the setup wizard).
+pub(crate) fn stream_deck_rows(ui: &mut Ui, l: &Look, settings: &mut Settings, info: &PanelInfo, actions: &mut Vec<Action>) {
+    use crate::streamdeck::Install;
+    let (found, install) = &info.stream_deck;
+    row(ui, l, "Stream Deck", |ui| {
+        toggle(ui, l, &mut settings.control.stream_deck);
+        ui.label(RichText::new("Buttons for Snapera on a Stream Deck").color(l.text_dim).small());
+    });
+    let bundled = crate::streamdeck::version();
+    let (said, can_install) = match (found.app, &found.plugin) {
+        (false, _) => (
+            format!("No Stream Deck app found on this PC. The Snapera plugin needs Elgato's Stream Deck app, version {} or newer.", crate::streamdeck::NEEDS),
+            false,
+        ),
+        (true, None) => ("The Stream Deck app is on this PC; the Snapera plugin isn't in it yet.".to_owned(), true),
+        (true, Some(v)) if *v != bundled => (format!("The Snapera plugin {v} is in the Stream Deck app; this Snapera has {bundled}."), true),
+        (true, Some(v)) => (format!("The Snapera plugin {v} is in the Stream Deck app: find Snapera Live in its list of actions."), false),
+    };
+    ui.add(egui::Label::new(RichText::new(said).color(l.text_faint).small()).wrap());
+    if found.app {
+        ui.horizontal(|ui| {
+            let label = if found.plugin.is_some() { "Install the plugin again" } else { "Install the plugin" };
+            let label = if can_install && found.plugin.is_some() { "Update the plugin" } else { label };
+            if button(ui, l, label).clicked() {
+                actions.push(Action::InstallStreamDeck);
+            }
+            match install {
+                Install::Started if found.plugin.is_none() => {
+                    ui.label(RichText::new("Opened: say yes in the Stream Deck app").color(l.accent).small());
+                }
+                Install::Failed(why) => {
+                    ui.label(RichText::new(why).color(l.warn).small());
+                }
+                _ => {}
+            }
+        });
+    }
+    if settings.control.stream_deck {
+        ui.add(
+            egui::Label::new(
+                RichText::new("On a button: pick what it does (a trigger, a scene, a prop, an animation, an avatar, or one of the avatar's switches) and which, from Snapera's own lists. Buttons for a prop or a switch light up while it's on. Snapera has to be running for them to work.")
+                    .color(l.text_faint)
+                    .small(),
+            )
+            .wrap(),
+        );
+    }
+}
+
 /// The live output beside the settings.
 /// What a lock switch locks.
 #[derive(Clone, Copy)]
 enum Locks {
     Avatar,
     Scene,
+    Camera,
 }
 
 /// A lock's name with a switch: locks the avatar's placement, or the props.
@@ -2564,6 +2694,12 @@ fn lock_toggle(ui: &mut Ui, l: &Look, what: Locks, locked: &mut bool) {
             "Scene locked",
             "Lock the props where they are: no dragging, no arrows or circles, no resizing, \
              re-attaching or deleting. Showing and hiding still works.",
+        ),
+        Locks::Camera => (
+            "Camera lock",
+            "Camera locked",
+            "Lock the camera where it is: no turning, sliding or zooming by mouse over the picture, \
+             and its Framing sliders greyed out. Loading a scene still brings its camera.",
         ),
     };
     toggle(ui, l, locked).on_hover_text(hint);
@@ -2784,7 +2920,7 @@ fn prop_handles(
 /// and Shift with the wheel brings it nearer or farther. It writes the
 /// scene's Framing, as the sliders do. Returns whether it has the mouse.
 fn camera_by_mouse(ui: &mut Ui, image: egui::Rect, response: &egui::Response, settings: &mut Settings) -> bool {
-    if settings.scene.locked {
+    if settings.scene.camera_locked {
         return false;
     }
     let held_id = ui.id().with("camera_by_mouse");
@@ -2995,18 +3131,8 @@ fn output_card(
                 ui.ctx().request_repaint();
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.label(
-                    RichText::new(match (settings.avatar.locked, settings.scene.locked) {
-                        (true, true) => "Nothing can be moved",
-                        (true, false) => "Drag a prop to move it · scroll to resize · a selected prop has arrows and circles",
-                        (false, true) => "Drag the avatar to move it · scroll to resize",
-                        (false, false) => {
-                            "Drag the avatar or a prop to move it · scroll to resize · a selected prop has arrows and circles"
-                        }
-                    })
-                    .color(l.text_faint)
-                    .small(),
-                );
+                ui.add_space(6.0);
+                lock_toggle(ui, l, Locks::Camera, &mut settings.scene.camera_locked);
                 ui.add_space(6.0);
                 lock_toggle(ui, l, Locks::Scene, &mut settings.scene.locked);
                 ui.add_space(6.0);
@@ -3246,6 +3372,10 @@ fn top_bar(
             ui.label(RichText::new("Face cutouts").color(l.text_dim));
             toggle(ui, l, &mut settings.cutouts.enabled)
                 .on_hover_text("Show your real eyes and mouth on the avatar. Turns voice lip sync off.");
+            ui.add_space(12.0);
+            ui.label(RichText::new("Voice").color(l.text_dim));
+            toggle(ui, l, &mut settings.voice.enabled)
+                .on_hover_text("Voice lip sync: the mouth follows your voice through the microphone. Off, Snapera doesn't listen to the microphone at all.");
         });
     });
 }
@@ -3505,7 +3635,9 @@ fn shortcuts_legend(ui: &mut Ui, l: &Look, area: egui::Rect, settings: &mut Sett
         ("R", "Turn around"),
     ];
     keys.extend([("Drag", "Move"), ("Scroll", "Resize"), ("Click prop", "Edit it")]);
-    keys.extend([("Right-drag", "Turn camera"), ("Middle-drag", "Slide camera"), ("Shift + scroll", "Camera distance")]);
+    if !settings.scene.camera_locked {
+        keys.extend([("Right-drag", "Turn camera"), ("Middle-drag", "Slide camera"), ("Shift + scroll", "Camera distance")]);
+    }
     keys.extend([("Ctrl + scroll", "UI size"), ("H", "Hide this")]);
 
     // Lay the chips out left to right, wrapping, then draw from the bottom up.

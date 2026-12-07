@@ -149,8 +149,9 @@ this order:
    controllers and trackers through SteamVR, full body. Can't be tested
    without a headset: the user tests.
 5. **Control from outside**: keys and a local address that set off
-   triggers are in (1.6.0). Left: setting a scene, pose or prop directly
-   by address, and a Stream Deck plugin.
+   triggers are in (1.6.0), and a scene, pose, prop, animation, avatar
+   or switch directly by address (1.16.0), and a Stream Deck plugin
+   (1.17.0, untested on a real Stream Deck).
 - Also open: logging short freezes; Sketchfab sign-in (waiting on
   Sketchfab); pixiv's approval for VRoid Hub; Google verification and a
   larger YouTube allowance (the user applies).

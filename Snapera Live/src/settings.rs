@@ -61,6 +61,14 @@ pub struct Settings {
     /// `props`, `scene`, `pose` and `avatar`.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub avatar_states: BTreeMap<String, AvatarState>,
+    /// A trigger is about to switch to another avatar for a while (see
+    /// `swap_avatar_state`). Not kept.
+    #[serde(skip)]
+    pub visiting: bool,
+    /// While a trigger's visit to another avatar lasts: that avatar's own
+    /// triggers, put by until it's left. Not kept.
+    #[serde(skip)]
+    pub visited_triggers: Option<Option<Vec<crate::triggers::Trigger>>>,
 }
 
 /// One avatar's scene, pose and placement, kept while another avatar is in
@@ -903,6 +911,10 @@ pub struct SceneSettings {
     /// Props can't be moved, turned, resized, re-attached or deleted (no
     /// dragging, no handles, their sliders greyed out).
     pub locked: bool,
+    /// The camera can't be moved: not by mouse over the picture, and its
+    /// Framing sliders greyed out. (Loading a scene still sets it.)
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub camera_locked: bool,
 }
 
 pub use snapera_shared::LIMBS;
@@ -1140,6 +1152,12 @@ impl Settings {
         }
         let next = self.avatar_states.remove(&new).unwrap_or_default();
         let look = SceneLook::of_settings(self);
+        // A trigger's visit to another avatar (it switches, plays
+        // something, comes back): the triggers stay those of the avatar
+        // it left, on the Triggers page and for what can go off, and the
+        // visited avatar's own wait untouched.
+        let leaving = self.visited_triggers.take();
+        let entering = std::mem::take(&mut self.visiting);
         let previous = AvatarState {
             scene: std::mem::replace(&mut self.scene, next.scene),
             props: std::mem::replace(&mut self.props, next.props),
@@ -1152,7 +1170,10 @@ impl Settings {
             pose: std::mem::replace(&mut self.pose, next.pose),
             cutouts: Some(self.cutouts),
             tracking: Some(AvatarTracking::of(&self.tracking)),
-            triggers: Some(self.triggers.clone()),
+            triggers: match &leaving {
+                Some(own) => own.clone(),
+                None => Some(self.triggers.clone()),
+            },
             look: Some(look),
         };
         // Its own camera, lights and background; one never used starts
@@ -1176,7 +1197,11 @@ impl Settings {
         }
         // Its own triggers: a trigger belongs to the avatar it was made
         // on, and one with none has none (they can be imported).
-        self.triggers = next.triggers.unwrap_or_default();
+        if entering {
+            self.visited_triggers = Some(next.triggers);
+        } else if leaving.is_none() {
+            self.triggers = next.triggers.unwrap_or_default();
+        }
         self.avatar_states.insert(old, previous);
     }
 
@@ -1520,6 +1545,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_triggers_visit_to_another_avatar_keeps_the_triggers() {
+        let trigger = |name: &str| crate::triggers::Trigger { name: name.into(), ..Default::default() };
+        let mut s = Settings::default();
+        s.triggers = vec![trigger("dance")];
+        s.avatar_states.insert("b".into(), AvatarState { triggers: Some(vec![trigger("wave")]), ..Default::default() });
+        // The visit: the triggers stay the first avatar's.
+        s.visiting = true;
+        s.swap_avatar_state("avatars/a.vrm", "avatars/b.vrm");
+        assert_eq!(s.triggers[0].name, "dance");
+        // Back: still its own, and the visited one's are as they were.
+        s.swap_avatar_state("avatars/b.vrm", "avatars/a.vrm");
+        assert_eq!(s.triggers[0].name, "dance");
+        assert_eq!(s.avatar_states["b"].triggers.as_ref().unwrap()[0].name, "wave");
+        // Switched by hand: each avatar's own.
+        s.swap_avatar_state("avatars/a.vrm", "avatars/b.vrm");
+        assert_eq!(s.triggers[0].name, "wave");
+    }
+
+    #[test]
     fn each_avatar_keeps_its_own_camera() {
         let mut s = Settings::default();
         s.output.camera_yaw = 30.0;
@@ -1817,4 +1861,17 @@ mod tests {
         let back: Settings = serde_json::from_str(old).expect("deserialize");
         assert_eq!(back.avatar.file, "avatars/Kaiju.vrm");
     }
+    #[test]
+    fn the_camera_lock_is_kept_and_left_out_when_off() {
+        let mut s = Settings::default();
+        let text = serde_json::to_string(&s.scene).unwrap();
+        assert!(!text.contains("camera_locked"), "{text}");
+        s.scene.camera_locked = true;
+        let back: SceneSettings = serde_json::from_str(&serde_json::to_string(&s.scene).unwrap()).unwrap();
+        assert!(back.camera_locked && !back.locked);
+        // Older settings without it: unlocked.
+        let old: SceneSettings = serde_json::from_str(r#"{"name":"Desk","locked":true}"#).unwrap();
+        assert!(old.locked && !old.camera_locked);
+    }
+
 }

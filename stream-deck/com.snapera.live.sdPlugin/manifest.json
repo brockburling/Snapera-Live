@@ -1,0 +1,46 @@
+{
+  "$schema": "https://schemas.elgato.com/streamdeck/plugins/manifest.json",
+  "UUID": "com.snapera.live",
+  "Name": "Snapera Live",
+  "Version": "1.0.0.0",
+  "Author": "Snapera",
+  "Description": "Buttons for Snapera Live: set off a trigger, load a scene or a pose, show or hide a prop, play an animation, switch avatar, or flip one of the avatar's own switches. Snapera Live has to be running on this computer.",
+  "URL": "https://github.com/brockburling/Snapera-Live",
+  "Icon": "imgs/plugin",
+  "Category": "Snapera Live",
+  "CategoryIcon": "imgs/category",
+  "CodePath": "plugin.html",
+  "SDKVersion": 2,
+  "Software": {
+    "MinimumVersion": "5.0"
+  },
+  "OS": [
+    {
+      "Platform": "windows",
+      "MinimumVersion": "10"
+    }
+  ],
+  "Actions": [
+    {
+      "UUID": "com.snapera.live.button",
+      "Name": "Snapera",
+      "Tooltip": "Set off a trigger, or load a scene, show a prop, switch avatar and more",
+      "Icon": "imgs/action",
+      "PropertyInspectorPath": "pi.html",
+      "SupportedInMultiActions": true,
+      "States": [
+        {
+          "Image": "imgs/key",
+          "TitleAlignment": "bottom",
+          "FontSize": 11
+        },
+        {
+          "Image": "imgs/key-on",
+          "TitleAlignment": "bottom",
+          "FontSize": 11
+        }
+      ],
+      "DisableAutomaticStates": true
+    }
+  ]
+}

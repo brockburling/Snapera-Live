@@ -96,6 +96,8 @@ pub fn unpack_into(package: &Path, into: &Path, left: &mut u64) -> Result<(), St
     // Per id: where it goes, and its bytes.
     let mut names: HashMap<String, String> = HashMap::new();
     let mut assets: HashMap<String, std::ops::Range<usize>> = HashMap::new();
+    // (A model's settings: they can list the ids of its parts.)
+    let mut metas: HashMap<String, std::ops::Range<usize>> = HashMap::new();
     for (name, bytes) in tar_files(&tar) {
         let name = name.trim_start_matches("./").replace('\\', "/");
         let Some((id, what)) = name.split_once('/') else { continue };
@@ -107,6 +109,9 @@ pub fn unpack_into(package: &Path, into: &Path, left: &mut u64) -> Result<(), St
             }
             "asset" => {
                 assets.insert(id.to_owned(), bytes);
+            }
+            "asset.meta" => {
+                metas.insert(id.to_owned(), bytes);
             }
             _ => {}
         }
@@ -121,6 +126,11 @@ pub fn unpack_into(package: &Path, into: &Path, left: &mut u64) -> Result<(), St
             std::fs::create_dir_all(folder).map_err(|e| e.to_string())?;
         }
         std::fs::write(&to, &tar[bytes]).map_err(|e| e.to_string())?;
+        if to.extension().is_some_and(|e| e.eq_ignore_ascii_case("fbx"))
+            && let Some(meta) = metas.get(&id)
+        {
+            let _ = std::fs::write(PathBuf::from(format!("{}.meta", to.display())), &tar[meta.clone()]);
+        }
         // (Unity's files name each other by these ids, not by path.)
         if let Ok(from) = to.strip_prefix(into) {
             ids.push_str(&format!("{id}\t{}\n", from.to_string_lossy().replace('\\', "/")));
@@ -738,6 +748,137 @@ fn whole_prefab(text: &str, other: &dyn Fn(&str) -> Option<String>, deep: usize)
     Some(out)
 }
 
+/// The 64-bit xxHash of some bytes (seed 0): how Unity numbers the parts
+/// of a model it imports (see `model_as_prefab`).
+fn xxh64(data: &[u8]) -> u64 {
+    const P1: u64 = 11400714785074694791;
+    const P2: u64 = 14029467366897019727;
+    const P3: u64 = 1609587929392839161;
+    const P4: u64 = 9650029242287828579;
+    const P5: u64 = 2870177450012600261;
+    let word = |at: usize| u64::from_le_bytes(data[at..at + 8].try_into().expect("eight bytes"));
+    let round = |acc: u64, input: u64| acc.wrapping_add(input.wrapping_mul(P2)).rotate_left(31).wrapping_mul(P1);
+    let (n, mut i) = (data.len(), 0);
+    let mut h = if n >= 32 {
+        let mut v = [P1.wrapping_add(P2), P2, 0, 0u64.wrapping_sub(P1)];
+        while i + 32 <= n {
+            for (k, v) in v.iter_mut().enumerate() {
+                *v = round(*v, word(i + 8 * k));
+            }
+            i += 32;
+        }
+        let mut h = v[0].rotate_left(1).wrapping_add(v[1].rotate_left(7)).wrapping_add(v[2].rotate_left(12)).wrapping_add(v[3].rotate_left(18));
+        for v in v {
+            h = (h ^ round(0, v)).wrapping_mul(P1).wrapping_add(P4);
+        }
+        h
+    } else {
+        P5
+    };
+    h = h.wrapping_add(n as u64);
+    while i + 8 <= n {
+        h = (h ^ round(0, word(i))).rotate_left(27).wrapping_mul(P1).wrapping_add(P4);
+        i += 8;
+    }
+    if i + 4 <= n {
+        let four = u64::from(u32::from_le_bytes(data[i..i + 4].try_into().expect("four bytes")));
+        h = (h ^ four.wrapping_mul(P1)).rotate_left(23).wrapping_mul(P2).wrapping_add(P3);
+        i += 4;
+    }
+    while i < n {
+        h = (h ^ u64::from(data[i]).wrapping_mul(P5)).rotate_left(11).wrapping_mul(P1);
+        i += 1;
+    }
+    h ^= h >> 33;
+    h = h.wrapping_mul(P2);
+    h ^= h >> 29;
+    h = h.wrapping_mul(P3);
+    h ^ (h >> 32)
+}
+
+/// A model written out as a prefab would have it: an object and its place
+/// for every node, a renderer for every mesh, each under the id Unity
+/// gives it. A prefab made straight from a model (and changed, added to)
+/// speaks of the model's parts by those ids alone; with this for what
+/// it's changes to, it reads like any other variant.
+///
+/// The ids: older Unity lists them in the model's `.meta` (`meta`), by
+/// name. Newer Unity (2019.3 on) works each out from the part's kind and
+/// name ("Type:Mesh->Body0", hashed; the number counts parts of that kind
+/// with the same name). That was checked against one avatar's meshes; for
+/// objects, places and renderers it's taken to be the same.
+fn model_as_prefab(json: &serde_json::Value, meta: &str) -> String {
+    let nodes = json["nodes"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+    // The table, where there is one: ids by (kind, name). The kind is the
+    // id's hundred-thousands (1 object, 4 place, 137 and 23 renderers).
+    let mut listed: HashMap<(u64, String), String> = HashMap::new();
+    let mut first: Option<&str> = None;
+    for line in meta.lines().map(str::trim) {
+        // (Old: `100000: Armature`. Later: `- first: {1: 100000}` then
+        // `second: Armature`.)
+        if let Some(pair) = line.strip_prefix("- first:") {
+            first = pair.trim().trim_matches(|c| c == '{' || c == '}').split(':').nth(1).map(str::trim);
+        } else if let (Some(name), Some(id)) = (line.strip_prefix("second:"), first.take()) {
+            if let Ok(number) = id.parse::<u64>() {
+                listed.insert((number / 100_000, unquoted(name)), id.to_owned());
+            }
+        } else if let Some((id, name)) = line.split_once(':').filter(|(id, _)| id.len() >= 6 && id.chars().all(|c| c.is_ascii_digit())) {
+            if let Ok(number) = id.parse::<u64>() {
+                listed.insert((number / 100_000, unquoted(name)), id.to_owned());
+            }
+        }
+    }
+    // (The number after a name counts parts of that kind so named.)
+    let mut seen: HashMap<(&'static str, String), usize> = HashMap::new();
+    let mut id_of = |kind: &'static str, class: u64, name: &str| -> String {
+        if let Some(id) = listed.get(&(class, name.to_owned())) {
+            return id.clone();
+        }
+        let count = seen.entry((kind, name.to_owned())).or_insert(0);
+        let id = xxh64(format!("Type:{kind}->{name}{count}").as_bytes()) as i64;
+        *count += 1;
+        // (Unity writes them as signed numbers.)
+        id.to_string()
+    };
+    let parent: HashMap<usize, usize> = nodes.iter().enumerate().flat_map(|(i, n)| n["children"].as_array().into_iter().flatten().filter_map(move |c| Some((c.as_u64()? as usize, i)))).collect();
+    let ids: Vec<Option<(String, String, String)>> = nodes
+        .iter()
+        .map(|n| {
+            let name = n["name"].as_str()?;
+            let renderer = if n["skin"].is_u64() { ("SkinnedMeshRenderer", 137) } else { ("MeshRenderer", 23) };
+            Some((id_of("GameObject", 1, name), id_of("Transform", 4, name), id_of(renderer.0, renderer.1, name)))
+        })
+        .collect();
+    let mut out = String::from("%YAML 1.1");
+    for (i, node) in nodes.iter().enumerate() {
+        let (Some((object, place, renderer)), Some(name)) = (&ids[i], node["name"].as_str()) else { continue };
+        let above = parent.get(&i).and_then(|p| ids[*p].as_ref()).map_or("0", |(_, place, _)| place.as_str());
+        let number = |v: &serde_json::Value, or: f64| v.as_f64().unwrap_or(or);
+        // (As Unity has turns and places: mirrored.)
+        let (r, t) = (&node["rotation"], &node["translation"]);
+        out.push_str(&format!(
+            "\n--- !u!1 &{object}\nGameObject:\n  m_Name: {name}\n  m_IsActive: 1\n--- !u!4 &{place}\nTransform:\n  m_GameObject: {{fileID: {object}}}\n  m_LocalRotation: {{x: {}, y: {}, z: {}, w: {}}}\n  m_LocalPosition: {{x: {}, y: {}, z: {}}}\n  m_LocalScale: {{x: 1, y: 1, z: 1}}\n  m_Father: {{fileID: {above}}}",
+            number(&r[0], 0.0),
+            -number(&r[1], 0.0),
+            -number(&r[2], 0.0),
+            number(&r[3], 1.0),
+            -number(&t[0], 0.0),
+            number(&t[1], 0.0),
+            number(&t[2], 0.0),
+        ));
+        if let Some(mesh) = node["mesh"].as_u64() {
+            let class = if node["skin"].is_u64() { 137 } else { 23 };
+            out.push_str(&format!("\n--- !u!{class} &{renderer}\nRenderer:\n  m_GameObject: {{fileID: {object}}}\n  m_Enabled: 1\n  m_Materials:"));
+            for _ in 0..json["meshes"][mesh as usize]["primitives"].as_array().map_or(0, Vec::len) {
+                out.push_str("\n  - {fileID: 0}");
+            }
+            out.push_str("\n  m_StaticBatchInfo:");
+        }
+    }
+    out.push('\n');
+    out
+}
+
 /// What a Unity package's unpacked files say about a model among them.
 struct Package {
     /// The package's files by their ids in it.
@@ -751,6 +892,9 @@ struct Package {
     model_id: Option<String>,
     /// The folder everything was unpacked into.
     root: PathBuf,
+    /// The model itself written out as a prefab would have it (see
+    /// `model_as_prefab`), for prefabs that are changes to the model.
+    model_text: Option<String>,
 }
 
 impl Package {
@@ -785,7 +929,7 @@ impl Package {
             (LESSER.iter().any(|w| low.contains(w)), low.len(), low)
         });
         let model_id = by_id.iter().find(|(_, path)| path.as_path() == model).map(|(id, _)| id.clone());
-        Some(Self { by_id, mats, prefabs, model_id, root: root.to_path_buf() })
+        Some(Self { by_id, mats, prefabs, model_id, root: root.to_path_buf(), model_text: None })
     }
 
     /// The prefab that holds this model whole, in text.
@@ -798,11 +942,31 @@ impl Package {
         self.prefab_at().map(|(_, text)| text)
     }
 
+    /// The same, knowing the model as it was read (its glTF): a prefab
+    /// that is changes to the model itself can then be read too.
+    fn around_model(model: &Path, glb: &[u8]) -> Option<Self> {
+        let mut package = Self::around(model)?;
+        if let Ok(doc) = snapera_shared::edits::GlbDoc::parse(glb) {
+            let meta = std::fs::read_to_string(PathBuf::from(format!("{}.meta", model.display()))).unwrap_or_default();
+            package.model_text = Some(model_as_prefab(&doc.json, &meta));
+        }
+        Some(package)
+    }
+
+    /// Another file of the package as a prefab's text: a prefab, or the
+    /// model itself.
+    fn as_prefab(&self, guid: &str) -> Option<String> {
+        if self.model_id.as_deref() == Some(guid) {
+            return self.model_text.clone();
+        }
+        self.by_id.get(guid).filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("prefab"))).and_then(|p| std::fs::read_to_string(p).ok())
+    }
+
     /// One prefab's text whole (a variant with its changes made), if it
     /// holds this model.
     fn whole(&self, path: &Path) -> Option<String> {
         let id = self.model_id.as_deref()?;
-        let other = |guid: &str| self.by_id.get(guid).filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("prefab"))).and_then(|p| std::fs::read_to_string(p).ok());
+        let other = |guid: &str| self.as_prefab(guid);
         let text = std::fs::read_to_string(path).ok().filter(|t| t.starts_with("%YAML"))?;
         let text = whole_prefab(&text, &other, 0).unwrap_or(text);
         (text.contains(id) && !prefab_names(&text).is_empty()).then_some(text)
@@ -822,7 +986,7 @@ impl Package {
         {
             return Some((chosen, text));
         }
-        let other = |guid: &str| self.by_id.get(guid).filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("prefab"))).and_then(|p| std::fs::read_to_string(p).ok());
+        let other = |guid: &str| self.as_prefab(guid);
         let mut best: Option<(bool, usize, String, PathBuf)> = None;
         for path in &self.prefabs {
             let Ok(text) = std::fs::read_to_string(path) else { continue };
@@ -870,7 +1034,7 @@ pub(crate) const LESSER: [&str; 5] = ["quest", "android", "fallback", "mobile", 
 /// bones, and how they move. Returns how many springs were made (none:
 /// the bones' names decide, as for any other character).
 pub fn sway_bones(glb: &mut Vec<u8>, model: &Path) -> usize {
-    let Some(prefab) = Package::around(model).and_then(|p| p.prefab()) else { return 0 };
+    let Some(prefab) = Package::around_model(model, glb).and_then(|p| p.prefab()) else { return 0 };
     let sways = prefab_sways(&prefab);
     if sways.is_empty() {
         return 0;
@@ -1049,6 +1213,31 @@ fn clip_holds(clip: &str) -> Vec<(String, String, String, f32)> {
     out
 }
 
+/// The materials an animation clip puts on things: (the object's path,
+/// which of its materials, the material's id in the package).
+fn clip_swaps(clip: &str) -> Vec<(String, usize, String)> {
+    let mut out = Vec::new();
+    let mut material: Option<String> = None;
+    let mut slot: Option<usize> = None;
+    let mut path: Option<String> = None;
+    for line in clip.lines().skip_while(|l| l.trim() != "m_PPtrCurves:").skip(1).take_while(|l| l.starts_with("  - ") || l.starts_with("    ")) {
+        let line = line.trim();
+        if let Some(v) = line.trim_start_matches("- ").strip_prefix("value:").filter(|_| material.is_none()) {
+            material = v.split("guid:").nth(1).map(|g| g.trim().chars().take_while(char::is_ascii_hexdigit).collect());
+        } else if let Some(a) = line.strip_prefix("attribute:") {
+            slot = unquoted(a).strip_prefix("m_Materials.Array.data[").and_then(|n| n.trim_end_matches(']').parse().ok());
+        } else if let Some(p) = line.strip_prefix("path:") {
+            path = Some(unquoted(p));
+        } else if line.starts_with("classID:") {
+            if let (Some(material), Some(slot), Some(path)) = (material.take(), slot.take(), path.take()) {
+                out.push((path, slot, material));
+            }
+            (material, slot, path) = (None, None, None);
+        }
+    }
+    out
+}
+
 /// When an animator goes to each of its clips: for every way into a
 /// state that plays a clip, each thing it waits for: (the setting's name,
 /// how it's compared as Unity numbers it, with what, the clip's id, how
@@ -1126,7 +1315,7 @@ fn menu_switches(menu: &str, text_of: &dyn Fn(&str) -> Option<String>, under: &[
 /// VRChat menu that show and hide parts or set shapes, and its eyes.
 /// Returns (parts off, switches).
 pub fn extras(glb: &mut Vec<u8>, model: &Path) -> (usize, usize) {
-    let Some(package) = Package::around(model) else { return (0, 0) };
+    let Some(package) = Package::around_model(model, glb) else { return (0, 0) };
     let Some((at, prefab)) = package.prefab_at() else { return (0, 0) };
     let Ok(mut doc) = snapera_shared::edits::GlbDoc::parse(glb) else { return (0, 0) };
     let places = prefab_places(&prefab);
@@ -1237,10 +1426,27 @@ pub fn extras(glb: &mut Vec<u8>, model: &Path) -> (usize, usize) {
         }
         found
     };
-    let held = |clips: &[&String]| -> (Vec<(String, usize, f32)>, Vec<(String, bool)>) {
+    // (Which material file each piece of each mesh has, as the prefab
+    // has them.)
+    let slot_files: HashMap<String, Vec<Option<PathBuf>>> = prefab_materials(&prefab).into_iter().map(|(mesh, ids)| (mesh, ids.iter().map(|id| package.by_id.get(id).cloned()).collect())).collect();
+    // A material a switch wants on a piece of a mesh: the mesh, which
+    // piece, the material's file, and the settings of it that the switch
+    // changes (by name: the value).
+    type Wanted = (String, usize, PathBuf, Vec<(String, f32)>);
+    let held = |clips: &[&String]| -> (Vec<(String, usize, f32)>, Vec<(String, bool)>, Vec<Wanted>) {
         let (mut shapes, mut parts) = (Vec::new(), Vec::new());
+        let mut materials: Vec<Wanted> = Vec::new();
         for clip in clips {
             let Some(text) = text_of(clip) else { continue };
+            for (path, slot, id) in clip_swaps(&text) {
+                let mesh = path.rsplit('/').next().unwrap_or(&path);
+                let Some(file) = package.by_id.get(&id).filter(|f| f.extension().is_some_and(|e| e.eq_ignore_ascii_case("mat"))) else { continue };
+                // (Not the one it has anyway.)
+                let has = slot_files.get(mesh).and_then(|s| s.get(slot)).and_then(Option::as_ref);
+                if mesh_nodes.contains_key(mesh) && has != Some(file) && !materials.iter().any(|(m, s, ..)| m == mesh && *s == slot) {
+                    materials.push((mesh.to_owned(), slot, file.clone(), Vec::new()));
+                }
+            }
             for (class, path, what, value) in clip_holds(&text) {
                 let mesh = path.rsplit('/').next().unwrap_or(&path);
                 if let Some(shape) = what.strip_prefix("blendShape.") {
@@ -1255,12 +1461,27 @@ pub fn extras(glb: &mut Vec<u8>, model: &Path) -> (usize, usize) {
                             parts.push((mesh, value > 0.5));
                         }
                     }
+                } else if let Some(setting) = what.strip_prefix("material.") {
+                    // A setting of the mesh's materials (its glow on): on
+                    // each of them that has it, unless it's so already.
+                    for (slot, file) in slot_files.get(mesh).into_iter().flatten().enumerate() {
+                        let Some(file) = file else { continue };
+                        let Ok(now) = std::fs::read(file) else { continue };
+                        let Some(is) = Props(&now).number(setting) else { continue };
+                        match materials.iter_mut().find(|(m, s, ..)| m == mesh && *s == slot) {
+                            Some((.., changes)) => changes.push((setting.to_owned(), value)),
+                            None if (is - value).abs() > 1e-4 => materials.push((mesh.to_owned(), slot, file.clone(), vec![(setting.to_owned(), value)])),
+                            None => {}
+                        }
+                    }
                 }
             }
         }
-        (shapes, parts)
+        (shapes, parts, materials)
     };
-    let mut toggles: Vec<serde_json::Value> = Vec::new();
+    // (First what each switch wants; its materials are made after, when
+    // the model can be written to.)
+    let mut found = Vec::new();
     for (under, name, setting, value) in switches {
         // On: true, or equal to its value, or past it. Off: the others.
         let is_on = |mode: u32, with: f32| mode == 1 || (mode == 6 && (with - value).abs() < 1e-4) || (mode == 3 && with < value);
@@ -1275,20 +1496,60 @@ pub fn extras(glb: &mut Vec<u8>, model: &Path) -> (usize, usize) {
             clips.dedup();
             clips
         };
-        let (on_shapes, on_parts) = held(&pick(true));
-        let (off_shapes, off_parts) = held(&pick(false));
+        let (on_shapes, on_parts, on_materials) = held(&pick(true));
+        let (off_shapes, off_parts, off_materials) = held(&pick(false));
         // Only a switch that changes something Snapera can show.
         let changes = on_shapes.iter().any(|(m, i, v)| off_shapes.iter().find(|(om, oi, _)| om == m && oi == i).map_or(*v > 0.01, |(_, _, ov)| (ov - v).abs() > 0.01))
-            || on_parts.iter().any(|(m, shown)| off_parts.iter().find(|(om, _)| om == m).is_none_or(|(_, other)| other != shown));
+            || on_parts.iter().any(|(m, shown)| off_parts.iter().find(|(om, _)| om == m).is_none_or(|(_, other)| other != shown))
+            || on_materials.iter().any(|on| !off_materials.contains(on));
         if !changes {
             continue;
         }
+        let starts_on = starts.get(&setting).is_some_and(|start| (start - value).abs() < 1e-4);
+        found.push((under, name, starts_on, (on_shapes, on_parts, on_materials), (off_shapes, off_parts, off_materials)));
+    }
+    // The materials the switches want, each made once: the piece's own
+    // material again, dressed from the other file (or the same file with
+    // the settings changed).
+    let mut made: Vec<(PathBuf, Vec<(String, f32)>, usize)> = Vec::new();
+    let mut pictures = HashMap::new();
+    let mut material_for = |doc: &mut snapera_shared::edits::GlbDoc, wanted: &Wanted| -> Option<(String, usize, usize)> {
+        let (mesh, slot, file, changes) = wanted;
+        if let Some((.., index)) = made.iter().find(|(f, c, _)| f == file && c == changes) {
+            return Some((mesh.clone(), *slot, *index));
+        }
+        let own = doc.json["meshes"][*mesh_nodes.get(mesh)?]["primitives"][*slot]["material"].as_u64()? as usize;
+        let mut data = std::fs::read(file).ok()?;
+        // (In a material's text: `- _UseEmission: 0`.)
+        if !changes.is_empty() {
+            let mut text = String::from_utf8(data).ok()?;
+            for (setting, value) in changes {
+                let key = format!("- {setting}:");
+                let start = text.find(&key)? + key.len();
+                let end = start + text[start..].find('\n')?;
+                text.replace_range(start..end, &format!(" {value}"));
+            }
+            data = text.into_bytes();
+        }
+        let mut material = doc.json["materials"][own].clone();
+        material["name"] = file.file_stem().map(|s| s.to_string_lossy().into_owned()).into();
+        let materials = doc.json["materials"].as_array_mut()?;
+        materials.push(material);
+        let index = materials.len() - 1;
+        dress(doc, index, &data, &package.by_id, &mut pictures);
+        made.push((file.clone(), changes.clone(), index));
+        Some((mesh.clone(), *slot, index))
+    };
+    let mut toggles: Vec<serde_json::Value> = Vec::new();
+    for (under, name, starts_on, on, off) in found {
+        let on_materials: Vec<(String, usize, usize)> = on.2.iter().filter_map(|w| material_for(&mut doc, w)).collect();
+        let off_materials: Vec<(String, usize, usize)> = off.2.iter().filter_map(|w| material_for(&mut doc, w)).collect();
         toggles.push(serde_json::json!({
             "name": name,
             "group": under.join(" / "),
-            "starts_on": starts.get(&setting).is_some_and(|start| (start - value).abs() < 1e-4),
-            "on": { "shapes": on_shapes, "parts": on_parts },
-            "off": { "shapes": off_shapes, "parts": off_parts },
+            "starts_on": starts_on,
+            "on": { "shapes": on.0, "parts": on.1, "materials": on_materials },
+            "off": { "shapes": off.0, "parts": off.1, "materials": off_materials },
         }));
     }
     // Its eyes: which bones, and how far they turn each way (the turn
@@ -1325,7 +1586,7 @@ pub fn extras(glb: &mut Vec<u8>, model: &Path) -> (usize, usize) {
 /// mouth's sounds, its blink) the way VRChat names them, so they're found
 /// whatever their maker called them. Returns how many were renamed.
 pub fn face_shapes(glb: &mut Vec<u8>, model: &Path) -> usize {
-    let Some(prefab) = Package::around(model).and_then(|p| p.prefab()) else { return 0 };
+    let Some(prefab) = Package::around_model(model, glb).and_then(|p| p.prefab()) else { return 0 };
     let wanted = prefab_face(&prefab);
     if wanted.is_empty() {
         return 0;
@@ -1353,6 +1614,91 @@ pub fn face_shapes(glb: &mut Vec<u8>, model: &Path) -> usize {
     renamed
 }
 
+/// Gives one of a model's materials what a Unity material's file says:
+/// its color picture, and the toon shading of the shaders Snapera knows.
+/// `pictures`: the pictures taken so far (by their files: the texture
+/// each became, and how it's see-through). Returns whether anything was
+/// set.
+fn dress(doc: &mut snapera_shared::edits::GlbDoc, index: usize, data: &[u8], by_id: &HashMap<String, PathBuf>, pictures: &mut HashMap<PathBuf, (usize, Option<&'static str>)>) -> bool {
+    let props = Props(data);
+    let mut changed = false;
+    // Its color picture, where the file names one.
+    let picture_at = props
+        .text()
+        .and_then(|text| text.split("- _MainTex:").nth(1))
+        .and_then(|after| after.lines().nth(1))
+        .and_then(|line| line.split("guid:").nth(1))
+        .map(|g| g.trim().chars().take_while(char::is_ascii_hexdigit).collect::<String>())
+        .and_then(|id| by_id.get(id.as_str()));
+    // (A picture already taken for another material is used again.)
+    if let Some(&(texture, blend)) = picture_at.and_then(|p| pictures.get(p)) {
+        let material = &mut doc.json["materials"][index];
+        material["pbrMetallicRoughness"]["baseColorTexture"] = serde_json::json!({ "index": texture });
+        material["pbrMetallicRoughness"]["baseColorFactor"] = serde_json::json!([1.0, 1.0, 1.0, 1.0]);
+        if let Some(mode) = blend.filter(|_| material["alphaMode"].is_null()) {
+            material["alphaMode"] = mode.into();
+        }
+        changed = true;
+    } else if let Some((path, picture)) = picture_at.and_then(|path| Some((path, crate::pmx_model::as_png(path)?))) {
+        while !doc.bin.len().is_multiple_of(4) {
+            doc.bin.push(0);
+        }
+        let at = doc.bin.len();
+        doc.bin.extend_from_slice(&picture);
+        let mime = if picture.starts_with(b"\x89PNG") { "image/png" } else { "image/jpeg" };
+        let json = &mut doc.json;
+        for list in ["bufferViews", "images", "textures"] {
+            if !json[list].is_array() {
+                json[list] = serde_json::json!([]);
+            }
+        }
+        let push = |json: &mut serde_json::Value, list: &str, value: serde_json::Value| {
+            let list = json[list].as_array_mut().expect("just made");
+            list.push(value);
+            list.len() - 1
+        };
+        let view = push(json, "bufferViews", serde_json::json!({ "buffer": 0, "byteOffset": at, "byteLength": picture.len() }));
+        let image = push(json, "images", serde_json::json!({ "bufferView": view, "mimeType": mime }));
+        let texture = push(json, "textures", serde_json::json!({ "source": image }));
+        let material = &mut json["materials"][index];
+        material["pbrMetallicRoughness"]["baseColorTexture"] = serde_json::json!({ "index": texture });
+        material["pbrMetallicRoughness"]["baseColorFactor"] = serde_json::json!([1.0, 1.0, 1.0, 1.0]);
+        let blend = crate::fbx_model::alpha_mode(&picture);
+        if let Some(mode) = blend.filter(|_| material["alphaMode"].is_null()) {
+            material["alphaMode"] = mode.into();
+        }
+        pictures.insert(path.clone(), (texture, blend));
+        json["buffers"][0]["byteLength"] = doc.bin.len().into();
+        changed = true;
+    }
+    let material = &mut doc.json["materials"][index];
+    if let Some((mut toon, glow)) = arktoon(&props).or_else(|| liltoon(&props)).or_else(|| unity_chan(&props)).or_else(|| poiyomi(&props)) {
+        // The shade is the picture itself, darkened.
+        if let Some(picture) = material["pbrMetallicRoughness"]["baseColorTexture"]["index"].as_u64() {
+            toon["shadeMultiplyTexture"] = serde_json::json!({ "index": picture });
+        }
+        if let Some(tint) = props.color("_BaseColor").or_else(|| props.color("_Color")) {
+            let [r, g, b] = linear(tint);
+            let alpha = material["pbrMetallicRoughness"]["baseColorFactor"][3].as_f64().unwrap_or(1.0);
+            material["pbrMetallicRoughness"]["baseColorFactor"] = serde_json::json!([r, g, b, alpha]);
+        }
+        if let Some(glow) = glow {
+            material["emissiveFactor"] = serde_json::json!(glow);
+        }
+        if !material["extensions"].is_object() {
+            material["extensions"] = serde_json::json!({});
+        }
+        material["extensions"]["VRMC_materials_mtoon"] = toon;
+        let mut used = doc.json["extensionsUsed"].as_array().cloned().unwrap_or_default();
+        if !used.iter().any(|u| u == "VRMC_materials_mtoon") {
+            used.push("VRMC_materials_mtoon".into());
+            doc.json["extensionsUsed"] = serde_json::Value::Array(used);
+        }
+        changed = true;
+    }
+    changed
+}
+
 /// Gives a model taken from a Unity package the materials it had there,
 /// as far as Snapera can read them: which material each piece has (from
 /// the package's prefab, or by name), its color picture, and the toon
@@ -1360,7 +1706,7 @@ pub fn face_shapes(glb: &mut Vec<u8>, model: &Path) -> usize {
 /// VRM's own. `model`: the model's file, among the package's unpacked
 /// files. Returns how many materials were set.
 pub fn toon_materials(glb: &mut Vec<u8>, model: &Path) -> usize {
-    let Some(package) = Package::around(model) else { return 0 };
+    let Some(package) = Package::around_model(model, glb) else { return 0 };
     if package.mats.is_empty() {
         return 0;
     }
@@ -1381,79 +1727,13 @@ pub fn toon_materials(glb: &mut Vec<u8>, model: &Path) -> usize {
             }
         }
     }
+    let mut pictures = HashMap::new();
     let mut set = 0;
     for index in 0..count {
         // (Otherwise: the .mat file of the material's own name.)
         let file = files[index].clone().or_else(|| doc.json["materials"][index]["name"].as_str().and_then(|n| mats.get(n)).cloned());
         let Some(data) = file.and_then(|p| std::fs::read(p).ok()) else { continue };
-        let props = Props(&data);
-        let mut changed = false;
-        // Its color picture, where the file names one.
-        let picture = props
-            .text()
-            .and_then(|text| text.split("- _MainTex:").nth(1))
-            .and_then(|after| after.lines().nth(1))
-            .and_then(|line| line.split("guid:").nth(1))
-            .map(|g| g.trim().chars().take_while(char::is_ascii_hexdigit).collect::<String>())
-            .and_then(|id| by_id.get(id.as_str()))
-            .and_then(|path| crate::pmx_model::as_png(path));
-        if let Some(picture) = picture {
-            while !doc.bin.len().is_multiple_of(4) {
-                doc.bin.push(0);
-            }
-            let at = doc.bin.len();
-            doc.bin.extend_from_slice(&picture);
-            let mime = if picture.starts_with(b"\x89PNG") { "image/png" } else { "image/jpeg" };
-            let json = &mut doc.json;
-            for list in ["bufferViews", "images", "textures"] {
-                if !json[list].is_array() {
-                    json[list] = serde_json::json!([]);
-                }
-            }
-            let push = |json: &mut serde_json::Value, list: &str, value: serde_json::Value| {
-                let list = json[list].as_array_mut().expect("just made");
-                list.push(value);
-                list.len() - 1
-            };
-            let view = push(json, "bufferViews", serde_json::json!({ "buffer": 0, "byteOffset": at, "byteLength": picture.len() }));
-            let image = push(json, "images", serde_json::json!({ "bufferView": view, "mimeType": mime }));
-            let texture = push(json, "textures", serde_json::json!({ "source": image }));
-            let material = &mut json["materials"][index];
-            material["pbrMetallicRoughness"]["baseColorTexture"] = serde_json::json!({ "index": texture });
-            material["pbrMetallicRoughness"]["baseColorFactor"] = serde_json::json!([1.0, 1.0, 1.0, 1.0]);
-            if material["alphaMode"].is_null()
-                && let Some(mode) = crate::fbx_model::alpha_mode(&picture)
-            {
-                material["alphaMode"] = mode.into();
-            }
-            json["buffers"][0]["byteLength"] = doc.bin.len().into();
-            changed = true;
-        }
-        let material = &mut doc.json["materials"][index];
-        if let Some((mut toon, glow)) = arktoon(&props).or_else(|| liltoon(&props)).or_else(|| unity_chan(&props)).or_else(|| poiyomi(&props)) {
-            // The shade is the picture itself, darkened.
-            if let Some(picture) = material["pbrMetallicRoughness"]["baseColorTexture"]["index"].as_u64() {
-                toon["shadeMultiplyTexture"] = serde_json::json!({ "index": picture });
-            }
-            if let Some(tint) = props.color("_BaseColor").or_else(|| props.color("_Color")) {
-                let [r, g, b] = linear(tint);
-                let alpha = material["pbrMetallicRoughness"]["baseColorFactor"][3].as_f64().unwrap_or(1.0);
-                material["pbrMetallicRoughness"]["baseColorFactor"] = serde_json::json!([r, g, b, alpha]);
-            }
-            if let Some(glow) = glow {
-                material["emissiveFactor"] = serde_json::json!(glow);
-            }
-            if !material["extensions"].is_object() {
-                material["extensions"] = serde_json::json!({});
-            }
-            material["extensions"]["VRMC_materials_mtoon"] = toon;
-            let mut used = doc.json["extensionsUsed"].as_array().cloned().unwrap_or_default();
-            if !used.iter().any(|u| u == "VRMC_materials_mtoon") {
-                used.push("VRMC_materials_mtoon".into());
-                doc.json["extensionsUsed"] = serde_json::Value::Array(used);
-            }
-            changed = true;
-        }
+        let changed = dress(&mut doc, index, &data, by_id, &mut pictures);
         set += usize::from(changed);
     }
     if set > 0 {
@@ -1567,6 +1847,8 @@ mod tests {
         assert_eq!(unquoted("Props"), "Props");
         let clip = "AnimationClip:\n  m_FloatCurves:\n  - serializedVersion: 2\n    curve:\n      serializedVersion: 2\n      m_Curve:\n      - serializedVersion: 3\n        time: 0\n        value: 100\n      - serializedVersion: 3\n        time: 1\n        value: 100\n      m_PreInfinity: 2\n    attribute: \"blendShape.\\u5E3D\"\n    path: Props\n    classID: 137\n    script: {fileID: 0}\n  - serializedVersion: 2\n    curve:\n      m_Curve:\n      - serializedVersion: 3\n        time: 0\n        value: 0\n    attribute: m_IsActive\n    path: Armature/Hat\n    classID: 1\n  m_PPtrCurves: []\n  m_EditorCurves:\n  - curve:\n";
         assert_eq!(clip_holds(clip), vec![("137".to_owned(), "Props".to_owned(), "blendShape.帽".to_owned(), 100.0), ("1".to_owned(), "Armature/Hat".to_owned(), "m_IsActive".to_owned(), 0.0)]);
+        let swap = "AnimationClip:\n  m_PPtrCurves:\n  - serializedVersion: 2\n    curve:\n    - time: 0\n      value: {fileID: 2100000, guid: c71a, type: 2}\n    attribute: m_Materials.Array.data[1]\n    path: Body\n    classID: 137\n    script: {fileID: 0}\n  m_SampleRate: 60\n";
+        assert_eq!(clip_swaps(swap), vec![("Body".to_owned(), 1, "c71a".to_owned())]);
         let controller = "%YAML 1.1\n--- !u!1102 &5\nAnimatorState:\n  m_Motion: {fileID: 7400000, guid: c11b, type: 2}\n--- !u!1101 &6\nAnimatorStateTransition:\n  m_Conditions:\n  - m_ConditionMode: 1\n    m_ConditionEvent: Sotai/Hat_Off\n    m_EventTreshold: 0\n  m_DstState: {fileID: 5}\n";
         assert_eq!(controller_ways(controller), vec![("Sotai/Hat_Off".to_owned(), 1, 0.0, "c11b".to_owned(), 1)]);
         let top = "MonoBehaviour:\n  controls:\n  - name: Body\n    icon: {fileID: 0}\n    type: 103\n    parameter:\n      name: \n    value: 1\n    style: 0\n    subMenu: {fileID: 11400000, guid: 5ub, type: 2}\n    subParameters: []\n    labels: []\n";
@@ -1574,6 +1856,28 @@ mod tests {
         let mut found = Vec::new();
         menu_switches(top, &|guid| (guid == "5").then(|| inner.to_owned()), &[], 0, &mut found);
         assert_eq!(found, vec![(vec!["Body".to_owned()], "Hat off".to_owned(), "Sotai/Hat_Off".to_owned(), 1.0)]);
+    }
+
+    #[test]
+    fn a_prefab_made_straight_from_a_model_is_read_through_the_models_ids() {
+        assert_eq!(xxh64(b""), 0xEF46_DB37_51D8_E999);
+        assert_eq!(xxh64(b"a"), 0xD24E_C4F1_A98C_6E5B);
+        // (One avatar's meshes, as its prefab numbers them.)
+        assert_eq!(xxh64(b"Type:Mesh->Body0") as i64, 2959467708922500008);
+        assert_eq!(xxh64(b"Type:Mesh->HairEar0") as i64, -5185060504562972606);
+        let json = serde_json::json!({ "nodes": [{ "name": "Hips", "children": [1] }, { "name": "Tail" }, { "name": "Body", "mesh": 0, "skin": 0 }], "meshes": [{ "primitives": [{}, {}] }] });
+        // Newer Unity: the ids worked out from the names.
+        let base = model_as_prefab(&json, "");
+        let tail = xxh64(b"Type:Transform->Tail0") as i64;
+        let body = xxh64(b"Type:SkinnedMeshRenderer->Body0") as i64;
+        let variant = format!("%YAML 1.1\n--- !u!1001 &1\nPrefabInstance:\n  m_Modification:\n    m_Modifications:\n    - target: {{fileID: {body}, guid: f00d, type: 3}}\n      propertyPath: m_Materials.Array.data[1]\n      value: \n      objectReference: {{fileID: 2100000, guid: bbbb, type: 2}}\n    m_RemovedComponents: []\n  m_SourcePrefab: {{fileID: 100100000, guid: f00d, type: 3}}\n--- !u!4 &77 stripped\nTransform:\n  m_CorrespondingSourceObject: {{fileID: {tail}, guid: f00d, type: 3}}\n--- !u!114 &78\nMonoBehaviour:\n  m_Enabled: 1\n  rootTransform: {{fileID: 77}}\n  ignoreTransforms: []\n  pull: 0.2\n  spring: 0.7\n");
+        let whole = whole_prefab(&variant, &|guid| (guid == "f00d").then(|| base.clone()), 0).unwrap();
+        assert_eq!(prefab_materials(&whole)["Body"], vec![String::new(), "bbbb".to_owned()]);
+        assert_eq!(prefab_sways(&whole)[0].0, vec!["Tail".to_owned()]);
+        assert_eq!(prefab_places(&whole).values().find(|p| p.1 == "Tail").and_then(|p| p.0).and_then(|above| prefab_names(&whole).get(above).copied()), Some("Hips"));
+        // Older Unity: the ids listed in the model's .meta.
+        let listed = model_as_prefab(&json, "  fileIDToRecycleName:\n    100000: Hips\n    100002: Tail\n    400002: Tail\n    13700000: Body\n");
+        assert!(listed.contains("--- !u!4 &400002\n") && listed.contains("--- !u!137 &13700000\n") && listed.contains("--- !u!1 &100002\n"));
     }
 
     #[test]

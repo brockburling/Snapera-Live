@@ -292,6 +292,13 @@ fn agent() -> ureq::Agent {
         .build()
 }
 
+/// Each Smithsonian object's description, by its address, as found this
+/// session: its pictures, or none if it's been taken away.
+fn smithsonian_known() -> std::sync::MutexGuard<'static, std::collections::HashMap<String, Option<(String, String)>>> {
+    static KNOWN: std::sync::OnceLock<Mutex<std::collections::HashMap<String, Option<(String, String)>>>> = std::sync::OnceLock::new();
+    KNOWN.get_or_init(Default::default).lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 fn read_json(answer: Result<ureq::Response, ureq::Error>) -> Result<Value, String> {
     match answer {
         Ok(r) => r
@@ -558,20 +565,69 @@ impl Browse {
                 Ok((page, next))
             }
             Site::Smithsonian => {
-                let answer = read_json(agent.get(&api::smithsonian_search(query, more.smithsonian)).call()).map_err(|e| format!("The Smithsonian {e}"))?;
-                let (mut items, total) = api::smithsonian_items(&answer);
-                // Each object's pictures are named in its own description.
-                // (One that can't be had just has no picture.)
-                for item in &mut items {
-                    if let Some(at) = api::smithsonian_document(item)
-                        && let Ok(document) = read_json(agent.get(&at).call())
-                    {
-                        (item.thumb, item.big) = api::smithsonian_pictures(&document, &at);
+                // Its search still lists objects it has since taken away
+                // (their files answer "not found"; about a hundred, all
+                // together at the start of the whole list): an object is
+                // kept only if its own description can be read, which
+                // also names its pictures. A page with none left: the
+                // next is asked for. To get past a run of them quickly,
+                // a page whose first and last objects are both gone is
+                // passed over without asking about the ones between.
+                // What each was found to be is kept for the rest of the
+                // session, so a search asks once per object, and the taken
+                // away ones aren't asked for (or logged) again and again.
+                let newly_gone = std::cell::Cell::new(0usize);
+                let live = |item: &api::Item| {
+                    let at = api::smithsonian_document(item)?;
+                    if let Some(known) = smithsonian_known().get(&at) {
+                        return known.clone();
+                    }
+                    let found = match agent.get(&at).call() {
+                        Err(ureq::Error::Status(404, _)) => Some(None),
+                        answer => match read_json(answer) {
+                            Ok(document) => Some(
+                                (document["models"].is_array() || document["metas"].is_array()).then(|| api::smithsonian_pictures(&document, &at)),
+                            ),
+                            // (Not reached, or another trouble: asked again next time.)
+                            Err(_) => None,
+                        },
+                    };
+                    let found = found?;
+                    if found.is_none() {
+                        newly_gone.set(newly_gone.get() + 1);
+                    }
+                    smithsonian_known().insert(at, found.clone());
+                    found
+                };
+                let (mut from, mut kept) = (more.smithsonian, Vec::new());
+                for _ in 0..16 {
+                    let answer = read_json(agent.get(&api::smithsonian_search(query, from)).call()).map_err(|e| format!("The Smithsonian {e}"))?;
+                    let (mut items, total) = api::smithsonian_items(&answer);
+                    let ends_gone = items.len() > 2 && live(&items[0]).is_none() && live(&items[items.len() - 1]).is_none();
+                    if !ends_gone {
+                        for mut item in items.drain(..) {
+                            if let Some(pictures) = live(&item) {
+                                (item.thumb, item.big) = pictures;
+                                kept.push(item);
+                            }
+                        }
+                    }
+                    let asked = answer["rows"].as_array().map_or(0, Vec::len);
+                    from += asked;
+                    if asked == 0 || from >= total {
+                        if newly_gone.get() > 0 {
+                            info!("Browse: {} of the Smithsonian's listed scans are no longer there (left out)", newly_gone.get());
+                        }
+                        return Ok((kept, None));
+                    }
+                    if !kept.is_empty() {
+                        break;
                     }
                 }
-                let asked = answer["rows"].as_array().map_or(0, Vec::len);
-                let next = more.smithsonian + asked;
-                Ok((items, (asked > 0 && next < total).then(|| next.to_string())))
+                if newly_gone.get() > 0 {
+                    info!("Browse: {} of the Smithsonian's listed scans are no longer there (left out)", newly_gone.get());
+                }
+                Ok((kept, Some(from.to_string())))
             }
             Site::PolyPizza => {
                 let url = api::poly_pizza_search(query, more.poly_pizza);
@@ -1004,6 +1060,14 @@ impl Browse {
                     write_file(&dir.join(path), &bytes)?;
                 }
                 Ok(asset(&parts[0].0))
+            }
+            Site::Smithsonian => {
+                if !item.id.starts_with(api::SMITHSONIAN_API) {
+                    return Err("that isn't one of the Smithsonian's files".into());
+                }
+                let bytes = fetch(&agent, &item.id, None, &mut |n| progress(n as f32 / 20_000_000.0))?;
+                let (folder, main) = smithsonian_unzip(&bytes, &preview_dir(), &count.to_string())?;
+                Ok(format!(".preview/{folder}/{main}"))
             }
             _ => Err(format!("No 3D preview for {}", item.site.name())),
         }

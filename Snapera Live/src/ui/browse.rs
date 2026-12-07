@@ -376,6 +376,13 @@ fn needs(site: Site) -> &'static str {
 
 fn tiles(ui: &mut Ui, l: &Look, state: &BrowseUi, info: &PanelInfo, actions: &mut Vec<Action>) {
     let view = &info.browse;
+    // Developer check (`SNAPERA_BROWSE_PICK=1`): previews the first found.
+    if state.selected.is_none()
+        && std::env::var_os("SNAPERA_BROWSE_PICK").is_some()
+        && let Some(first) = view.items.first()
+    {
+        actions.push(Action::BrowsePreview(Box::new(first.clone())));
+    }
     let gap = 8.0;
     let width = ui.available_width();
     let per_row = ((width + gap) / (150.0 + gap)).floor().max(1.0) as usize;
@@ -500,13 +507,21 @@ fn item_actions(ui: &mut Ui, l: &Look, info: &PanelInfo, item: &Item, actions: &
         }
         None => {
             let shop = item.shop.clone().unwrap_or_else(|| item.page.clone());
-            let text = if item.paid { "Buy on its site" } else { "See its page" };
+            let text = match (item.paid, item.site) {
+                (true, Site::Sketchfab) => "Find it on Fab",
+                (true, _) => "Buy on its site",
+                (false, _) => "See its page",
+            };
             if button(ui, l, text).clicked() {
                 actions.push(Action::BrowseOpen(shop));
             }
             if item.paid {
                 ui.label(
-                    RichText::new("Paid: once bought and downloaded, add the file with Add (Scene or Avatar)")
+                    RichText::new(if item.site == Site::Sketchfab {
+                        "Paid: Sketchfab's store moved to Fab, so this looks it up there by name. Once bought and downloaded, add the file with Add (Scene or Avatar)"
+                    } else {
+                        "Paid: once bought and downloaded, add the file with Add (Scene or Avatar)"
+                    })
                         .color(l.text_faint)
                         .small(),
                 );

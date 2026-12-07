@@ -23,7 +23,7 @@ use bevy::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::persist::AppSettings;
-use crate::triggers::{StreamEvent, StreamEvents, When};
+use crate::triggers::{Direct, StreamEvent, StreamEvents, When};
 
 /// Where the web server listens.
 pub const API_PORT: u16 = 47633;
@@ -33,6 +33,82 @@ pub const API_PORT: u16 = 47633;
 pub struct ControlSettings {
     /// Other programs on this computer may set triggers off.
     pub api: bool,
+    /// Stream Deck buttons (the Snapera plugin, see `streamdeck`): the
+    /// same address, on by itself.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub stream_deck: bool,
+}
+
+impl ControlSettings {
+    /// Whether the address is to be listened on.
+    pub fn listening(&self) -> bool {
+        self.api || self.stream_deck
+    }
+}
+
+/// What `/status` answers (JSON), kept up to date by `keep_status` while
+/// the address is listened on.
+static STATUS: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+
+/// What there is to pick from by name, and what's on: for the Stream Deck
+/// plugin's lists and lit buttons.
+pub(crate) fn status_json(settings: &crate::settings::Settings, library: &crate::library::Library, animations: &[(String, String)], parts: &crate::parts::AvatarParts) -> String {
+    use serde_json::json;
+    let shown = |name: &str| crate::translate::shown(name);
+    let named = |list: &[crate::ui::panel::LibraryEntry]| list.iter().map(|e| e.name.clone()).collect::<Vec<_>>();
+    let mut triggers: Vec<String> = settings.triggers.iter().filter(|t| t.enabled).map(|t| t.name.trim().to_owned()).filter(|n| !n.is_empty()).collect();
+    triggers.dedup();
+    let own = parts.file == settings.avatar.file;
+    let switches: Vec<_> = if own {
+        parts
+            .toggles
+            .iter()
+            .map(|t| json!({ "name": t.name, "shown": shown(&t.name), "on": settings.avatar.toggles.get(&t.name).copied().unwrap_or(t.starts_on) }))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let pieces: Vec<_> = if own {
+        parts
+            .parts
+            .iter()
+            .map(|(n, at_first)| json!({ "name": n, "shown": shown(n), "on": settings.avatar.parts.get(n).copied().unwrap_or(*at_first) }))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    json!({
+        "app": "Snapera Live",
+        "version": crate::VERSION,
+        "avatar": crate::settings::avatar_key(&settings.avatar.file),
+        "scene": settings.scene.name,
+        "triggers": triggers,
+        "scenes": named(library.scenes_of(&settings.avatar.file)),
+        "props": settings.props.iter().map(|p| json!({ "name": p.name, "on": p.visible })).collect::<Vec<_>>(),
+        "animations": animations.iter().map(|(_, n)| n.clone()).collect::<Vec<_>>(),
+        "avatars": library.avatars.iter().map(|e| e.name.clone()).collect::<Vec<_>>(),
+        "switches": switches,
+        "pieces": pieces,
+    })
+    .to_string()
+}
+
+/// Keeps `/status` up to date, a few times a second, while it can be asked.
+fn keep_status(
+    settings: Res<AppSettings>,
+    library: Res<crate::library::Library>,
+    clips: Res<crate::animation::Clips>,
+    time: Res<Time<Real>>,
+    mut last: Local<f64>,
+) {
+    let now = time.elapsed_secs_f64();
+    if !settings.control.listening() || now - *last < 0.3 {
+        return;
+    }
+    *last = now;
+    let parts = crate::parts::current();
+    let text = status_json(&settings, &library, &clips.list, &parts);
+    *STATUS.lock().unwrap_or_else(|p| p.into_inner()) = text;
 }
 
 /// A key with the keys held with it.
@@ -211,14 +287,53 @@ fn watch_keys(settings: Res<AppSettings>, events: Res<StreamEvents>, typing: Opt
 /// What a request for a path does: the event to send, and the answer.
 pub(crate) fn answer(path: &str) -> (Option<StreamEvent>, String) {
     let path = path.split('?').next().unwrap_or("");
-    match path.strip_prefix("/trigger/").map(decode) {
-        Some(name) if !name.trim().is_empty() => {
-            let said = format!("Sent to Snapera: trigger \"{}\"\n", name.trim());
-            (Some(StreamEvent::Remote { name: name.trim().to_owned() }), said)
-        }
-        _ => (None, "Snapera Live. Set a trigger off with /trigger/<its name> (spaces as %20).\n".to_owned()),
+    if path == "/status" {
+        let status = STATUS.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        return (None, if status.is_empty() { "{}".to_owned() } else { status });
     }
+    if let Some(name) = path.strip_prefix("/trigger/").map(decode)
+        && !name.trim().is_empty()
+    {
+        let said = format!("Sent to Snapera: trigger \"{}\"\n", name.trim());
+        return (Some(StreamEvent::Remote { name: name.trim().to_owned() }), said);
+    }
+    // "/prop/Mug/hide": one thing, by name, with no trigger.
+    for what in Direct::ALL {
+        let Some(rest) = path.strip_prefix('/').and_then(|p| p.strip_prefix(what.word())).and_then(|p| p.strip_prefix('/')) else {
+            continue;
+        };
+        let (name, on) = match rest.rsplit_once('/') {
+            Some((name, last)) => match last.to_ascii_lowercase().as_str() {
+                "on" | "show" => (name, Some(true)),
+                "off" | "hide" => (name, Some(false)),
+                "toggle" | "" => (name, None),
+                _ => (rest, None),
+            },
+            None => (rest, None),
+        };
+        let name = decode(name).trim().to_owned();
+        if name.is_empty() {
+            break;
+        }
+        let event = StreamEvent::Direct { what, name, on };
+        let said = format!("Sent to Snapera: {}\n", event.describe().trim_end_matches(" asked for from outside"));
+        return (Some(event), said);
+    }
+    (None, HELP.to_owned())
 }
+
+/// What the address answers when it isn't asked for anything it knows.
+const HELP: &str = "Snapera Live. Spaces as %20.
+/trigger/<name>    sets off the triggers of that name
+/scene/<name>      loads one of this avatar's scenes
+/pose/<name>       takes a scene's pose
+/prop/<name>       shows or hides a prop of the scene (add /show or /hide to choose)
+/animation/<name>  plays an animation once
+/avatar/<name>     switches to an avatar
+/switch/<name>     turns one of the avatar's switches on or off (add /on or /off)
+/piece/<name>      shows or hides one of the avatar's pieces (add /show or /hide)
+/status            what there is to pick from, and what's on (JSON)
+";
 
 /// A web address's "%20" and "+" back into what they stand for.
 fn decode(text: &str) -> String {
@@ -273,9 +388,10 @@ fn serve(listener: TcpListener, events: StreamEvents, run: Arc<AtomicBool>) {
             events.push(event);
         }
         // (Any page may ask: a Stream Deck's own browser, a local web page.)
+        let kind = if said.starts_with('{') { "application/json" } else { "text/plain" };
         let _ = write!(
             stream,
-            "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{said}",
+            "HTTP/1.1 200 OK\r\nContent-Type: {kind}; charset=utf-8\r\nAccess-Control-Allow-Origin: *\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{said}",
             said.len()
         );
     }
@@ -283,7 +399,7 @@ fn serve(listener: TcpListener, events: StreamEvents, run: Arc<AtomicBool>) {
 
 /// Starts and stops the web server with its switch.
 fn run_server(settings: Res<AppSettings>, events: Res<StreamEvents>, mut server: ResMut<Server>, mut problem: ResMut<ServerProblem>) {
-    let wanted = settings.control.api;
+    let wanted = settings.control.listening();
     if wanted == server.0.is_some() {
         return;
     }
@@ -314,7 +430,7 @@ fn run_server(settings: Res<AppSettings>, events: Res<StreamEvents>, mut server:
 
 /// Forgets a failed start once the switch is off, so on tries again.
 fn forget_problem(settings: Res<AppSettings>, mut problem: ResMut<ServerProblem>) {
-    if !settings.control.api && problem.0.is_some() {
+    if !settings.control.listening() && problem.0.is_some() {
         problem.0 = None;
     }
 }
@@ -325,7 +441,7 @@ impl Plugin for ShortcutsPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<Server>()
             .init_resource::<ServerProblem>()
-            .add_systems(Update, (watch_keys, forget_problem, run_server).chain());
+            .add_systems(Update, (watch_keys, forget_problem, run_server, keep_status).chain());
     }
 }
 
@@ -360,6 +476,67 @@ mod tests {
         assert!(held(parse_key("1").unwrap(), pressed(&[0x31])));
         assert!(!held(parse_key("1").unwrap(), pressed(&[0x31, 0x11])));
         assert!(typed_too(parse_key("Shift+A").unwrap()) && !typed_too(parse_key("Ctrl+A").unwrap()) && !typed_too(parse_key("F5").unwrap()));
+    }
+
+    #[test]
+    fn answers_direct_requests() {
+        let direct = |path: &str| answer(path).0;
+        let ask = |what, name: &str, on| Some(StreamEvent::Direct { what, name: name.into(), on });
+        assert_eq!(direct("/scene/Couch%20time"), ask(Direct::Scene, "Couch time", None));
+        assert_eq!(direct("/pose/Desk?x=1"), ask(Direct::Pose, "Desk", None));
+        assert_eq!(direct("/prop/Mug/hide"), ask(Direct::Prop, "Mug", Some(false)));
+        assert_eq!(direct("/prop/Mug/SHOW"), ask(Direct::Prop, "Mug", Some(true)));
+        assert_eq!(direct("/prop/Mug"), ask(Direct::Prop, "Mug", None));
+        assert_eq!(direct("/prop/Mug/toggle"), ask(Direct::Prop, "Mug", None));
+        assert_eq!(direct("/switch/Hat+off/on"), ask(Direct::Switch, "Hat off", Some(true)));
+        assert_eq!(direct("/piece/Hat/off"), ask(Direct::Piece, "Hat", Some(false)));
+        assert_eq!(direct("/animation/Wave"), ask(Direct::Animation, "Wave", None));
+        assert_eq!(direct("/avatar/Potato"), ask(Direct::Avatar, "Potato", None));
+        // Japanese names, as a browser sends them.
+        assert_eq!(direct("/switch/%E5%B8%BD%E5%AD%90"), ask(Direct::Switch, "帽子", None));
+        // A name with a slash keeps it when the last part isn't on or off.
+        assert_eq!(direct("/prop/AC/DC"), ask(Direct::Prop, "AC/DC", None));
+        for nothing in ["/scene/", "/scene/%20", "/scenes/Desk", "/propeller/x", "/"] {
+            let (event, said) = answer(nothing);
+            assert_eq!(event, None, "{nothing}");
+            assert!(said.contains("/scene/<name>"));
+        }
+        assert!(answer("/prop/Mug/hide").1.contains("prop \"Mug\" off"));
+    }
+
+    #[test]
+    fn status_lists_what_there_is() {
+        use crate::ui::panel::LibraryEntry;
+        let mut settings = crate::settings::Settings::default();
+        settings.avatar.file = "avatars/Potato.vrm".into();
+        settings.props.push(crate::settings::PropSettings { name: "Mug".into(), visible: false, ..Default::default() });
+        settings.triggers.push(crate::triggers::Trigger { name: "Wave".into(), ..Default::default() });
+        settings.avatar.toggles.insert("帽子オフ".into(), true);
+        let mut library = crate::library::Library::default();
+        library.avatars.push(LibraryEntry { file: "avatars/Potato.vrm".into(), name: "Potato".into(), size_kb: 1 });
+        library.scenes.insert("Potato".into(), vec![LibraryEntry { file: "scenes/Potato/Desk.json".into(), name: "Desk".into(), size_kb: 1 }]);
+        let parts = crate::parts::AvatarParts {
+            file: "avatars/Potato.vrm".into(),
+            parts: vec![("Hat".into(), true)],
+            toggles: vec![crate::parts::Toggle { name: "帽子オフ".into(), group: String::new(), starts_on: false, on: Default::default(), off: Default::default() }],
+        };
+        let text = status_json(&settings, &library, &[("animations/Wave.vrma".into(), "Wave".into())], &parts);
+        let v: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(v["avatar"], "Potato");
+        assert_eq!(v["triggers"], serde_json::json!(["Wave"]));
+        assert_eq!(v["scenes"], serde_json::json!(["Desk"]));
+        assert_eq!(v["props"], serde_json::json!([{ "name": "Mug", "on": false }]));
+        assert_eq!(v["animations"], serde_json::json!(["Wave"]));
+        assert_eq!(v["switches"][0]["name"], "帽子オフ");
+        assert_eq!(v["switches"][0]["on"], true);
+        assert_eq!(v["pieces"][0]["on"], true);
+        // Another avatar's switches aren't listed as this one's.
+        settings.avatar.file = "avatars/Other.vrm".into();
+        let v: serde_json::Value = serde_json::from_str(&status_json(&settings, &library, &[], &parts)).unwrap();
+        assert_eq!(v["switches"], serde_json::json!([]));
+        // Asked for, it's answered as it was last kept.
+        *STATUS.lock().unwrap() = text.clone();
+        assert_eq!(answer("/status"), (None, text));
     }
 
     #[test]

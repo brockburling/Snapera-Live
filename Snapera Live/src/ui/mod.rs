@@ -165,6 +165,7 @@ struct Sources<'w> {
     vcam: Res<'w, crate::vcam::Vcam>,
     spout: Res<'w, crate::spout::Spout>,
     obs_plugin: Res<'w, crate::obs_plugin::ObsPlugin>,
+    stream_deck: Res<'w, crate::streamdeck::StreamDeck>,
     advice: Res<'w, crate::advice::OutputAdvice>,
     mic: Res<'w, crate::mic::Mic>,
     upscale: Res<'w, crate::upscale::UpscaleInfo>,
@@ -485,6 +486,7 @@ fn draw_panel(
         vcam,
         spout,
         obs_plugin,
+        stream_deck,
         advice,
         mic,
         upscale,
@@ -626,6 +628,7 @@ fn draw_panel(
         spout: spout.status(),
         spout_copy_reason: spout.copy_reason(),
         obs_plugin: (obs_plugin.installed(), obs_plugin.install_state()),
+        stream_deck: (stream_deck.found(), stream_deck.install_state()),
         grip_result: grip_fit.result.clone(),
         output_advice: advice.get(),
         youtube_units: youtube.units(),
@@ -1008,6 +1011,10 @@ fn draw_panel(
                 settings.twitch.client_id.clear();
             }
             Action::InstallObsPlugin => obs_plugin.install(),
+            Action::InstallStreamDeck => {
+                stream_deck.install();
+                settings.control.stream_deck = true;
+            }
             Action::YouTubeConnect => youtube.connect(&settings.youtube, stream_events.clone()),
             Action::YouTubeDisconnect => youtube.disconnect(),
             Action::KickConnect => kick.connect(&settings.kick, stream_events.clone()),

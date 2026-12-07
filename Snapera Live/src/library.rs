@@ -79,9 +79,9 @@ fn has_ext(path: &Path, exts: &[&str]) -> bool {
         .is_some_and(|e| exts.iter().any(|x| e.eq_ignore_ascii_case(x)))
 }
 
-/// Lists matching files in `dir` (and, if `nested`, one folder level below),
+/// Lists matching files in `dir` and up to `below` folder levels under it,
 /// as paths relative to `assets` with forward slashes.
-fn list(dir: &Path, prefix: &str, exts: &[&str], nested: bool) -> Vec<LibraryEntry> {
+fn list(dir: &Path, prefix: &str, exts: &[&str], below: usize) -> Vec<LibraryEntry> {
     let mut out = Vec::new();
     let Ok(read) = std::fs::read_dir(dir) else {
         return out;
@@ -90,8 +90,8 @@ fn list(dir: &Path, prefix: &str, exts: &[&str], nested: bool) -> Vec<LibraryEnt
         let path = entry.path();
         let name = entry.file_name().to_string_lossy().into_owned();
         if path.is_dir() {
-            if nested {
-                out.extend(list(&path, &format!("{prefix}{name}/"), exts, false));
+            if below > 0 {
+                out.extend(list(&path, &format!("{prefix}{name}/"), exts, below - 1));
             }
         } else if has_ext(&path, exts) {
             out.push(LibraryEntry {
@@ -109,18 +109,20 @@ fn list(dir: &Path, prefix: &str, exts: &[&str], nested: bool) -> Vec<LibraryEnt
 
 pub fn scan() -> Library {
     let assets = assets_dir();
-    let mut avatars = list(&assets, "", &AVATAR_EXT, false);
+    let mut avatars = list(&assets, "", &AVATAR_EXT, 0);
     avatars.extend(list(
         &assets.join("avatars"),
         "avatars/",
         &LIBRARY_AVATAR_EXT,
-        false,
+        0,
     ));
     Library {
         avatars,
-        props: list(&assets.join("props"), "props/", &PROP_EXT, true),
+        // (Two levels: downloads with files beside them sit in a folder of
+        // their own inside their site's, "props/Smithsonian/<name>/".)
+        props: list(&assets.join("props"), "props/", &PROP_EXT, 2),
         scenes: scenes_by_avatar(&assets.join("scenes")),
-        earlier_scenes: list(&assets.join("scenes"), "scenes/", &["json"], false),
+        earlier_scenes: list(&assets.join("scenes"), "scenes/", &["json"], 0),
         notice: None,
     }
 }
@@ -183,7 +185,7 @@ fn scenes_by_avatar(scenes: &Path) -> BTreeMap<String, Vec<LibraryEntry>> {
             continue;
         };
         if path.is_dir() {
-            let found = list(&path, &format!("scenes/{key}/"), &["json"], false);
+            let found = list(&path, &format!("scenes/{key}/"), &["json"], 0);
             if !found.is_empty() {
                 out.insert(key, found);
             }
@@ -335,7 +337,7 @@ fn adopt_earlier_scenes(settings: Res<AppSettings>, mut library: ResMut<Library>
 
 fn adopt_earlier_scenes_in(assets: &Path, avatar_file: &str) -> usize {
     let scenes = assets.join("scenes");
-    let earlier = list(&scenes, "scenes/", &["json"], false);
+    let earlier = list(&scenes, "scenes/", &["json"], 0);
     // Any avatar's folder means this was done before.
     let done = std::fs::read_dir(&scenes).is_ok_and(|d| d.flatten().any(|e| e.path().is_dir()));
     if earlier.is_empty() || done {
@@ -1127,4 +1129,17 @@ mod scene_tests {
         assert_eq!(adopt_earlier_scenes_in(&assets, "avatars/Kaiju.vrm"), 0);
         let _ = std::fs::remove_dir_all(&assets);
     }
+    #[test]
+    fn props_two_folders_down_are_listed() {
+        let dir = std::env::temp_dir().join(format!("snapera-list-{}", std::process::id()));
+        let deep = dir.join("Smithsonian").join("Shuttle");
+        std::fs::create_dir_all(deep.join("more")).unwrap();
+        std::fs::write(dir.join("a.glb"), b"").unwrap();
+        std::fs::write(deep.join("shuttle.gltf"), b"").unwrap();
+        std::fs::write(deep.join("more").join("too-deep.glb"), b"").unwrap();
+        let files: Vec<String> = list(&dir, "props/", &PROP_EXT, 2).into_iter().map(|e| e.file).collect();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(files, vec!["props/a.glb", "props/Smithsonian/Shuttle/shuttle.gltf"]);
+    }
+
 }

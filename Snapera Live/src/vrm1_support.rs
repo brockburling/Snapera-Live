@@ -31,7 +31,7 @@ pub struct Vrm1Plugin;
 impl Plugin for Vrm1Plugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<FileCache>()
-            .add_systems(Update, ((set_up_bones_and_materials, set_up_springs).chain(), world_outlines_on_screen, tune_sway, sway_springs, tune_shade));
+            .add_systems(Update, ((set_up_bones_and_materials, set_up_springs).chain(), world_outlines_on_screen, tune_sway, sway_springs, tune_shade, swap_materials));
     }
 }
 
@@ -322,6 +322,135 @@ pub(crate) fn shade_at(made: (LinearRgba, f32), strength: f32, edge: f32) -> (Li
     let color = LinearRgba::new(channel(color.red), channel(color.green), channel(color.blue), color.alpha);
     let toony = if edge <= 1.0 { toony * edge } else { toony + (1.0 - toony) * (edge - 1.0) };
     (color, toony.clamp(0.0, 0.97))
+}
+
+/// On a piece of a mesh whose material one of the avatar's switches has
+/// changed (see `parts`): which of the file's materials it has or waits
+/// for, the one it had as made, and the new one while it's still being
+/// read.
+#[derive(Component)]
+struct SwitchedMaterial {
+    index: usize,
+    on: bool,
+    plain: Option<Handle<StandardMaterial>>,
+    toon: Option<Handle<MtoonMaterial>>,
+}
+
+/// Puts on the materials the avatar's switches want (a fur on, eyes that
+/// glow), and the ones it came with back when a switch is turned back.
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn swap_materials(
+    mut commands: Commands,
+    mut cache: ResMut<FileCache>,
+    asset_server: Res<AssetServer>,
+    roots: Query<(Entity, &AvatarFile), (With<Avatar>, With<Vrm1Ready>)>,
+    children: Query<&Children>,
+    names: Query<&Name>,
+    with_mesh: Query<(), With<Mesh3d>>,
+    toon_used: Query<&MeshMaterial3d<MtoonMaterial>>,
+    plain_used: Query<&MeshMaterial3d<StandardMaterial>>,
+    switched: Query<&SwitchedMaterial>,
+    mut plain_made: ResMut<Assets<StandardMaterial>>,
+    mut mtoon: ResMut<Assets<MtoonMaterial>>,
+    mut wait: Local<f32>,
+    time: Res<Time>,
+) {
+    *wait -= time.delta_secs();
+    if *wait > 0.0 {
+        return;
+    }
+    *wait = 0.2;
+    let wanted = crate::parts::wanted_materials();
+    for (root, file) in &roots {
+        if wanted.0 != file.0 || (wanted.1.is_empty() && switched.is_empty()) {
+            continue;
+        }
+        let mut todo = vec![root];
+        while let Some(entity) = todo.pop() {
+            let kids: Vec<Entity> = children.get(entity).map(|c| c.iter().collect()).unwrap_or_default();
+            todo.extend(kids.iter().copied());
+            let Ok(name) = names.get(entity) else { continue };
+            for (slot, piece) in kids.iter().copied().filter(|k| with_mesh.contains(*k)).enumerate() {
+                let want = wanted.1.get(&(name.as_str().to_owned(), slot)).copied();
+                let has = switched.get(piece).ok();
+                match (want, has) {
+                    (None, None) => {}
+                    // Turned back: the one it came with.
+                    (None, Some(was)) => {
+                        let mut piece = commands.entity(piece);
+                        piece.remove::<(MeshMaterial3d<StandardMaterial>, MeshMaterial3d<MtoonMaterial>, SwitchedMaterial)>();
+                        match (&was.toon, &was.plain) {
+                            (Some(toon), _) => {
+                                piece.insert(MeshMaterial3d(toon.clone()));
+                            }
+                            (None, Some(plain)) => {
+                                piece.insert(MeshMaterial3d(plain.clone()));
+                            }
+                            (None, None) => {}
+                        }
+                    }
+                    (Some(index), Some(is)) if is.index == index && is.on => {}
+                    (Some(index), has) => {
+                        // What it came with, kept from the first change.
+                        let (plain, toon) = match has {
+                            Some(was) => (was.plain.clone(), was.toon.clone()),
+                            None => (plain_used.get(piece).ok().map(|m| m.0.clone()), toon_used.get(piece).ok().map(|m| m.0.clone())),
+                        };
+                        let Some(data) = cache.get(&file.0) else { continue };
+                        let json = &data.1;
+                        let said = &json["materials"][index];
+                        if !said.is_object() {
+                            continue;
+                        }
+                        // The file's material, made here from what the file
+                        // says of it: the loader only makes the ones a mesh
+                        // wears. (Its pictures it has; they're asked for by
+                        // their places in the file.)
+                        let picture = |info: &Value| -> Option<Handle<Image>> {
+                            let texture = self::index(&info["index"])?;
+                            json["textures"].get(texture)?;
+                            Some(asset_server.load(AssetPath::from(file.0.clone()).with_label(format!("Texture{texture}"))))
+                        };
+                        let pbr = &said["pbrMetallicRoughness"];
+                        let factor = |v: &Value, at: usize, or: f32| v[at].as_f64().map_or(or, |f| f as f32);
+                        let color = &pbr["baseColorFactor"];
+                        let glow = &said["emissiveFactor"];
+                        let base = StandardMaterial {
+                            base_color: Color::LinearRgba(LinearRgba::new(factor(color, 0, 1.0), factor(color, 1, 1.0), factor(color, 2, 1.0), factor(color, 3, 1.0))),
+                            base_color_texture: picture(&pbr["baseColorTexture"]),
+                            emissive: LinearRgba::new(factor(glow, 0, 0.0), factor(glow, 1, 0.0), factor(glow, 2, 0.0), 1.0),
+                            emissive_texture: picture(&said["emissiveTexture"]),
+                            alpha_mode: match said["alphaMode"].as_str() {
+                                Some("BLEND") => AlphaMode::Blend,
+                                Some("MASK") => AlphaMode::Mask(said["alphaCutoff"].as_f64().map_or(0.5, |c| c as f32)),
+                                _ => AlphaMode::Opaque,
+                            },
+                            double_sided: said["doubleSided"].as_bool().unwrap_or(false),
+                            cull_mode: if said["doubleSided"].as_bool().unwrap_or(false) { None } else { Some(bevy::render::render_resource::Face::Back) },
+                            perceptual_roughness: pbr["roughnessFactor"].as_f64().map_or(1.0, |r| r as f32),
+                            metallic: pbr["metallicFactor"].as_f64().map_or(0.0, |m| m as f32),
+                            ..default()
+                        };
+                        let ext = &said["extensions"]["VRMC_materials_mtoon"];
+                        let mut put = commands.entity(piece);
+                        put.remove::<(MeshMaterial3d<StandardMaterial>, MeshMaterial3d<MtoonMaterial>)>();
+                        if ext.is_object() {
+                            let mut made = mtoon_from(&base, ext, json, &file.0, &asset_server);
+                            // (Its shade is its own picture, darkened.)
+                            if made.shade_multiply_texture.is_none() && ext["shadeMultiplyTexture"].is_object() {
+                                made.shade_multiply_texture = picture(&ext["shadeMultiplyTexture"]);
+                            }
+                            put.insert((MeshMaterial3d(mtoon.add(made)), bevy_vrm::mtoon::OutlineSync));
+                        } else {
+                            put.insert(MeshMaterial3d(plain_made.add(base)));
+                        }
+                        info!("A switch put material {index} of the file ({}) on piece {slot} of {}", said["name"].as_str().unwrap_or("unnamed"), name.as_str());
+                        put.insert(SwitchedMaterial { index, on: true, plain, toon });
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// A plain material that's toon-shaded while the Shading sliders are

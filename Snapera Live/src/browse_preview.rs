@@ -58,7 +58,7 @@ pub struct BrowsePreview(Arc<Mutex<Shared>>);
 
 /// Whether a site's downloads can be previewed (no sign-in needed).
 pub fn has_3d(site: Site) -> bool {
-    matches!(site, Site::OpenAvatars | Site::PolyPizza | Site::PolyHaven)
+    matches!(site, Site::OpenAvatars | Site::PolyPizza | Site::PolyHaven | Site::Smithsonian)
 }
 
 impl BrowsePreview {

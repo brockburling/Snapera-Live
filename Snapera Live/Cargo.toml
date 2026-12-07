@@ -1,6 +1,6 @@
 [package]
 name = "snapera-live"
-version = "1.13.1"
+version = "1.17.1"
 edition = "2024"
 build = "build.rs"
 description = "Snapera Live: your face-tracked avatar, live for streams and calls."

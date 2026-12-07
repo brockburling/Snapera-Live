@@ -79,6 +79,7 @@ mod triggers;
 mod advice;
 mod alpha;
 mod obs_plugin;
+mod streamdeck;
 mod spout;
 mod spout_direct;
 mod twitch;
@@ -215,6 +216,7 @@ fn main() {
             devshot::DevShotPlugin,
             icon::IconPlugin,
         ))
+        .add_plugins(streamdeck::StreamDeckPlugin)
         .add_plugins((upscale::UpscalePlugin, fsr_sdk::FsrSdkPlugin, dlss::DlssSetupPlugin, parts::PartsPlugin))
         .add_plugins((kick::KickPlugin, remote::RemotePlugin, animation::AnimationPlugin, steamvr::SteamVrPlugin))
         .add_plugins((triggers::TriggersPlugin, shortcuts::ShortcutsPlugin, backdrop::BackdropPlugin, twitch::TwitchPlugin, youtube::YouTubePlugin, obs_plugin::ObsPluginPlugin, advice::AdvicePlugin, alpha::AlphaPlugin, spout_direct::SpoutDirectPlugin, grip::GripPlugin, magnet::MagnetPlugin, collide::CollidePlugin, realmouse::RealMousePlugin, calibrate::CalibrationPlugin, browse::BrowsePlugin))

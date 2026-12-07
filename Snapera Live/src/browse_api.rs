@@ -445,6 +445,14 @@ pub fn sketchfab_items(answer: &Value, paid: bool, avatars: bool) -> (Vec<Item>,
             // biggest there is), if that's another one.
             let big = pictures.iter().find(|(w, _)| *w >= 700).or(pictures.last()).map(|(_, u)| u.clone()).filter(|u| *u != thumb).unwrap_or_default();
             let downloadable = m["isDownloadable"].as_bool().unwrap_or(false);
+            // Asked for what's sold: Sketchfab's search no longer tells
+            // (it answers with everything), so each is told by its
+            // license. Only a store license is for sale; one that can be
+            // downloaded is free, and the rest can only be looked at.
+            let sold = matches!(m["license"]["label"].as_str(), Some("Standard" | "Editorial"));
+            if paid && (downloadable || !sold) {
+                return None;
+            }
             Some(Item {
                 site: Site::Sketchfab,
                 name: text(&m["name"]),
@@ -456,7 +464,9 @@ pub fn sketchfab_items(answer: &Value, paid: bool, avatars: bool) -> (Vec<Item>,
                 thumb,
                 big,
                 page: text(&m["viewerUrl"]),
-                shop: None,
+                // What Sketchfab sold is sold on Fab now (its store moved
+                // there): found there by its name.
+                shop: paid.then(|| format!("https://www.fab.com/search?q={}", url_part(&text(&m["name"])))),
                 size: m["archives"]["glb"]["size"].as_u64(),
                 id,
             })
@@ -550,7 +560,9 @@ pub fn smithsonian_search(query: &Query, from: usize) -> String {
         words
     } else {
         match query.prop_kind {
-            PropKind::Any | PropKind::Decor => "sculpture",
+            // (Everything it has.)
+            PropKind::Any => "*",
+            PropKind::Decor => "sculpture",
             PropKind::Furniture => "chair",
             PropKind::Tech => "machine",
             PropKind::Plants => "orchid",
@@ -605,9 +617,14 @@ pub fn smithsonian_document(item: &Item) -> Option<String> {
 }
 
 /// The object's pictures in its description: a small one for its tile
-/// and a bigger one for the preview.
+/// and a bigger one for the preview. Most descriptions list them under
+/// `metas` (with a width); a few as `Image2D` versions of the model.
 pub fn smithsonian_pictures(document: &Value, at: &str) -> (String, String) {
     let folder = at.rsplit_once('/').map_or(at, |(f, _)| f);
+    let named = |a: &Value, size: &str| {
+        let uri = a["uri"].as_str().filter(|u| !u.contains("..") && !u.contains("://"))?;
+        Some((a[size].as_u64().unwrap_or(0), format!("{folder}/{uri}")))
+    };
     let mut found: Vec<(u64, String)> = document["models"]
         .as_array()
         .into_iter()
@@ -615,11 +632,11 @@ pub fn smithsonian_pictures(document: &Value, at: &str) -> (String, String) {
         .flat_map(|m| m["derivatives"].as_array().into_iter().flatten())
         .filter(|d| d["usage"].as_str() == Some("Image2D"))
         .flat_map(|d| d["assets"].as_array().into_iter().flatten())
-        .filter_map(|a| {
-            let uri = a["uri"].as_str().filter(|u| !u.contains("..") && !u.contains("://"))?;
-            Some((a["imageSize"].as_u64().unwrap_or(0), format!("{folder}/{uri}")))
-        })
+        .filter_map(|a| named(a, "imageSize"))
         .collect();
+    found.extend(
+        document["metas"].as_array().into_iter().flatten().flat_map(|m| m["images"].as_array().into_iter().flatten()).filter_map(|a| named(a, "width")),
+    );
     found.sort();
     let pick = |least: u64| found.iter().find(|(size, _)| *size >= least).or(found.last()).map(|(_, u)| u.clone()).unwrap_or_default();
     let (thumb, big) = (pick(300), pick(1000));
@@ -894,6 +911,14 @@ mod tests {
         let (thumb, big) = smithsonian_pictures(&document, &at);
         assert_eq!(thumb, "https://3d-api.si.edu/content/document/3d_package:aa/scene-image-thumb.jpg");
         assert_eq!(big, "https://3d-api.si.edu/content/document/3d_package:aa/scene-image-medium.jpg");
+        // (Most name them under "metas", by width.)
+        let document = serde_json::json!({ "models": [{ "derivatives": [{ "usage": "Web3D", "assets": [{ "uri": "a.glb", "imageSize": 512 }] }] }], "metas": [
+            { "collection": {} },
+            { "images": [{ "uri": "x-image-low.jpg", "width": 640 }, { "uri": "x-image-thumb.jpg", "width": 320 }, { "uri": "x-image-medium.jpg", "width": 1280 }, { "uri": "../up.jpg", "width": 2000 }] },
+        ] });
+        let (thumb, big) = smithsonian_pictures(&document, &at);
+        assert_eq!(thumb, "https://3d-api.si.edu/content/document/3d_package:aa/x-image-thumb.jpg");
+        assert_eq!(big, "https://3d-api.si.edu/content/document/3d_package:aa/x-image-medium.jpg");
         assert!(smithsonian_search(&query("woolly mammoth"), 12).ends_with("q=woolly%20mammoth&file_type=zip&model_type=gltf&start=12&rows=12"));
         let with_faces = Query { face_only: true, ..avatars.clone() };
         assert_eq!(with_faces.sites(), vec![Site::OpenAvatars, Site::Sketchfab, Site::VroidHub]);
@@ -1044,8 +1069,16 @@ mod tests {
         assert_eq!(items[0].big, "big");
         assert!(items[0].free && !items[0].paid);
         assert_eq!((items[0].size, items[0].license.as_str()), (Some(1234), "CC Attribution"));
-        let (paid, _) = sketchfab_items(&answer, true, false);
-        assert!(!paid[0].free && paid[0].paid);
+        // Asked for what's sold: a free one isn't, nor one only to look
+        // at; one with a store license is.
+        assert!(sketchfab_items(&answer, true, false).0.is_empty());
+        let sold = json!({"results": [
+            {"uid": "s", "name": "Sold", "isDownloadable": false, "license": {"label": "Standard"}},
+            {"uid": "v", "name": "Only to look at", "isDownloadable": false, "license": null},
+        ]});
+        let (paid, _) = sketchfab_items(&sold, true, false);
+        assert_eq!(paid.len(), 1);
+        assert!(!paid[0].free && paid[0].paid && paid[0].name == "Sold");
         assert_eq!(sketchfab_glb(&json!({"glb": {"url": "u", "size": 5}})), Some(("u".into(), 5)));
         assert_eq!(sketchfab_glb(&json!({"gltf": {"url": "zip"}})), None);
     }

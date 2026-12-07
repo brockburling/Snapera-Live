@@ -372,6 +372,11 @@ pub(crate) struct ShownHand {
     palm: Quat,
     /// Finger bends, radians.
     curls: [[f32; 3]; 5],
+    /// The forearm's twist as last shown (none: the hand was just seen).
+    /// See `handrig::wrist_held_within_limits`.
+    twist: Option<f32>,
+    /// How long ago the hand was last seen, seconds.
+    unseen: f32,
 }
 
 impl Default for ShownHand {
@@ -381,6 +386,8 @@ impl Default for ShownHand {
             target: Vec3::ZERO,
             palm: Quat::IDENTITY,
             curls: [[0.0; 3]; 5],
+            twist: None,
+            unseen: 0.0,
         }
     }
 }
@@ -395,8 +402,13 @@ const SIDES: [Side; 2] = [Side::Left, Side::Right];
 const HAND_FOLLOW_RATE: f32 = 16.0;
 /// How much of that rate a hand's distance from the camera follows at.
 const HAND_DEPTH_SHARE: f32 = 0.4;
-const HAND_TAKE_RATE: f32 = 7.0;
-const HAND_RELEASE_RATE: f32 = 3.5;
+const HAND_TAKE_RATE: f32 = 5.0;
+const HAND_RELEASE_RATE: f32 = 2.5;
+/// How long an arm stays where it is after its hand is lost, before it
+/// goes back to the pose. Tracking drops a hand for a moment now and then
+/// (at the edge of the picture, crossing the other hand, a blurred frame);
+/// let go at once, the arm started down and was snatched back.
+const HAND_HOLD_SECS: f32 = 0.45;
 /// The fastest a hand turns (radians per second): two full turns a second.
 const HAND_TURN_MOST: f32 = 12.0;
 
@@ -408,6 +420,7 @@ fn follow_hands(
     settings: Res<AppSettings>,
     remote: Res<crate::remote::Remote>,
     mut shown: ResMut<ShownHands>,
+    mut watch: Local<HandWatch>,
 ) {
     let t = &settings.tracking;
     // A headset's controllers are hands too, whatever the webcam's switch.
@@ -421,10 +434,47 @@ fn follow_hands(
         state.hands = hands;
     }
     let dt = time.delta_secs();
+    watch.note(&state.hands, time.elapsed_secs());
     for (arm, side) in SIDES.into_iter().enumerate() {
         // The avatar's left arm (0) follows your right hand (1).
         let hand = state.hands[1 - arm].filter(|_| on).or(test_hand(arm));
         ease_hand(&mut shown.0[arm], hand.as_ref(), side, &handrig::HandFit::of(t), dt);
+    }
+}
+
+/// Notes in the log about what hand tracking hands over, to tell what went
+/// on when arms are seen to jump: how many hands there are when that
+/// changes, a hand that's suddenly somewhere else, and two hands given as
+/// being in nearly the same place (one hand taken for both).
+#[derive(Default)]
+pub(crate) struct HandWatch {
+    last: [Option<[f32; 3]>; 2],
+    close_noted: f32,
+}
+
+impl HandWatch {
+    fn note(&mut self, hands: &[Option<crate::hands::HandPose>; 2], now: f32) {
+        let places = hands.map(|h| h.map(|h| [h.offset[0], h.offset[1], h.depth]));
+        let seen = |p: &[Option<[f32; 3]>; 2]| [p[0].is_some(), p[1].is_some()];
+        if seen(&places) != seen(&self.last) {
+            info!("Hands: now seen (your left, your right) {:?}, at {:?}", seen(&places), places);
+        }
+        for (which, (was, is)) in self.last.iter().zip(&places).enumerate() {
+            if let (Some(was), Some(is)) = (was, is) {
+                let moved = (was[0] - is[0]).hypot(was[1] - is[1]);
+                if moved > 0.8 {
+                    info!("Hands: hand {which} jumped {moved:.2} face widths in one frame, {was:?} to {is:?}; the other: {:?}", places[1 - which]);
+                }
+            }
+        }
+        if let [Some(a), Some(b)] = places {
+            let apart = (a[0] - b[0]).hypot(a[1] - b[1]);
+            if apart < 0.9 && now - self.close_noted > 0.5 {
+                self.close_noted = now;
+                info!("Hands: the two are {apart:.2} face widths apart: {a:?} and {b:?}");
+            }
+        }
+        self.last = places;
     }
 }
 
@@ -451,17 +501,25 @@ fn test_hand(arm: usize) -> Option<crate::hands::HandPose> {
 
 fn ease_hand(shown: &mut ShownHand, hand: Option<&crate::hands::HandPose>, side: Side, fit: &handrig::HandFit, dt: f32) {
     let Some(hand) = hand else {
+        shown.unseen += dt;
+        if shown.unseen < HAND_HOLD_SECS {
+            return;
+        }
         shown.weight += (0.0 - shown.weight) * (1.0 - (-HAND_RELEASE_RATE * dt).exp());
         if shown.weight < 1e-3 {
             shown.weight = 0.0;
         }
         return;
     };
+    shown.unseen = 0.0;
     let target = handrig::wrist_target(hand, side, fit);
     let palm = handrig::palm_turn(&hand.joints, side).unwrap_or(shown.palm);
     let curls = handrig::curls(&hand.joints, side);
     // Just appeared: start from where it is, not from where it last was.
     let k = if shown.weight < 0.02 { 1.0 } else { 1.0 - (-HAND_FOLLOW_RATE * dt).exp() };
+    if shown.weight < 0.02 {
+        shown.twist = None;
+    }
     // Toward and away from the camera is the least sure part of what a
     // webcam tells (it's judged from how big the hand looks), so it
     // follows more slowly than across and up and down.
@@ -506,10 +564,12 @@ pub(crate) fn arm_bones(side: Side) -> ([BoneName; 3], [[BoneName; 3]; 5]) {
 /// added to `out`. `at` gives a bone's rest position in the avatar's space;
 /// `carried` is the turn of the body above the arm.
 fn hand_turns(
-    shown: &ShownHand,
+    shown: &mut ShownHand,
     side: Side,
+    fit: &handrig::HandFit,
     fingers: bool,
     carried: Quat,
+    dt: f32,
     at: impl Fn(BoneName) -> Option<Vec3>,
     out: &mut Vec<(BoneName, Quat, f32)>,
 ) {
@@ -524,10 +584,35 @@ fn hand_turns(
         upper: elbow - shoulder,
         lower: wrist - elbow,
     };
-    let (upper, lower) = handrig::solve_arm(&rest, carried.inverse() * shown.target, side);
+    // The wrist is kept out of the head. On a character with a big head and
+    // short arms, a hand tracked beside your face is inside the avatar's
+    // head (hands are placed by arm lengths, and its arm is shorter than
+    // its head is wide); the arm reached up through its face.
+    let reach = rest.upper.length() + rest.lower.length();
+    // Your hands meet when the avatar's do: inward of the shoulder, the
+    // wrist's place is scaled to how near together its shoulders are.
+    let target = match (at(BoneName::LeftUpperArm), at(BoneName::RightUpperArm)) {
+        (Some(left), Some(right)) if reach > 1e-5 => {
+            let half_shoulders = (left - right).length() / 2.0 / reach;
+            handrig::toward_middle(shown.target, side, handrig::inward_scale(fit, half_shoulders))
+        }
+        _ => shown.target,
+    };
+    // Heights stretched to how high its face is above its shoulders.
+    let target = match (at(BoneName::LeftEye), at(BoneName::RightEye)) {
+        (Some(left), Some(right)) if reach > 1e-5 => {
+            let eyes = ((left + right) / 2.0 - shoulder).y / reach;
+            let target = Vec3::new(target.x, target.y * handrig::height_scale(eyes), target.z);
+            handrig::out_of_head(target, shoulder, reach, left, right)
+        }
+        _ => target,
+    };
+    let (upper, lower) = handrig::solve_arm(&rest, carried.inverse() * target, side);
     // The hand against its forearm, as far as a wrist goes; a twist is
     // mostly the forearm's.
-    let (twist, hand) = handrig::wrist_within_limits(rest.lower, (carried * upper * lower).inverse() * shown.palm, side);
+    let against = (carried * upper * lower).inverse() * shown.palm;
+    let (twist, hand, angle) = handrig::wrist_held_within_limits(rest.lower, against, side, shown.twist, HAND_TURN_MOST * dt);
+    shown.twist = Some(angle);
     let lower = lower * twist;
     out.extend([
         (arm[0], upper, shown.weight),
@@ -905,7 +990,7 @@ type Collision<'w, 's> = (
 #[allow(clippy::too_many_arguments)]
 fn pose_bones(
     shown: Res<DisplayedPose>,
-    hands: Res<ShownHands>,
+    mut hands: ResMut<ShownHands>,
     settings: Res<AppSettings>,
     avatars: Query<&Avatar>,
     binds: Option<Res<ExpressionBinds>>,
@@ -1176,19 +1261,20 @@ fn pose_bones(
                 .map(|(_, b, _)| facing * b.rest_matrix.w_axis.truncate())
         };
         let carried = body * quick_pose(BoneName::Spine, pose).unwrap_or(Quat::IDENTITY);
-        for (shown_hand, side) in hands.0.iter().zip(SIDES) {
-            let mut shown_hand = *shown_hand;
+        for (kept_hand, side) in hands.0.iter_mut().zip(SIDES) {
+            let mut shown_hand = *kept_hand;
             shown_hand.target = above_floor(shown_hand.target, floors[side as usize]);
             if placed[side as usize] {
                 // (A hand on a prop has its arm placed above; its fingers
                 // still follow yours while it's let go.)
                 let (arm, _) = arm_bones(side);
                 let mut fingers = Vec::new();
-                hand_turns(&shown_hand, side, settings.tracking.hand_fingers, carried, at, &mut fingers);
+                hand_turns(&mut shown_hand, side, &handrig::HandFit::of(&settings.tracking), settings.tracking.hand_fingers, carried, dt, at, &mut fingers);
                 tracked_turns.extend(fingers.into_iter().filter(|(bone, ..)| !arm.contains(bone)));
             } else {
-                hand_turns(&shown_hand, side, settings.tracking.hand_fingers, carried, at, &mut tracked_turns);
+                hand_turns(&mut shown_hand, side, &handrig::HandFit::of(&settings.tracking), settings.tracking.hand_fingers, carried, dt, at, &mut tracked_turns);
             }
+            kept_hand.twist = shown_hand.twist;
         }
     }
     // Fingers lying on a prop (see `grip`): its grip decides, over the pose
@@ -2078,17 +2164,31 @@ mod tests {
             _ => None,
         };
         let mut turns = Vec::new();
-        hand_turns(&shown, Side::Left, true, Quat::IDENTITY, at, &mut turns);
+        hand_turns(&mut shown, Side::Left, &handrig::HandFit::NONE, true, Quat::IDENTITY, 1.0 / 30.0, at, &mut turns);
         assert_eq!(turns.len(), 3 + 15);
         let (upper, lower) = (turns[0].1, turns[1].1);
         let wrist = upper * Vec3::new(0.27, 0.0, 0.0) + upper * lower * Vec3::new(0.25, 0.0, 0.0);
         assert!((wrist / 0.52 - shown.target).length() < 1e-3, "{wrist}");
         // An avatar without arm bones is left alone.
         let mut none = Vec::new();
-        hand_turns(&shown, Side::Left, true, Quat::IDENTITY, |_| None, &mut none);
+        hand_turns(&mut shown, Side::Left, &handrig::HandFit::NONE, true, Quat::IDENTITY, 1.0 / 30.0, |_| None, &mut none);
         assert!(none.is_empty());
-        // Hand out of sight: back to the pose, gradually.
-        ease_hand(&mut shown, None, Side::Left, &handrig::HandFit::NONE, 1.0 / 30.0);
+        // Hand out of sight: the arm stays for a moment (it's often back
+        // at once), then goes back to the pose, gradually.
+        let held = shown.weight;
+        for _ in 0..10 {
+            ease_hand(&mut shown, None, Side::Left, &handrig::HandFit::NONE, 1.0 / 30.0);
+        }
+        assert_eq!(shown.weight, held);
+        // (Seen again in that time, it's held from then on again.)
+        ease_hand(&mut shown, Some(&hand), Side::Left, &handrig::HandFit::NONE, 1.0 / 30.0);
+        for _ in 0..10 {
+            ease_hand(&mut shown, None, Side::Left, &handrig::HandFit::NONE, 1.0 / 30.0);
+        }
+        assert!(shown.weight >= held);
+        for _ in 0..5 {
+            ease_hand(&mut shown, None, Side::Left, &handrig::HandFit::NONE, 1.0 / 30.0);
+        }
         assert!(shown.weight < 0.99 && shown.weight > 0.5);
         for _ in 0..200 {
             ease_hand(&mut shown, None, Side::Left, &handrig::HandFit::NONE, 1.0 / 30.0);

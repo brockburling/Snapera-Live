@@ -29,6 +29,182 @@ say how it went: https://github.com/brockburling/Snapera-Live/issues
 - **YouTube's slower checking while nobody chats** (1.6.0): not watched on
   a live channel.
 
+## 1.17.1
+
+- Browse, Smithsonian: each of its objects is looked up once per run
+  of Snapera, not on every search. The ones it has taken away were
+  looked up again each time, and each filled the log with a warning
+  (dozens per search); now one line says how many were left out.
+  Searches after the first are quicker too.
+
+## 1.17.0
+
+- A Snapera plugin for Elgato's Stream Deck app, built into Snapera:
+  turn on Stream Deck in Triggers, "Keys and other programs" (or on the
+  new Stream Deck page of the setup wizard), and "Install the plugin"
+  hands it to the Stream Deck app. Its one button can set off a trigger,
+  load a scene or take its pose, show or hide a prop, play an animation,
+  switch avatar, or turn one of the avatar's switches or pieces on or
+  off, each picked from Snapera's own lists on the button's settings.
+  Buttons for a prop, a switch or a piece light up while it's on; a
+  press that can't reach Snapera shows Stream Deck's warning. It needs
+  the Stream Deck app 5.0 or newer (made as an older-style plugin so
+  that it runs on 5, 6 and 7), and Snapera running.
+- Snapera tells whether the Stream Deck app and the plugin are on this
+  PC (it looks again every few seconds), and offers "Update the plugin"
+  when its own is newer.
+- The Stream Deck switch opens the local address by itself, without
+  "Allow"; the address also answers /status (what there is to pick from
+  and what's on) for the plugin.
+- **Untested** with a real Stream Deck: there's none here to try it.
+  Its buttons and settings page were tried in a browser standing in for
+  the Stream Deck app and for Snapera (`stream-deck/check.py`).
+
+## 1.16.1
+
+- A Camera lock of its own, beside Avatar lock and Scene lock above the
+  output (and on the Framing card). Locked, the camera can't be turned,
+  slid or zoomed by mouse over the picture, and its Framing sliders are
+  greyed out; loading a scene still brings that scene's camera. Before,
+  moving the camera by mouse was stopped by Scene lock, so props and
+  camera couldn't be locked apart. Each avatar's scene keeps its own.
+- The long line of drag and scroll hints above the output is gone, to
+  make room for the three locks; the same hints are in the shortcuts
+  at the bottom of the picture, which leave out the camera's while
+  it's locked.
+
+## 1.16.0
+
+- Other programs can ask for one thing directly, with no trigger to
+  make for it: a scene, a scene's pose, a prop, an animation, another
+  avatar, or one of the avatar's own switches or pieces, by its name.
+  The same local address as for triggers, with "trigger" changed:
+  `http://127.0.0.1:47633/prop/Mug/hide`, `/scene/Desk`,
+  `/switch/Hat%20off/on`. A prop, switch or piece goes the other way
+  each time unless /show, /hide, /on or /off is added. A switch can be
+  asked for by its own name or its English one. What was done, or why
+  it couldn't be, shows in the triggers' list of recent events. The
+  address is only reachable from this computer and only while "Allow"
+  is on, as before. Tried from a browser and it works; not yet from a
+  Stream Deck.
+
+## 1.15.6
+
+- Tracked hands sat too low. Hand calibration put a hand held beside
+  your face at the avatar's shoulder height; it now puts it a quarter
+  of an arm higher, beside its face. **Calibrate hands again** to get
+  this: a calibration saved before keeps the old, lower fit.
+- Hands' heights are stretched to the avatar's own build: on one whose
+  face is high above its shoulders for its arms (a big head on short
+  arms), a hand by your face is by its face, not by its chin.
+  Person-like avatars barely change. **Untested** on a tracked arm.
+
+## 1.15.5
+
+- An arm stays where it is for about half a second after tracking loses
+  its hand, and only then goes back to the pose; it also takes over and
+  gives back a little more gently. Tracking drops a hand for a moment
+  fairly often (at the edge of the picture, most of all sitting close
+  to the camera), and the arm used to start down at once and be
+  snatched back. **Untested** on a tracked arm.
+
+## 1.15.4
+
+- Tracked hands came together, and crossed, while yours were still
+  well apart: they looked pulled to each other. A wrist is placed in
+  arm lengths from its shoulder, and on an avatar whose shoulders are
+  nearer together for its arms than a person's (or after a hand fit
+  that moved everything inward) the two arms' places overlapped. On
+  one avatar the hands met with real hands 35 cm apart. Inward of the
+  shoulder a wrist's place is now scaled to the avatar's own shoulders,
+  so its hands meet when yours do. Worked out from the avatar's
+  measurements and a log of tracked hands; not yet seen on a tracked
+  arm.
+- The log notes when hands are found and lost, a hand that jumps, and
+  two hands tracked in nearly the same place.
+
+## 1.15.3
+
+- Tracked arms spun round as they moved. A forearm twists only so far
+  each way; a hand tracked past that was put at whichever limit was
+  nearer, and which one was nearer kept changing as the arm moved, so
+  the forearm swung most of a turn from one to the other and back. It
+  now stays at the limit it's at, and when a hand really is turned
+  right over the forearm follows quickly, not at a jump. A test that
+  sweeps a hand across the body showed jumps of over a third of a turn
+  before, and none after; not yet seen on a tracked arm.
+
+## 1.15.2
+
+- Props downloaded from the Smithsonian or Poly Haven weren't in the
+  library's prop list unless they were added to the scene right after
+  downloading. They're kept in a folder of their own inside their
+  site's folder, one level deeper than the list looked. It looks there
+  now, so ones downloaded before show up too.
+
+## 1.15.1
+
+- Browse, Smithsonian: its scans had no pictures. Their pictures were
+  looked for in the wrong part of each scan's description; they're
+  found now.
+- Its search also still lists about a hundred scans it has since taken
+  away (downloading one failed), all at the start of the full list.
+  Those are left out, so about 1,250 are shown.
+- Smithsonian scans have a 3D preview, like Poly Haven's. (It said
+  their downloads need a sign-in, which was never true.)
+
+## 1.15.0
+
+- Avatar switches can change materials, not only shapes and pieces: a
+  Unity package's menu switch that swaps a material or changes one of
+  its settings (glowing eyes, a see-through body) now does that here
+  too. Tried on one lilToon avatar: the swaps happen, but effects
+  Snapera has no shader for (fur) look the same on and off.
+- A trigger that switches to another avatar for a while no longer makes
+  the Triggers page show that other avatar's triggers: it keeps showing
+  the ones of the avatar you started from, until the visit ends.
+  **Untested** by hand.
+- Hands tracked in front of the face are kept out of the head: the arm
+  stops short of it, scaled by the avatar's own arm length and head
+  size, so short-armed avatars don't push a hand through their face.
+  **Untested** by hand.
+- A Unity package whose prefab is a variant made straight from the
+  model file (no prefab in between) is read too. **Untested**: no such
+  package to try.
+- Browse: paid Sketchfab models say "Find it on Fab" and open a search
+  for them on Fab, where Sketchfab's store moved.
+- Browse, Smithsonian: with nothing typed it now lists every scan
+  (over a thousand), not the dozen a default word matched.
+
+## 1.14.2
+
+- The microphone is first opened ten seconds after Snapera starts, not
+  at once. On one PC with a mixer program's virtual microphone (Elgato
+  Wave Link), Snapera starting made the microphone crackle in every
+  program until Snapera's listening was stopped and started again;
+  started again later, it didn't crackle. So the guess is that opening
+  it during the busy first seconds is what does it. A **trial**: not
+  yet known to cure it. Voice lip sync starts those ten seconds later.
+
+## 1.14.1
+
+- A Voice switch in the top bar, beside Face cutouts: voice lip sync on
+  and off without opening Tracking. Off, Snapera doesn't listen to the
+  microphone at all.
+
+## 1.14.0
+
+- Triggers can turn one of the avatar's own switches on or off (hat off
+  on a chat command or a key), and show or hide one of its pieces. With
+  a time, it goes back after. They're of the avatar in use: on another
+  avatar the trigger does nothing unless that one has a switch or piece
+  of the same name. **Untested** by hand: it builds and its tests pass.
+- Browse, Price: Paid showed Sketchfab's free models too, each with a
+  "Buy on its site" button. Sketchfab's search stopped telling what's
+  for sale (asked for it, it answers with everything), so each model is
+  now told by its license: only ones with a store license are shown as
+  paid. There are far fewer of those than the list made it look.
+
 ## 1.13.1
 
 - Parts: Japanese names of an avatar's switches, menus and pieces are

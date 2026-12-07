@@ -20,6 +20,9 @@ use crate::avatar::Avatar;
 pub struct Effects {
     pub shapes: Vec<(String, usize, f32)>,
     pub parts: Vec<(String, bool)>,
+    /// Materials put on pieces of meshes: the mesh's name, which piece,
+    /// which of the file's materials.
+    pub materials: Vec<(String, usize, usize)>,
 }
 
 /// A switch from the avatar's own menu.
@@ -65,6 +68,7 @@ pub fn read(json: &Value) -> AvatarParts {
     let effects = |v: &Value| Effects {
         shapes: v["shapes"].as_array().into_iter().flatten().filter_map(|s| Some((s[0].as_str()?.to_owned(), s[1].as_u64()? as usize, s[2].as_f64()? as f32))).collect(),
         parts: v["parts"].as_array().into_iter().flatten().filter_map(|p| Some((p[0].as_str()?.to_owned(), p[1].as_bool()?))).collect(),
+        materials: v["materials"].as_array().into_iter().flatten().filter_map(|m| Some((m[0].as_str()?.to_owned(), m[1].as_u64()? as usize, m[2].as_u64()? as usize))).collect(),
     };
     let toggles = ours["toggles"]
         .as_array()
@@ -81,6 +85,30 @@ pub fn read(json: &Value) -> AvatarParts {
         })
         .collect();
     AvatarParts { file: String::new(), parts, toggles }
+}
+
+/// The materials the switches want on pieces of the avatar's meshes now:
+/// the avatar's file, and by (the mesh's name, which piece) which of the
+/// file's materials. Kept for `vrm1_support`, which puts them on.
+pub type WantedMaterials = (String, BTreeMap<(String, usize), usize>);
+
+static MATERIALS: Mutex<Option<Arc<WantedMaterials>>> = Mutex::new(None);
+
+pub fn wanted_materials() -> Arc<WantedMaterials> {
+    MATERIALS.lock().unwrap_or_else(|p| p.into_inner()).clone().unwrap_or_default()
+}
+
+/// The materials these switches want (a switch not touched is as it
+/// starts; later switches win).
+pub fn materials_wanted(of: &AvatarParts, switches: &BTreeMap<String, bool>) -> BTreeMap<(String, usize), usize> {
+    let mut out = BTreeMap::new();
+    for toggle in &of.toggles {
+        let on = switches.get(&toggle.name).copied().unwrap_or(toggle.starts_on);
+        for (mesh, slot, material) in if on { &toggle.on.materials } else { &toggle.off.materials } {
+            out.insert((mesh.clone(), *slot), *material);
+        }
+    }
+    out
 }
 
 /// What's shown and how far each shape is set, with these switches and
@@ -158,6 +186,13 @@ fn apply_parts(
         *last = (avatar.toggles.clone(), avatar.parts.clone());
     }
     let parts = current();
+    if parts.file == avatar.file {
+        let wanted = materials_wanted(&parts, &avatar.toggles);
+        let mut kept = MATERIALS.lock().unwrap_or_else(|p| p.into_inner());
+        if kept.as_ref().is_none_or(|k| k.0 != parts.file || k.1 != wanted) {
+            *kept = Some(Arc::new((parts.file.clone(), wanted)));
+        }
+    }
     if parts.file != avatar.file || (parts.toggles.is_empty() && avatar.parts.is_empty() && parts.parts.iter().all(|(_, show)| *show)) {
         return;
     }
@@ -200,7 +235,7 @@ mod tests {
             "extras": { "snapera": {
                 "hidden": ["Spare"],
                 "toggles": [{ "name": "Hat off", "group": "Body", "starts_on": false,
-                    "on": { "shapes": [["Body", 3, 1.0]], "parts": [["Hat", false]] },
+                    "on": { "shapes": [["Body", 3, 1.0]], "parts": [["Hat", false]], "materials": [["Body", 0, 7]] },
                     "off": { "shapes": [["Body", 3, 0.0]], "parts": [["Hat", true]] } }],
             } },
         });
@@ -213,5 +248,7 @@ mod tests {
         // The switch on, and the spare part shown by hand.
         let (shown, shapes) = wanted(&parts, &[("Hat off".to_owned(), true)].into(), &[("Spare".to_owned(), true)].into());
         assert_eq!((shown["Hat"], shown["Spare"], shapes[&("Body".to_owned(), 3)]), (false, true, 1.0));
+        assert!(materials_wanted(&parts, &BTreeMap::new()).is_empty());
+        assert_eq!(materials_wanted(&parts, &[("Hat off".to_owned(), true)].into())[&("Body".to_owned(), 0)], 7);
     }
 }

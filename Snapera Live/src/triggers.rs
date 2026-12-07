@@ -58,8 +58,110 @@ pub enum StreamEvent {
     /// Another program asked for the triggers of this name (see
     /// `shortcuts`).
     Remote { name: String },
+    /// Another program asked for one thing directly, by its name, with no
+    /// trigger (see `shortcuts`). `on`: show or hide, on or off; none:
+    /// the other way from now (or, for a scene, a pose, an animation or an
+    /// avatar, nothing).
+    Direct { what: Direct, name: String, on: Option<bool> },
     /// This one trigger, by its id (its Test button).
     Run { id: u64 },
+}
+
+/// What another program can ask for directly (see `StreamEvent::Direct`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Direct {
+    Scene,
+    Pose,
+    Prop,
+    Animation,
+    Avatar,
+    /// One of the avatar's own switches (hat off).
+    Switch,
+    /// One of the avatar's pieces.
+    Piece,
+}
+
+impl Direct {
+    /// As it's written in the address: `/scene/<name>`.
+    pub fn word(self) -> &'static str {
+        match self {
+            Self::Scene => "scene",
+            Self::Pose => "pose",
+            Self::Prop => "prop",
+            Self::Animation => "animation",
+            Self::Avatar => "avatar",
+            Self::Switch => "switch",
+            Self::Piece => "piece",
+        }
+    }
+
+    pub const ALL: [Self; 7] = [Self::Scene, Self::Pose, Self::Prop, Self::Animation, Self::Avatar, Self::Switch, Self::Piece];
+}
+
+/// What there is to pick from by name, for `resolve`.
+pub struct Choices<'a> {
+    /// The avatar in use's scenes.
+    pub scenes: &'a [crate::ui::panel::LibraryEntry],
+    /// (file, name)
+    pub animations: &'a [(String, String)],
+    pub avatars: &'a [crate::ui::panel::LibraryEntry],
+    pub parts: &'a crate::parts::AvatarParts,
+}
+
+/// Whether `name` is what someone asking for `own` meant: the same,
+/// whatever the case, or (for names in other scripts) its English or the
+/// way it's shown in Snapera.
+fn same_name(own: &str, name: &str) -> bool {
+    let name = name.trim();
+    own.trim().eq_ignore_ascii_case(name)
+        || crate::translate::english(own).is_some_and(|e| e.eq_ignore_ascii_case(name))
+        || crate::translate::shown(own).eq_ignore_ascii_case(name)
+}
+
+/// What a direct request does, as a trigger's "then".
+pub fn resolve(what: Direct, name: &str, on: Option<bool>, settings: &Settings, choices: &Choices) -> Result<Then, String> {
+    let name = name.trim();
+    let file_of = |list: &[crate::ui::panel::LibraryEntry], kind: &str| {
+        list.iter()
+            .find(|e| same_name(&e.name, name) || same_name(library::scene_name(&e.file), name))
+            .map(|e| e.file.clone())
+            .ok_or_else(|| format!("no {kind} called {name}"))
+    };
+    match what {
+        Direct::Scene => Ok(Then::Scene { file: file_of(choices.scenes, "scene of this avatar")? }),
+        Direct::Pose => Ok(Then::Pose { file: file_of(choices.scenes, "scene of this avatar")? }),
+        Direct::Animation => {
+            let (file, _) = choices
+                .animations
+                .iter()
+                .find(|(_, n)| same_name(n, name))
+                .ok_or_else(|| format!("no animation called {name}"))?;
+            Ok(Then::Animation { file: file.clone() })
+        }
+        Direct::Avatar => {
+            let file = choices
+                .avatars
+                .iter()
+                .find(|e| same_name(&e.name, name) || same_name(&crate::settings::avatar_key(&e.file), name))
+                .map(|e| e.file.clone())
+                .ok_or_else(|| format!("no avatar called {name}"))?;
+            Ok(Then::Avatar { file, animation: String::new() })
+        }
+        Direct::Prop => {
+            let prop = settings.props.iter().find(|p| same_name(&p.name, name)).ok_or_else(|| format!("no prop called {name} in this scene"))?;
+            Ok(Then::Prop { name: prop.name.clone(), show: on.unwrap_or(!prop.visible) })
+        }
+        Direct::Switch => {
+            let toggle = choices.parts.toggles.iter().find(|t| same_name(&t.name, name)).ok_or_else(|| format!("this avatar has no switch called {name}"))?;
+            let now = settings.avatar.toggles.get(&toggle.name).copied().unwrap_or(toggle.starts_on);
+            Ok(Then::Part { name: toggle.name.clone(), piece: false, on: on.unwrap_or(!now) })
+        }
+        Direct::Piece => {
+            let (piece, shown) = choices.parts.parts.iter().find(|(n, _)| same_name(n, name)).ok_or_else(|| format!("this avatar has no piece called {name}"))?;
+            let now = settings.avatar.parts.get(piece).copied().unwrap_or(*shown);
+            Ok(Then::Part { name: piece.clone(), piece: true, on: on.unwrap_or(!now) })
+        }
+    }
 }
 
 /// Where a trigger's event comes from.
@@ -95,6 +197,14 @@ impl StreamEvent {
             Self::KickGift { user, count } => format!("{user} gave {count} Kick subs"),
             Self::Shortcut { key } => format!("{key} pressed"),
             Self::Remote { name } => format!("\"{name}\" asked for from outside"),
+            Self::Direct { what, name, on } => {
+                let how = match on {
+                    Some(true) => " on",
+                    Some(false) => " off",
+                    None => "",
+                };
+                format!("{} \"{name}\"{how} asked for from outside", what.word())
+            }
             Self::Run { .. } => "Test".to_owned(),
         }
     }
@@ -324,6 +434,15 @@ pub enum Then {
         #[serde(default)]
         animation: String,
     },
+    /// Turn one of the avatar's own switches on or off, or show or hide
+    /// one of its pieces (see `parts`), by its name. `piece`: a piece,
+    /// not a switch.
+    Part {
+        name: String,
+        #[serde(default)]
+        piece: bool,
+        on: bool,
+    },
 }
 
 impl Default for Then {
@@ -423,6 +542,10 @@ struct Effects {
     animation: Option<f64>,
     /// The avatar from before a trigger switched it, and when it's back.
     avatar: Option<(String, f64)>,
+    /// The avatar's switches and pieces triggers have turned: the name,
+    /// whether it's a piece, how the user had it before (none: as it
+    /// came), when it goes back.
+    parts: Vec<(String, bool, Option<bool>, f64)>,
     /// An animation to play once the avatar switched to is there: its
     /// file, whether on and on, since when it waits, and whether the
     /// avatar from before has been seen gone.
@@ -433,7 +556,7 @@ struct Effects {
 
 impl Effects {
     fn any(&self) -> bool {
-        self.scene.is_some() || self.pose.is_some() || !self.props.is_empty() || self.animation.is_some() || self.avatar.is_some()
+        self.scene.is_some() || self.pose.is_some() || !self.props.is_empty() || self.animation.is_some() || self.avatar.is_some() || !self.parts.is_empty()
     }
 }
 
@@ -465,6 +588,29 @@ fn apply(then: &Then, settings: &mut Settings, effects: &mut Effects, until: Opt
         Then::Prop { name, .. } if name.trim().is_empty() => Err("no prop is picked for it".into()),
         Then::Animation { file } if file.is_empty() => Err("no animation is picked for it".into()),
         Then::Avatar { file, .. } if file.is_empty() => Err("no avatar is picked for it".into()),
+        Then::Part { name, .. } if name.is_empty() => Err("no switch or piece is picked for it".into()),
+        Then::Part { name, piece, on } => {
+            let has = crate::parts::current();
+            let known = has.file == settings.avatar.file && if *piece { has.parts.iter().any(|(n, _)| n == name) } else { has.toggles.iter().any(|t| t.name == *name) };
+            if !known {
+                return Err(format!("this avatar has no {} called {name}", if *piece { "piece" } else { "switch" }));
+            }
+            let map = if *piece { &mut settings.avatar.parts } else { &mut settings.avatar.toggles };
+            // (Going back means back to before the first of these.)
+            let held = effects.parts.iter().position(|(n, p, ..)| n == name && p == piece);
+            let before = held.map_or_else(|| map.get(name).copied(), |i| effects.parts.remove(i).2);
+            map.insert(name.clone(), *on);
+            if let Some(t) = until {
+                effects.parts.push((name.clone(), *piece, before, t));
+            }
+            let shown = crate::translate::shown(name);
+            Ok(match (*piece, *on) {
+                (true, true) => format!("showed {shown}"),
+                (true, false) => format!("hid {shown}"),
+                (false, true) => format!("turned on {shown}"),
+                (false, false) => format!("turned off {shown}"),
+            })
+        }
         Then::Avatar { file, animation } => {
             if !snapera_shared::paths::library_dir().join(file).is_file() {
                 return Err(format!("{} isn't in the library any more", file.rsplit('/').next().unwrap_or(file)));
@@ -478,6 +624,8 @@ fn apply(then: &Then, settings: &mut Settings, effects: &mut Effects, until: Opt
             // Going back means to before the first of these.
             let before = kept.0.map_or_else(|| settings.avatar.file.clone(), |(b, _)| b);
             let switched = settings.avatar.file != *file;
+            // (For a while: a visit. The triggers stay this avatar's.)
+            settings.visiting = switched && until.is_some() && before != *file;
             settings.avatar.file.clone_from(file);
             effects.avatar = until.filter(|_| before != *file).map(|t| (before, t));
             if !animation.is_empty() {
@@ -550,6 +698,20 @@ fn end_due(settings: &mut Settings, effects: &mut Effects, now: f64, all: bool) 
         settings.pose = before;
         changed = true;
     }
+    let mut i = 0;
+    while i < effects.parts.len() {
+        if all || effects.parts[i].3 <= now {
+            let (name, piece, before, _) = effects.parts.remove(i);
+            let map = if piece { &mut settings.avatar.parts } else { &mut settings.avatar.toggles };
+            match before {
+                Some(was) => map.insert(name, was),
+                None => map.remove(&name),
+            };
+            changed = true;
+        } else {
+            i += 1;
+        }
+    }
     if effects.animation.is_some_and(|t| all || t <= now) {
         effects.animation = None;
         effects.clip_wait = None;
@@ -579,12 +741,31 @@ fn end_due(settings: &mut Settings, effects: &mut Effects, now: f64, all: bool) 
 fn run_triggers(
     events: Res<StreamEvents>,
     time: Res<Time<Real>>,
+    library: Res<library::Library>,
     mut settings: ResMut<AppSettings>,
     mut effects: ResMut<Effects>,
     mut log: ResMut<TriggerLog>,
 ) {
     let now = time.elapsed_secs_f64();
     for event in events.take() {
+        // Asked for directly: done at once, for good, as if from the panel.
+        if let StreamEvent::Direct { what, name, on } = &event {
+            let animations = crate::animation::list();
+            let parts = crate::parts::current();
+            let parts = if parts.file == settings.avatar.file { (*parts).clone() } else { crate::parts::AvatarParts::default() };
+            let choices = Choices {
+                scenes: library.scenes_of(&settings.avatar.file),
+                animations: &animations,
+                avatars: &library.avatars,
+                parts: &parts,
+            };
+            let done = resolve(*what, name, *on, &settings, &choices).and_then(|then| apply(&then, &mut settings, &mut effects, None));
+            log.add(match done {
+                Ok(what) => format!("{}: {what}", event.describe()),
+                Err(why) => format!("{} couldn't be done: {why}", event.describe()),
+            });
+            continue;
+        }
         let triggers: Vec<Trigger> = settings
             .triggers
             .iter()
@@ -897,4 +1078,40 @@ mod tests {
     fn systems_have_no_conflicts() {
         crate::system_check::assert_valid((run_triggers, end_effects));
     }
+    #[test]
+    fn things_asked_for_directly_by_name() {
+        use crate::ui::panel::LibraryEntry;
+        let entry = |file: &str, name: &str| LibraryEntry { file: file.into(), name: name.into(), size_kb: 1 };
+        let scenes = [entry("scenes/Potato/Desk.json", "Desk"), entry("scenes/Potato/Couch time.json", "Couch time")];
+        let avatars = [entry("avatars/Potato.vrm", "Potato"), entry("avatars/Lesser_Mokuri.vrm", "Lesser_Mokuri")];
+        let animations = [("animations/Wave.vrma".to_owned(), "Wave".to_owned())];
+        let parts = crate::parts::AvatarParts {
+            file: "avatars/Potato.vrm".into(),
+            parts: vec![("Hat".into(), true)],
+            toggles: vec![crate::parts::Toggle { name: "帽子オフ".into(), group: String::new(), starts_on: false, on: Default::default(), off: Default::default() }],
+        };
+        let choices = Choices { scenes: &scenes, animations: &animations, avatars: &avatars, parts: &parts };
+        let mut settings = Settings::default();
+        settings.avatar.file = "avatars/Potato.vrm".into();
+        settings.props.push(PropSettings { name: "Mug".into(), visible: true, ..Default::default() });
+        let got = |what, name: &str, on| resolve(what, name, on, &settings, &choices);
+        assert_eq!(got(Direct::Scene, "couch TIME", None), Ok(Then::Scene { file: "scenes/Potato/Couch time.json".into() }));
+        assert_eq!(got(Direct::Pose, "Desk", None), Ok(Then::Pose { file: "scenes/Potato/Desk.json".into() }));
+        assert_eq!(got(Direct::Animation, "wave", None), Ok(Then::Animation { file: "animations/Wave.vrma".into() }));
+        assert_eq!(got(Direct::Avatar, "lesser_mokuri", None), Ok(Then::Avatar { file: "avatars/Lesser_Mokuri.vrm".into(), animation: String::new() }));
+        // Props, switches and pieces: as asked, or the other way from now.
+        assert_eq!(got(Direct::Prop, "mug", None), Ok(Then::Prop { name: "Mug".into(), show: false }));
+        assert_eq!(got(Direct::Prop, "Mug", Some(true)), Ok(Then::Prop { name: "Mug".into(), show: true }));
+        assert_eq!(got(Direct::Piece, "hat", None), Ok(Then::Part { name: "Hat".into(), piece: true, on: false }));
+        // A switch by its own name, or by its name in English.
+        let on = Ok(Then::Part { name: "帽子オフ".into(), piece: false, on: true });
+        assert_eq!(got(Direct::Switch, "帽子オフ", None), on);
+        let english = crate::translate::english("帽子オフ").expect("translated");
+        assert_eq!(got(Direct::Switch, &english, None), on);
+        // What isn't there says so.
+        for what in Direct::ALL {
+            assert!(got(what, "Nothing like it", None).is_err(), "{what:?}");
+        }
+    }
+
 }

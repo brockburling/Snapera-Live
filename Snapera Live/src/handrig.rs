@@ -82,10 +82,38 @@ pub fn wrist_target(hand: &HandPose, side: Side, fit: &HandFit) -> Vec3 {
     Vec3::new(at.x, at.y, at.z.clamp(-0.1, 0.95)) * fit.reach.clamp(0.3, 2.0)
 }
 
+/// How much to shrink (or stretch) the part of a wrist's place that's
+/// inward of its shoulder, so that your hands meet when the avatar's do.
+/// A wrist is placed in arm lengths from the shoulder, and the avatar's
+/// shoulders may be nearer together, by its arms, than yours (or a hand
+/// fit may have moved everything inward): then its hands met, and
+/// crossed, while yours were still well apart. `half_shoulders`: half the
+/// way between the avatar's shoulders, in its arm lengths.
+pub fn inward_scale(fit: &HandFit, half_shoulders: f32) -> f32 {
+    // Where the middle of your body is, inward of your shoulder, as
+    // `wrist_target` has it.
+    let range = fit.range[0].clamp(0.2, 4.0);
+    let yours = (SHOULDER_OUT * FACE_PER_ARM * range - fit.offset[0]) * fit.reach.clamp(0.3, 2.0);
+    if yours < 0.05 || half_shoulders < 0.01 {
+        return 1.0;
+    }
+    (half_shoulders / yours).clamp(0.25, 4.0)
+}
+
+/// A wrist's place with what's inward of the shoulder scaled (see
+/// `inward_scale`). Outward of the shoulder it's left as it is.
+pub fn toward_middle(target: Vec3, side: Side, scale: f32) -> Vec3 {
+    let outward = target.x * side.sign();
+    if outward < 0.0 { Vec3::new(target.x * scale, target.y, target.z) } else { target }
+}
+
 /// Where a calibration pose puts the avatar's wrist (arm lengths from the
 /// shoulder; x outward): hands up beside the face with the elbows down,
 /// and reaching straight toward the camera.
-pub const BESIDE_FACE: Vec3 = Vec3::new(0.0, 0.05, 0.25);
+/// (Beside the face is about a quarter of an arm above the shoulder on a
+/// person: it was 0.05, at the shoulder, and every calibrated hand sat
+/// a quarter of an arm too low.)
+pub const BESIDE_FACE: Vec3 = Vec3::new(0.0, 0.25, 0.25);
 pub const REACHING: Vec3 = Vec3::new(0.0, 0.0, 0.9);
 
 /// A hand fit from where your wrists were (`raw_wrist`, x made outward)
@@ -103,6 +131,42 @@ pub fn fit_from(beside: Vec3, reaching: Option<Vec3>, range: [f32; 3]) -> HandFi
     }
     let offset = BESIDE_FACE - beside * Vec3::from_array(range);
     HandFit { reach: 1.0, range, offset: offset.to_array() }
+}
+
+/// How far a person's eyes are above their shoulders, in arm lengths, as
+/// hands are placed for (see `raw_wrist`).
+const EYES_ABOVE_SHOULDER: f32 = 0.38;
+
+/// How much to stretch hands' heights for an avatar whose eyes are this far
+/// above its shoulders (in its arm lengths): a big head on short arms has
+/// its face higher above its shoulders for its arms, and a hand held by
+/// your face should be by its face, not by its chin.
+pub fn height_scale(eyes_above_shoulder: f32) -> f32 {
+    if !eyes_above_shoulder.is_finite() || eyes_above_shoulder <= 0.05 {
+        return 1.0;
+    }
+    (eyes_above_shoulder / EYES_ABOVE_SHOULDER).clamp(0.75, 1.6)
+}
+
+/// A wrist's place (from the shoulder, in arm lengths) moved out of the
+/// avatar's head if it's inside: the head is taken for a ball behind the
+/// eyes, as wide as a face with eyes that far apart. `shoulder`, the eyes:
+/// where they are at rest, in the avatar's space; `reach`: the arm's
+/// length there.
+pub fn out_of_head(target: Vec3, shoulder: Vec3, reach: f32, left_eye: Vec3, right_eye: Vec3) -> Vec3 {
+    // (A face is about 2.4 times as wide as its eyes are apart.)
+    let width = (left_eye - right_eye).length() * 2.4;
+    let radius = width * 0.6;
+    // (The eyes are at the front of it: forward is +Z.)
+    let center = (left_eye + right_eye) / 2.0 - Vec3::Z * width * 0.3;
+    let wrist = shoulder + target * reach;
+    let away = wrist - center;
+    if radius <= 1e-4 || away.length() >= radius {
+        return target;
+    }
+    // Out the way it's already off-center; dead center, forward.
+    let out = center + away.try_normalize().unwrap_or(Vec3::Z) * radius;
+    (out - shoulder) / reach
 }
 
 /// The arm at rest, from the avatar's own bones (any unit; only directions
@@ -176,9 +240,23 @@ const FOREARM_TWIST_SHARE: f32 = 0.8;
 /// wrist stays where it is) and what's left for the hand. A hand tracked
 /// further round than a wrist goes (a bad guess of its depth, or the
 /// avatar's arm not lying as yours does) stops at the limit.
+#[cfg(test)]
 pub fn wrist_within_limits(forearm: Vec3, hand: Quat, side: Side) -> (Quat, Quat) {
+    let (twist, hand, _) = wrist_held_within_limits(forearm, hand, side, None, 0.0);
+    (twist, hand)
+}
+
+/// The same, going on from the twist the arm had a moment ago (`last`, as
+/// this gave it; none: a hand just seen), and also giving the twist it has
+/// now. A hand tracked past where a wrist goes is between the two limits,
+/// and the nearer one changes as it wobbles or as the arm moves under it:
+/// taken afresh each time, the forearm spun most of the way round and
+/// back. So past the limits the arm stays at the limit it's nearer now,
+/// and its twist changes by no more than `most` at a time: a hand that
+/// really is turned right over is followed, quickly, not at a jump.
+pub fn wrist_held_within_limits(forearm: Vec3, hand: Quat, side: Side, last: Option<f32>, most: f32) -> (Quat, Quat, f32) {
     let Some(d) = forearm.try_normalize() else {
-        return (Quat::IDENTITY, hand);
+        return (Quat::IDENTITY, hand, last.unwrap_or(0.0));
     };
     let hand = if hand.w < 0.0 { -hand } else { hand };
     // The twist about the forearm, then the bend: hand = twist * bend.
@@ -197,10 +275,16 @@ pub fn wrist_within_limits(forearm: Vec3, hand: Quat, side: Side) -> (Quat, Quat
     };
     let limited = if wrapped >= -TWIST_OVER_MOST {
         wrapped
-    } else if -TWIST_OVER_MOST - wrapped < wrapped + std::f32::consts::TAU - TWIST_UP_MOST {
-        -TWIST_OVER_MOST
     } else {
-        TWIST_UP_MOST
+        let nearer_over = match last {
+            Some(last) => last < (TWIST_UP_MOST - TWIST_OVER_MOST) / 2.0,
+            None => -TWIST_OVER_MOST - wrapped < wrapped + std::f32::consts::TAU - TWIST_UP_MOST,
+        };
+        if nearer_over { -TWIST_OVER_MOST } else { TWIST_UP_MOST }
+    };
+    let limited = match last {
+        Some(last) => last + (limited - last).clamp(-most, most),
+        None => limited,
     };
     let twist_angle = -side.sign() * limited;
     let (bend_axis, bend_angle) = {
@@ -210,7 +294,7 @@ pub fn wrist_within_limits(forearm: Vec3, hand: Quat, side: Side) -> (Quat, Quat
     let bend = Quat::from_axis_angle(bend_axis, bend_angle.min(WRIST_BEND_MOST));
     let for_forearm = Quat::from_axis_angle(d, twist_angle * FOREARM_TWIST_SHARE);
     let for_hand = Quat::from_axis_angle(d, twist_angle * (1.0 - FOREARM_TWIST_SHARE)) * bend;
-    (for_forearm, for_hand)
+    (for_forearm, for_hand, limited)
 }
 
 /// `from` turned toward `to`, by no more than `most` (radians): a hand
@@ -281,6 +365,21 @@ mod tests {
     /// Where the wrist ends up with these turns, in arm lengths.
     fn wrist(rest: &ArmRest, upper: Quat, lower: Quat) -> Vec3 {
         (upper * rest.upper + upper * lower * rest.lower) / (rest.upper.length() + rest.lower.length())
+    }
+
+    #[test]
+    fn a_wrist_inside_the_head_is_moved_out_of_it() {
+        // A big head on short arms: eyes 10 cm apart, arms 30 cm.
+        let (shoulder, reach) = (Vec3::new(0.08, 0.73, 0.0), 0.3);
+        let (left, right) = (Vec3::new(0.05, 0.87, 0.04), Vec3::new(-0.05, 0.87, 0.04));
+        let center = Vec3::new(0.0, 0.87, 0.04 - 0.072);
+        // In the middle of the face: out to the ball's edge.
+        let inside = (Vec3::new(0.02, 0.88, 0.0) - shoulder) / reach;
+        let moved = out_of_head(inside, shoulder, reach, left, right);
+        assert!(((shoulder + moved * reach) - center).length() > 0.143);
+        // Well away from the head: left alone.
+        let outside = Vec3::new(0.6, -0.5, 0.3);
+        assert_eq!(out_of_head(outside, shoulder, reach, left, right), outside);
     }
 
     #[test]
@@ -458,4 +557,109 @@ mod tests {
             assert_eq!(still.range, [1.0, 1.2, 0.8]);
         }
     }
+    /// A hand held still in its turn while the wrist moves doesn't make
+    /// the arm's bones jump round. (It did: a hand past what a wrist can
+    /// do went from one limit of the forearm's twist to the other.)
+    #[test]
+    fn arm_does_not_spin_as_the_wrist_moves() {
+        let most = 12.0 / 60.0;
+        let mut worst = (0.0f32, String::new());
+        for side in [Side::Left, Side::Right] {
+            let rest = rest(side);
+            // Palms as hands are usually held to a camera, and a few more.
+            let palms = [
+                ("up, palm out", Vec3::Y, Vec3::X * side.sign()),
+                ("up, palm in", Vec3::Y, Vec3::NEG_X * side.sign()),
+                ("up, edge on", Vec3::Y, Vec3::Z),
+                ("inward, palm out", Vec3::NEG_X * side.sign(), Vec3::Y),
+                ("forward, palm down", Vec3::Z, Vec3::X * side.sign()),
+                ("rest", Vec3::X * side.sign(), Vec3::NEG_Z),
+            ];
+            let rest_frame = frame(Vec3::X * side.sign(), Vec3::NEG_Z).unwrap();
+            for (name, fingers, across_hand) in palms {
+                let palm = Quat::from_mat3(&(frame(fingers, across_hand).unwrap() * rest_frame.transpose())).normalize();
+                for line in 0..=20 {
+                    // Lines across, and up and down, in front of the body.
+                    let fixed = -0.6 + line as f32 * 0.06;
+                    for across in [true, false] {
+                        let mut last: Option<([Quat; 3], f32)> = None;
+                        for step in 0..=300 {
+                            let moving = -0.8 + step as f32 * (1.6 / 300.0);
+                            let target = if across { Vec3::new(moving, fixed, 0.35) } else { Vec3::new(fixed, moving, 0.35) };
+                            let (upper, lower) = solve_arm(&rest, target, side);
+                            let against = (upper * lower).inverse() * palm;
+                            let (twist, hand, angle) = wrist_held_within_limits(rest.lower, against, side, last.map(|l| l.1), most);
+                            let now = [upper, upper * lower * twist, upper * lower * twist * hand];
+                            if let Some((last, _)) = last {
+                                for (bone, (a, b)) in last.iter().zip(&now).enumerate() {
+                                    let jump = a.angle_between(*b);
+                                    if jump > worst.0 {
+                                        worst = (jump, format!("{side:?} {name} bone {bone} at {target}"));
+                                    }
+                                }
+                            }
+                            last = Some((now, angle));
+                        }
+                    }
+                }
+            }
+        }
+        assert!(worst.0 < 0.35, "a jump of {} rad: {}", worst.0, worst.1);
+        // A hand wobbling about the middle of what a wrist can't do stays
+        // at one limit.
+        let d = Vec3::X;
+        let middle = -(TWIST_UP_MOST + (std::f32::consts::TAU - TWIST_UP_MOST - TWIST_OVER_MOST) / 2.0);
+        let mut last = None;
+        let mut seen = Vec::new();
+        for i in 0..40 {
+            let wobble = if i % 2 == 0 { 0.1 } else { -0.1 };
+            let (_, _, angle) = wrist_held_within_limits(d, Quat::from_axis_angle(d, middle + wobble), Side::Left, last, most);
+            seen.push(angle);
+            last = Some(angle);
+        }
+        assert!(seen.iter().all(|a| (a - seen[0]).abs() < 1e-4), "{seen:?}");
+    }
+
+    /// Hands held together in front of you are together on the avatar,
+    /// whatever its shoulders and whatever was fitted.
+    #[test]
+    fn hands_meet_when_yours_do() {
+        let fits = [HandFit::NONE, HandFit { reach: 1.0, range: [1.0, 1.0, 2.0], offset: [-0.24, -0.31, -0.37] }, HandFit { reach: 1.3, range: [1.4, 1.0, 1.0], offset: [0.1, 0.0, 0.0] }];
+        for fit in fits {
+            for half_shoulders in [0.2, 0.256, 0.31, 0.5] {
+                let scale = inward_scale(&fit, half_shoulders);
+                for side in [Side::Left, Side::Right] {
+                    // A hand at the middle of the picture (under the face).
+                    let hand = HandPose { offset: [0.0, 1.2], depth: 0.7, joints: [[0.0; 3]; crate::hands::JOINTS] };
+                    let at = toward_middle(wrist_target(&hand, side, &fit), side, scale);
+                    // From the shoulder, it's at the avatar's middle.
+                    assert!((at.x * side.sign() + half_shoulders).abs() < 1e-4, "{fit:?} {half_shoulders} {at}");
+                    // Out past the shoulder nothing changes.
+                    let out = HandPose { offset: [-4.0 * side.sign(), 1.2], ..hand };
+                    let was = wrist_target(&out, side, &fit);
+                    assert!(was.x * side.sign() > 0.0);
+                    assert_eq!(toward_middle(was, side, scale), was);
+                }
+            }
+        }
+        // A body like yours, nothing fitted: nothing changes.
+        assert!((inward_scale(&HandFit::NONE, SHOULDER_OUT * FACE_PER_ARM) - 1.0).abs() < 1e-5);
+    }
+
+    /// A hand calibrated beside your face is beside the avatar's face,
+    /// between its shoulder and its eyes, for a person-like avatar and a
+    /// big-headed one.
+    #[test]
+    fn a_hand_beside_your_face_is_beside_its_face() {
+        // Eyes above the shoulder, in arm lengths: a person-like avatar,
+        // and one with a big head on short arms.
+        for eyes in [0.36, 0.47, 0.6] {
+            let at = BESIDE_FACE.y * height_scale(eyes);
+            assert!(at > 0.45 * eyes && at < 0.9 * eyes, "eyes {eyes}: {at}");
+        }
+        assert!((height_scale(EYES_ABOVE_SHOULDER) - 1.0).abs() < 1e-6);
+        assert_eq!(height_scale(f32::NAN), 1.0);
+        assert_eq!(height_scale(5.0), 1.6);
+    }
+
 }

@@ -24,13 +24,23 @@ pub enum Page {
     Output,
     Look,
     Online,
+    StreamDeck,
     Avatar,
     Done,
 }
 
 impl Page {
-    pub const ALL: [Page; 8] =
-        [Page::Welcome, Page::Camera, Page::Microphone, Page::Output, Page::Look, Page::Online, Page::Avatar, Page::Done];
+    pub const ALL: [Page; 9] = [
+        Page::Welcome,
+        Page::Camera,
+        Page::Microphone,
+        Page::Output,
+        Page::Look,
+        Page::Online,
+        Page::StreamDeck,
+        Page::Avatar,
+        Page::Done,
+    ];
 
     fn title(self) -> &'static str {
         match self {
@@ -40,6 +50,7 @@ impl Page {
             Page::Output => "Where should your avatar show up?",
             Page::Look => "How should Snapera look?",
             Page::Online => "What may use the internet?",
+            Page::StreamDeck => "Do you use a Stream Deck?",
             Page::Avatar => "Choose your avatar",
             Page::Done => "You're ready",
         }
@@ -169,6 +180,7 @@ pub fn show(ctx: &Context, l: &Look, settings: &mut Settings, state: &mut PanelS
                 Page::Output => output(ui, l, settings, info, actions),
                 Page::Look => look(ui, l, settings),
                 Page::Online => online(ui, l, settings),
+                Page::StreamDeck => stream_deck(ui, l, settings, info, actions),
                 Page::Avatar => avatar(ui, l, settings, state, info, actions, &mut finish),
                 Page::Done => done(ui, l, settings),
             }
@@ -389,6 +401,14 @@ fn online(ui: &mut Ui, l: &Look, settings: &mut Settings) {
     small(ui, l, "There are no accounts, analytics or telemetry either way.");
 }
 
+fn stream_deck(ui: &mut Ui, l: &Look, settings: &mut Settings, info: &PanelInfo, actions: &mut Vec<Action>) {
+    note(ui, l, "Optional. With Elgato's Stream Deck app, Snapera can have its own buttons there: set off a trigger, load a scene, show or hide a prop, switch avatar.");
+    ui.add_space(10.0);
+    super::panel::stream_deck_rows(ui, l, settings, info, actions);
+    ui.add_space(6.0);
+    small(ui, l, "Skip this if you don't have one: it's in Triggers, \"Keys and other programs\", whenever you want it.");
+}
+
 #[allow(clippy::too_many_arguments)]
 fn avatar(ui: &mut Ui, l: &Look, settings: &mut Settings, state: &mut PanelState, info: &PanelInfo, actions: &mut Vec<Action>, finish: &mut bool) {
     note(ui, l, "An avatar is the character you appear as. Snapera comes with one so you can start right away, and you can add as many as you like.");
@@ -510,6 +530,7 @@ mod tests {
         assert_eq!(Page::Welcome.moved(-1), Page::Welcome);
         assert_eq!(Page::Done.moved(1), Page::Done);
         assert_eq!(Page::Avatar.moved(1), Page::Done);
+        assert_eq!(Page::Online.moved(1), Page::StreamDeck);
     }
 
     #[test]

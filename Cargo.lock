@@ -6338,7 +6338,7 @@ dependencies = [
 
 [[package]]
 name = "snapera-live"
-version = "1.13.1"
+version = "1.17.1"
 dependencies = [
  "ash",
  "bevy",

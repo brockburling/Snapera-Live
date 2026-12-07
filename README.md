@@ -51,7 +51,8 @@ Avatars
 - Each avatar has its own sway and shading sliders: how much its hair
   and tail swing, how dark its toon shade is and how hard its edge.
 - Any piece of an avatar can be hidden, and avatars from Unity packages
-  bring the outfit switches from their VRChat menu (hat off, jacket off).
+  bring the outfit switches from their VRChat menu (hat off, jacket off,
+  glowing eyes).
 - A face-shape editor for characters whose shapes have odd names or
   none: try each shape and say which one is the blink, the smile, the "o".
 - Plays animations (.vrma files, or a .glb that has one) on any avatar.
@@ -98,6 +99,12 @@ Triggers
   and memberships on Twitch, YouTube and Kick, can load a scene, change
   the pose, play an animation, show or hide a prop, or switch to another
   avatar and back.
+- Snapera's own Stream Deck plugin, installed from inside Snapera: a
+  button can set off a trigger, load a scene, show or hide a prop, play
+  an animation, switch avatar, or flip one of the avatar's own switches,
+  picked from Snapera's lists, and lights up while what it shows is on.
+- A script or a bookmark can do the same through a local address. Only
+  your own computer can reach it.
 - Signing in is optional and read-only. Snapera can't post or change
   anything on your channel.
 
@@ -113,6 +120,7 @@ them on. They might work, half work, or not work. If you try one, please
 - VMC in and out, for body trackers and other tracking programs
 - iPhone face tracking through the iFacialMocap app
 - Hotkeys pressed while another program has the keyboard
+- The Stream Deck plugin (no Stream Deck here to try it on)
 - Kick follows, subs and gifted subs (Kick chat commands do work)
 - Toon shading from Poiyomi materials (Arktoon, lilToon and Unity-chan
   Toon Shader have each been tried on one package)
@@ -162,9 +170,6 @@ Roughly in this order, with no dates.
 - A room behind the avatar. A picture can go there today.
 - More from trackers: where the body stands in the room, and fingers and
   body trackers from SteamVR.
-- More to control from outside. Hotkeys and a local address can set off
-  triggers today. Next is setting a single scene or prop directly, and a
-  Stream Deck plugin.
 - YouTube chat without signing in. YouTube doesn't offer apps a way to do
   that, so this waits until it does.
 

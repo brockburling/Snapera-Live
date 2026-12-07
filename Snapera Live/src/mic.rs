@@ -150,9 +150,13 @@ fn follow_settings(settings: Res<AppSettings>, mic: Res<Mic>) {
     });
 }
 
+/// How long after the app starts the microphone is first opened.
+const QUIET_START: Duration = Duration::from_secs(10);
+
 fn spawn_mic_thread(mic: Mic) {
     let spawned = thread::Builder::new().name("microphone".into()).spawn(move || {
         let host = cpal::default_host();
+        let started = std::time::Instant::now();
         loop {
             if mic.0.refresh.swap(false, Ordering::Relaxed) {
                 let names = device_names(&host);
@@ -166,6 +170,19 @@ fn spawn_mic_thread(mic: Mic) {
                     s.listening = false;
                 });
                 wait_for_change(&mic, generation, Duration::from_secs(3600));
+                continue;
+            }
+            // Not while the app is still starting. A microphone opened in
+            // the first busy seconds (the avatar loading, the graphics
+            // card's programs being made) made a mixer's virtual microphone
+            // crackle for every program until it was opened again; opened
+            // once things are quiet, it didn't.
+            if let Some(left) = QUIET_START.checked_sub(started.elapsed()) {
+                mic.update_status(|s| {
+                    s.status = "Listening starts a few seconds after Snapera does".into();
+                    s.listening = false;
+                });
+                wait_for_change(&mic, generation, left);
                 continue;
             }
             mic.0.failed.store(false, Ordering::Relaxed);
