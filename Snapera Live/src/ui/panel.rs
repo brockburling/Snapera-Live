@@ -286,6 +286,8 @@ pub struct PanelInfo<'a> {
     pub browse: crate::browse::View,
     /// While the avatar is loading.
     pub avatar_loading: bool,
+    /// Why the avatar's file couldn't be read, if it couldn't.
+    pub avatar_failed: Option<String>,
     /// While a scene is coming in: props still loading, of how many.
     pub props_loading: Option<(usize, usize)>,
     /// A calibration under way: which, what to do, how far along (0 to 1).
@@ -3118,7 +3120,10 @@ fn output_card(
                 .color(l.text_faint)
                 .small(),
             );
-            if info.avatar_loading {
+            if let Some(why) = &info.avatar_failed {
+                ui.label(RichText::new("This avatar couldn't be read: pick another in Avatar & pose").color(l.warn).small())
+                    .on_hover_text(why.as_str());
+            } else if info.avatar_loading {
                 ui.label(RichText::new("Loading avatar…").color(l.accent).small());
                 ui.ctx().request_repaint();
             } else if let Some((waiting, total)) = info.props_loading {

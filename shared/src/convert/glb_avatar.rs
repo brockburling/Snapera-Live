@@ -13,9 +13,9 @@
 
 use std::collections::HashMap;
 
-use bevy::math::{Mat4, Quat, Vec3};
+use bevy_math::{Mat4, Quat, Vec3};
 use serde_json::{Value, json};
-use snapera_shared::edits::GlbDoc;
+use crate::edits::GlbDoc;
 
 /// What was found, for the message after adding.
 #[derive(Debug, Default, PartialEq)]
@@ -185,7 +185,7 @@ fn mark_decals(json: &mut Value) {
         .map(|(material, _)| material)
         .collect();
     for material in decals {
-        json["materials"][material]["extras"][crate::avatar::DECAL_MARK] = true.into();
+        json["materials"][material]["extras"][crate::convert::import::DECAL_MARK] = true.into();
     }
 }
 
@@ -234,13 +234,13 @@ pub fn to_vrm_with(glb: &[u8], name: &str, author: &str, anyway: bool) -> Result
     }
     tidy_for_loading(&mut doc.json);
     let world = world_matrices(&doc.json);
-    crate::decals::stick(&mut doc, &world);
+    crate::convert::decals::stick(&mut doc, &world);
     let mut expressions = expressions(&doc.json);
     // No mouth or no blink among the names: found by what the shapes move.
     let mut guessed = false;
     if !expressions.contains_key("aa") || !(expressions.contains_key("blink") || expressions.contains_key("blinkLeft")) {
         let eyes = bones.get("leftEye").copied().zip(bones.get("rightEye").copied());
-        for (name, binds) in crate::face_guess::guess(&doc, &world, eyes) {
+        for (name, binds) in crate::convert::face_guess::guess(&doc, &world, eyes) {
             // A smile and the brows aren't VRM expressions here: the app
             // knows them by their shapes' names (`rig::named_shape`), so
             // the shapes found are given names it knows.
@@ -298,8 +298,8 @@ pub fn to_vrm_with(glb: &[u8], name: &str, author: &str, anyway: bool) -> Result
     // What sways: said by the file already (an MMD model's), or worked out
     // from the bones' names.
     let own: std::collections::HashSet<usize> = bones.values().copied().collect();
-    let swaying = crate::sway::by_name(&doc.json, &own);
-    crate::sway::add_springs(&mut doc.json, &swaying);
+    let swaying = crate::convert::sway::by_name(&doc.json, &own);
+    crate::convert::sway::add_springs(&mut doc.json, &swaying);
     let sways = doc.json["extensions"]["VRMC_springBone"]["springs"].as_array().map_or(0, Vec::len);
     let scaled = size_fix(&doc.json, &bones, no_legs);
     if scaled != 1.0 {
@@ -361,7 +361,7 @@ pub fn to_vrm_with(glb: &[u8], name: &str, author: &str, anyway: bool) -> Result
 }
 
 /// Each node's place in the world (its transform times its parents').
-pub(crate) fn world_matrices(json: &Value) -> Vec<Mat4> {
+pub fn world_matrices(json: &Value) -> Vec<Mat4> {
     let nodes = json["nodes"].as_array().map(Vec::as_slice).unwrap_or(&[]);
     let local = |n: &Value| -> Mat4 {
         let f = |v: &Value, d: &[f32]| -> Vec<f32> {
@@ -663,7 +663,7 @@ fn missing_bones(bones: &HashMap<&'static str, usize>) -> Vec<&'static str> {
 }
 
 /// The skeleton's bones that could be told by their names, whichever.
-pub(crate) fn found_bones(json: &Value) -> Result<HashMap<&'static str, usize>, String> {
+pub fn found_bones(json: &Value) -> Result<HashMap<&'static str, usize>, String> {
     let nodes = json["nodes"].as_array().map(Vec::as_slice).unwrap_or(&[]);
     let mut joints: Vec<usize> = json["skins"]
         .as_array()
@@ -780,7 +780,7 @@ const VRM_BONES: [&str; 55] = [
 
 /// A face shape's VRM expression, by its name. Single letters only count
 /// alone ("A" is the mouth; "...ia" isn't).
-pub(crate) fn expression_of(name: &str) -> Option<&'static str> {
+pub fn expression_of(name: &str) -> Option<&'static str> {
     let n: String = name.chars().filter(char::is_ascii_alphanumeric).collect::<String>().to_lowercase();
     let exact = |list: &[&str]| list.iter().any(|w| n == *w);
     let ends = |list: &[&str]| list.iter().any(|w| n.ends_with(w));
@@ -1200,7 +1200,7 @@ mod tests {
         assert_eq!(ext["humanoid"]["humanBones"]["hips"]["node"], 0);
         assert_eq!(ext["expressions"]["preset"]["aa"]["morphTargetBinds"][0]["index"], 0);
         assert!(back.json["extensionsUsed"].as_array().unwrap().contains(&json!("VRMC_vrm")));
-        assert_eq!(crate::avatar::classify_json(&serde_json::to_vec(&back.json).unwrap()), Some(true));
+        assert_eq!(crate::convert::import::classify_json(&serde_json::to_vec(&back.json).unwrap()), Some(true));
         // Already a VRM: refused, so it's added as it is.
         assert!(to_vrm(&vrm, "Robot", "").is_err());
     }

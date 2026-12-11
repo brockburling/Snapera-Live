@@ -4,9 +4,9 @@
 //! neck), so a turned head swallowed its own eyes. Here each point of a
 //! decal takes the bones of the skin right under it, and bends with it.
 
-use bevy::math::{Mat4, Vec3};
+use bevy_math::{Mat4, Vec3};
 use serde_json::{Value, json};
-use snapera_shared::edits::GlbDoc;
+use crate::edits::GlbDoc;
 
 /// The most points a piece may have to count as a decal.
 const SMALL: usize = 1500;
@@ -31,7 +31,7 @@ fn accessor<'a>(doc: &'a GlbDoc, index: &Value) -> Option<(&'a Value, usize, usi
 
 /// Numbers as they're written (floats, or whole numbers standing for 0 to 1
 /// when `unit`), `width` to a point.
-pub(crate) fn numbers(doc: &GlbDoc, index: &Value, width: usize, unit: bool) -> Option<Vec<f32>> {
+pub fn numbers(doc: &GlbDoc, index: &Value, width: usize, unit: bool) -> Option<Vec<f32>> {
     let (accessor, start, stride, count) = accessor(doc, index)?;
     let kind = accessor["componentType"].as_u64()?;
     let size = match kind {
@@ -87,7 +87,7 @@ fn piece(doc: &GlbDoc, mesh: usize, primitive: usize) -> Option<Piece> {
 }
 
 /// How a point with these bones is moved at rest.
-pub(crate) fn moved(by: &[Mat4], joints: [u16; 4], weights: [f32; 4]) -> Mat4 {
+pub fn moved(by: &[Mat4], joints: [u16; 4], weights: [f32; 4]) -> Mat4 {
     let mut sum = Mat4::ZERO;
     let mut total = 0.0;
     for (joint, weight) in joints.into_iter().zip(weights) {
@@ -263,7 +263,7 @@ mod tests {
     fn remakes_a_character_when_asked() {
         let (Ok(from), Ok(to)) = (std::env::var("SNAPERA_DECAL_IN"), std::env::var("SNAPERA_DECAL_OUT")) else { return };
         let bytes = std::fs::read(from).unwrap();
-        let (made, _) = crate::glb_avatar::to_vrm_with(&bytes, "test", "test", true).unwrap();
+        let (made, _) = crate::convert::glb_avatar::to_vrm_with(&bytes, "test", "test", true).unwrap();
         std::fs::write(to, made).unwrap();
     }
 }

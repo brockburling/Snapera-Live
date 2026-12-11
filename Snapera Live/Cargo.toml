@@ -1,6 +1,6 @@
 [package]
 name = "snapera-live"
-version = "1.17.1"
+version = "1.17.4"
 edition = "2024"
 build = "build.rs"
 description = "Snapera Live: your face-tracked avatar, live for streams and calls."
@@ -52,7 +52,6 @@ ring = "0.17"
 snapera-sysinfo = { path = "../sysinfo" }
 # The window's icon (the same winit Bevy uses; no extra features).
 winit = { version = "0.30", default-features = false }
-ufbx = "0.11"
 zip = { version = "9.8.1", default-features = false, features = ["deflate"] }
 
 [features]

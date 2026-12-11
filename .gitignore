@@ -26,6 +26,9 @@
 # Snapera Create has its own repository.
 /Snapera Create/
 /CREATE_SETUP.md
+/run-create.cmd
+/package-create.cmd
+/assets/icon/snapera-create*
 # Working notes for the AI coding sessions, and the keys template: kept on this PC only.
 /CLAUDE.md
 /Snapera Create/CLAUDE.md

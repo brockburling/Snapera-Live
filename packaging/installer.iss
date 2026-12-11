@@ -8,6 +8,9 @@
 ; - People's own files aren't here and aren't touched, by installing or by
 ;   uninstalling: settings are in %APPDATA%\Snapera Live, the library in
 ;   Documents\Snapera.
+; - Uninstalling checks whether Snapera Create is installed: while it is,
+;   nothing the two apps share is touched. When Snapera Live is the last
+;   one, it asks once whether to remove their shared look settings too.
 
 #ifndef AppVersion
   #define AppVersion "0.0.0"
@@ -77,4 +80,44 @@ var
 begin
   GetWindowsVersionEx(Version);
   Result := (Version.Major > 10) or ((Version.Major = 10) and (Version.Build >= 22000));
+end;
+
+// The other Snapera app, found by its uninstall entry (its AppId never
+// changes). While it's installed, nothing the two share is touched.
+const
+  OtherApp = 'Snapera Create';
+  OtherAppKey = 'Software\Microsoft\Windows\CurrentVersion\Uninstall\{8ECD56E5-3FE0-43CB-B127-0B267A6A467B}_is1';
+
+function OtherInstalled: Boolean;
+begin
+  Result := RegKeyExists(HKLM64, OtherAppKey) or RegKeyExists(HKLM32, OtherAppKey) or RegKeyExists(HKCU, OtherAppKey);
+end;
+
+// What the Snapera apps share: their look and the link between them, in
+// %APPDATA%\Snapera. Kept while the other app is installed; when this was
+// the last one, asked once whether to remove them too ("No" is the
+// default). The library (Documents\Snapera) is never removed.
+procedure UninstallShared;
+var
+  Shared: String;
+begin
+  if OtherInstalled then
+  begin
+    Log(OtherApp + ' is still installed: what the Snapera apps share is kept.');
+    exit;
+  end;
+  Shared := ExpandConstant('{userappdata}\Snapera');
+  if DirExists(Shared) and not UninstallSilent then
+    if MsgBox('Snapera Live was the last Snapera app on this PC. Also remove the settings the Snapera apps share (the look you chose)?' + #13#10 + #13#10 +
+              'Your avatars, props and scenes in Documents\Snapera are kept either way.',
+              mbConfirmation, MB_YESNO or MB_DEFBUTTON2) = IDYES then
+      DelTree(Shared, True, True, True);
+  // The Snapera folder in Program Files, once it's empty.
+  RemoveDir(ExpandConstant('{autopf}\Snapera'));
+end;
+
+procedure CurUninstallStepChanged(Step: TUninstallStep);
+begin
+  if Step = usPostUninstall then
+    UninstallShared;
 end;

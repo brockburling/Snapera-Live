@@ -27,9 +27,34 @@ impl Plugin for AvatarPlugin {
         app.add_plugins(VrmPlugins)
             .add_plugins(HierarchyPropagatePlugin::<RenderLayers>::new(PostUpdate))
             .init_resource::<CurrentAvatar>()
+            .init_resource::<AvatarFailed>()
+            .add_systems(Update, note_failure)
             .add_systems(Update, (flip_key, sync_output, place_avatar).chain())
             .add_systems(Update, (always_draw_skinned, lift_decals));
     }
+}
+
+/// Why the avatar's file couldn't be read, if it couldn't (none: it's
+/// loading, loaded, or there's no avatar). A failed avatar isn't "loading":
+/// waited for, the window stayed hidden for the full half minute at start
+/// and the panel said "Loading avatar…" for ever.
+#[derive(Resource, Default)]
+pub struct AvatarFailed(pub Option<String>);
+
+fn note_failure(avatars: Query<&VrmInstance>, asset_server: Res<AssetServer>, mut failed: ResMut<AvatarFailed>) {
+    let why = avatars.iter().find_map(|a| match asset_server.get_load_state(a.0.id()) {
+        Some(bevy::asset::LoadState::Failed(error)) => Some(short_reason(&error.to_string())),
+        _ => None,
+    });
+    if failed.0 != why {
+        failed.0 = why;
+    }
+}
+
+/// The reader's own words, without Bevy's "Failed to load asset '…' with
+/// asset loader '…':" before them.
+fn short_reason(error: &str) -> String {
+    error.rsplit_once("': ").map_or(error, |(_, why)| why).trim().to_owned()
 }
 
 /// Meshes moved by a skeleton are always drawn. Whether a mesh is in view
@@ -46,10 +71,9 @@ fn always_draw_skinned(
     }
 }
 
-/// What marks a material as a decal in a character Snapera made into a VRM
-/// (see `glb_avatar`): a see-through layer lying right on the skin, such
-/// as painted-on eyes.
-pub const DECAL_MARK: &str = "snapera_decal";
+// What marks a material as a decal (made by the converters, in the shared
+// code), and whether a file's text says VRM 1.0 or 0.x.
+pub use snapera_shared::convert::import::{DECAL_MARK, classify_json};
 
 /// Decals are drawn as if a little nearer: they lie a few millimeters off
 /// the skin, and the skin under them bends with other bones than they do,
@@ -361,22 +385,6 @@ fn glb_json_length(header: &[u8; 20]) -> Option<usize> {
     usize::try_from(len).ok()
 }
 
-pub(crate) fn classify_json(json: &[u8]) -> Option<bool> {
-    if contains(json, b"\"VRMC_vrm\"") {
-        Some(true)
-    } else if contains(json, b"\"VRM\"") {
-        Some(false)
-    } else {
-        None
-    }
-}
-
-fn contains(haystack: &[u8], needle: &[u8]) -> bool {
-    haystack
-        .windows(needle.len())
-        .any(|window| window == needle)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -415,4 +423,13 @@ mod tests {
         header[16..20].copy_from_slice(b"BIN\0");
         assert_eq!(glb_json_length(&header), None);
     }
+    #[test]
+    fn a_failure_is_told_in_the_readers_words() {
+        assert_eq!(
+            short_reason("Failed to load asset 'avatars/x.vrm' with asset loader 'bevy_vrm::loader::VrmLoader': failed to import glb: failed to parse json: invalid type: null, expected a seq"),
+            "failed to import glb: failed to parse json: invalid type: null, expected a seq"
+        );
+        assert_eq!(short_reason("plain"), "plain");
+    }
+
 }

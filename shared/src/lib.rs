@@ -7,8 +7,11 @@
 //! - [`formats`]: the file formats Snapera reads, as shown to the user;
 //! - [`link`]: the link between the apps (open an avatar in the other one);
 //! - [`edits`] and [`vrm1`]: avatar files (reading, editing and saving
-//!   them; VRM 0.x to 1.0).
+//!   them; VRM 0.x to 1.0);
+//! - [`convert`]: other kinds of character made into VRM avatars (FBX,
+//!   glTF, MMD, Unity packages, zips).
 
+pub mod convert;
 pub mod edits;
 pub mod formats;
 pub mod link;

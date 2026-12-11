@@ -14,8 +14,8 @@
 
 use std::collections::HashMap;
 
-use bevy::math::{Mat4, Vec3};
-use snapera_shared::edits::GlbDoc;
+use bevy_math::{Mat4, Vec3};
+use crate::edits::GlbDoc;
 
 /// One face shape of one mesh: the points it moves (where they are at
 /// rest, and by how much), among all the mesh's points.
@@ -63,7 +63,7 @@ pub fn guess(doc: &GlbDoc, world: &[Mat4], eyes: Option<(usize, usize)>) -> Hash
         let Some(mesh) = node["mesh"].as_u64().map(|m| m as usize) else { continue };
         let by: Option<Vec<Mat4>> = node["skin"].as_u64().map(|skin| {
             let skin = &json["skins"][skin as usize];
-            let binds = crate::decals::numbers(doc, &skin["inverseBindMatrices"], 16, false).unwrap_or_default();
+            let binds = crate::convert::decals::numbers(doc, &skin["inverseBindMatrices"], 16, false).unwrap_or_default();
             skin["joints"]
                 .as_array()
                 .into_iter()
@@ -81,16 +81,16 @@ pub fn guess(doc: &GlbDoc, world: &[Mat4], eyes: Option<(usize, usize)>) -> Hash
         for primitive in json["meshes"][mesh]["primitives"].as_array().into_iter().flatten() {
             let Some(targets) = primitive["targets"].as_array().filter(|t| !t.is_empty()) else { continue };
             let attributes = &primitive["attributes"];
-            let Some(positions) = crate::decals::numbers(doc, &attributes["POSITION"], 3, false) else { continue };
+            let Some(positions) = crate::convert::decals::numbers(doc, &attributes["POSITION"], 3, false) else { continue };
             let count = positions.len() / 3;
-            let joints = crate::decals::numbers(doc, &attributes["JOINTS_0"], 4, false).filter(|j| j.len() == count * 4);
-            let weights = crate::decals::numbers(doc, &attributes["WEIGHTS_0"], 4, true).filter(|w| w.len() == count * 4);
+            let joints = crate::convert::decals::numbers(doc, &attributes["JOINTS_0"], 4, false).filter(|j| j.len() == count * 4);
+            let weights = crate::convert::decals::numbers(doc, &attributes["WEIGHTS_0"], 4, true).filter(|w| w.len() == count * 4);
             // How each point is moved at rest.
             let placed: Vec<Mat4> = (0..count)
                 .map(|i| match (&by, &joints, &weights) {
                     (Some(by), Some(j), Some(w)) => {
                         let at = i * 4;
-                        crate::decals::moved(by, [j[at] as u16, j[at + 1] as u16, j[at + 2] as u16, j[at + 3] as u16], [w[at], w[at + 1], w[at + 2], w[at + 3]])
+                        crate::convert::decals::moved(by, [j[at] as u16, j[at + 1] as u16, j[at + 2] as u16, j[at + 3] as u16], [w[at], w[at + 1], w[at + 2], w[at + 3]])
                     }
                     _ => own,
                 })
@@ -98,7 +98,7 @@ pub fn guess(doc: &GlbDoc, world: &[Mat4], eyes: Option<(usize, usize)>) -> Hash
             let first = points.len() as u32;
             points.extend((0..count).map(|i| placed[i].transform_point3(Vec3::new(positions[i * 3], positions[i * 3 + 1], positions[i * 3 + 2]))));
             for (morph, target) in targets.iter().enumerate() {
-                let Some(moved) = crate::decals::numbers(doc, &target["POSITION"], 3, false).filter(|m| m.len() == count * 3) else { continue };
+                let Some(moved) = crate::convert::decals::numbers(doc, &target["POSITION"], 3, false).filter(|m| m.len() == count * 3) else { continue };
                 let moves: Vec<(u32, Vec3)> = (0..count)
                     .filter_map(|i| {
                         let by = placed[i].transform_vector3(Vec3::new(moved[i * 3], moved[i * 3 + 1], moved[i * 3 + 2]));

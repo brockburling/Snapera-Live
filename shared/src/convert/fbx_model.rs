@@ -23,18 +23,18 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
-use snapera_shared::edits::GlbDoc;
+use crate::edits::GlbDoc;
 
 /// The data chunk being built, and the views and accessors into it.
 #[derive(Default)]
-pub(crate) struct Pack {
-    pub(crate) bin: Vec<u8>,
-    pub(crate) views: Vec<Value>,
-    pub(crate) accessors: Vec<Value>,
+pub struct Pack {
+    pub bin: Vec<u8>,
+    pub views: Vec<Value>,
+    pub accessors: Vec<Value>,
 }
 
 impl Pack {
-    pub(crate) fn view(&mut self, bytes: &[u8], target: Option<u32>) -> usize {
+    pub fn view(&mut self, bytes: &[u8], target: Option<u32>) -> usize {
         while !self.bin.len().is_multiple_of(4) {
             self.bin.push(0);
         }
@@ -49,7 +49,7 @@ impl Pack {
 
     /// Floats, `width` to an item ("VEC3": 3). `bounds`: with the least and
     /// most of each part (positions need them).
-    pub(crate) fn floats(&mut self, values: &[f32], width: usize, kind: &str, bounds: bool) -> usize {
+    pub fn floats(&mut self, values: &[f32], width: usize, kind: &str, bounds: bool) -> usize {
         let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
         let view = self.view(&bytes, (width <= 4).then_some(34962));
         let mut accessor = json!({ "bufferView": view, "componentType": 5126, "count": values.len() / width, "type": kind });
@@ -69,14 +69,14 @@ impl Pack {
         self.accessors.len() - 1
     }
 
-    pub(crate) fn indices(&mut self, values: &[u32]) -> usize {
+    pub fn indices(&mut self, values: &[u32]) -> usize {
         let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
         let view = self.view(&bytes, Some(34963));
         self.accessors.push(json!({ "bufferView": view, "componentType": 5125, "count": values.len(), "type": "SCALAR" }));
         self.accessors.len() - 1
     }
 
-    pub(crate) fn joints(&mut self, values: &[u16]) -> usize {
+    pub fn joints(&mut self, values: &[u16]) -> usize {
         let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
         let view = self.view(&bytes, Some(34962));
         self.accessors.push(json!({ "bufferView": view, "componentType": 5123, "count": values.len() / 4, "type": "VEC4" }));
@@ -93,7 +93,7 @@ fn matrix(m: &ufbx::Matrix) -> [f32; 16] {
 }
 
 /// The four strongest bones of a vertex, their weights adding up to 1.
-pub(crate) fn strongest_four(mut weights: Vec<(u16, f32)>) -> ([u16; 4], [f32; 4]) {
+pub fn strongest_four(mut weights: Vec<(u16, f32)>) -> ([u16; 4], [f32; 4]) {
     weights.retain(|(_, w)| w.is_finite() && *w > 0.0);
     weights.sort_by(|a, b| b.1.total_cmp(&a.1));
     weights.truncate(4);
@@ -146,7 +146,7 @@ const OTHER_WORDS: [&str; 9] = ["normal", "roughness", "metalness", "metallic", 
 /// ("Suit_Diffuse.png" is "Suit_Albedo.png" once Sketchfab has had it).
 /// With `of_other`, the name is another picture of the same material
 /// ("Skin_Normal.png"), and its color picture is what's wanted.
-pub(crate) fn color_names(asked: &str, of_other: bool) -> Vec<String> {
+pub fn color_names(asked: &str, of_other: bool) -> Vec<String> {
     let asked = asked.replace('\\', "/").to_lowercase();
     let file = asked.rsplit('/').next().unwrap_or(&asked);
     // (Blender numbers copies: "Suit_Normal.png.001".)
@@ -185,7 +185,7 @@ fn of_another_kind(name: &str) -> bool {
 /// much of it is half see-through (soft edges), "MASK" when it only has
 /// holes, nothing when it has none to speak of (or all of it is: some
 /// keep other things in that channel).
-pub(crate) fn alpha_mode(data: &[u8]) -> Option<&'static str> {
+pub fn alpha_mode(data: &[u8]) -> Option<&'static str> {
     let picture = image::load_from_memory(data).ok()?;
     if !picture.color().has_alpha() {
         return None;
@@ -446,9 +446,9 @@ pub fn fbx_to_glb(path: &Path) -> Result<Vec<u8>, String> {
                 // little bigger, facing inward) comes out below zero.
                 let at = |i: u32| {
                     let i = i as usize * 3;
-                    bevy::math::Vec3::new(positions[i], positions[i + 1], positions[i + 2])
+                    bevy_math::Vec3::new(positions[i], positions[i + 1], positions[i + 2])
                 };
-                let (mut low, mut high) = (bevy::math::Vec3::MAX, bevy::math::Vec3::MIN);
+                let (mut low, mut high) = (bevy_math::Vec3::MAX, bevy_math::Vec3::MIN);
                 for i in 0..points.len() as u32 {
                     low = low.min(at(i));
                     high = high.max(at(i));
@@ -610,12 +610,12 @@ mod tests {
     #[ignore]
     fn real_zip() {
         let zip = std::path::PathBuf::from(std::env::var("SNAPERA_ZIP_SAMPLE").expect("SNAPERA_ZIP_SAMPLE"));
-        let (folder, model) = crate::library::unpack(&zip).unwrap();
+        let (folder, model) = crate::convert::import::unpack(&zip).unwrap();
         println!("model: {}", model.strip_prefix(&folder).unwrap().display());
         let glb = fbx_to_glb(&model).unwrap();
         let doc = GlbDoc::parse(&glb).unwrap();
         println!("images: {}", doc.json["images"].as_array().map_or(0, Vec::len));
-        let (vrm, made) = crate::glb_avatar::to_vrm(&glb, "Test", "").unwrap();
+        let (vrm, made) = crate::convert::glb_avatar::to_vrm(&glb, "Test", "").unwrap();
         println!("as an avatar: {made:?}");
         std::fs::write(zip.with_extension("vrm"), vrm).unwrap();
         let _ = std::fs::remove_dir_all(folder);
@@ -648,7 +648,7 @@ mod tests {
                         glb.len() / 1_000_000
                     );
                     std::fs::write(path.with_extension("glb"), &glb).unwrap();
-                    match crate::glb_avatar::to_vrm(&glb, "Test", "") {
+                    match crate::convert::glb_avatar::to_vrm(&glb, "Test", "") {
                         Ok((vrm, made)) => {
                             println!("  as an avatar: {made:?}");
                             std::fs::write(path.with_extension("vrm"), vrm).unwrap();
@@ -670,7 +670,7 @@ mod asked_tests {
     fn makes_an_fbx_when_asked() {
         let (Ok(from), Ok(to)) = (std::env::var("SNAPERA_FBX_IN"), std::env::var("SNAPERA_FBX_OUT")) else { return };
         let glb = super::fbx_to_glb(std::path::Path::new(&from)).unwrap();
-        let (made, _) = crate::glb_avatar::to_vrm_with(&glb, "test", "test", true).unwrap();
+        let (made, _) = crate::convert::glb_avatar::to_vrm_with(&glb, "test", "test", true).unwrap();
         std::fs::write(to, made).unwrap();
     }
 }

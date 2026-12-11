@@ -631,10 +631,9 @@ pub fn preview_card(ui: &mut Ui, l: &Look, state: &mut BrowseUi, info: &PanelInf
 /// open it. What's downloaded there is added with "Add avatar" or "Add
 /// prop", zip and all. (Only places whose things aren't already found
 /// here: Quaternius, Kenney and KayKit come through Poly Pizza.)
-const PLACES: [(&str, &str, &str); 4] = [
+const PLACES: [(&str, &str, &str); 3] = [
     ("BOOTH", BOOTH_VRM, "The biggest shop for VRChat and VTuber avatars, many free. Its zips hold a VRM or a Unity package: add the zip as it is."),
     ("Niconi Solid", "https://3d.nicovideo.jp/", "MMD models (.pmx), free with a Niconico account. Read each model's rules: many forbid changing it or using it to earn."),
-    ("BowlRoll", "https://bowlroll.net/", "More MMD models and stages (.pmx)."),
     ("Mixamo", "https://www.mixamo.com/", "Adobe's free rigged characters and animations (.fbx), with an Adobe account."),
 ];
 
@@ -648,7 +647,7 @@ fn more_places(ui: &mut Ui, l: &Look, state: &mut BrowseUi) {
         |ui| toggle = button(ui, l, if open { "Hide" } else { "Show" }).clicked(),
         |ui| {
             if !open {
-                ui.label(RichText::new("BOOTH, Niconi Solid, Mixamo and others that can't be searched from here.").color(l.text_faint).small());
+                ui.label(RichText::new("BOOTH, Niconi Solid and Mixamo, which can't be searched from here.").color(l.text_faint).small());
                 return;
             }
             ui.add(

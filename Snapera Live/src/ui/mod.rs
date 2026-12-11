@@ -149,6 +149,7 @@ struct Sources<'w> {
     tracking: Res<'w, Tracking>,
     stats: Res<'w, OutputStats>,
     bones: Res<'w, AvatarBones>,
+    avatar_failed: Res<'w, crate::avatar::AvatarFailed>,
     preview: Res<'w, Preview>,
     output: Res<'w, OutputImage>,
     dialogs: Res<'w, Dialogs>,
@@ -470,6 +471,7 @@ fn draw_panel(
         tracking,
         stats,
         bones,
+        avatar_failed,
         preview,
         output,
         dialogs,
@@ -611,8 +613,10 @@ fn draw_panel(
             panel::Section::Settings => browse.accounts_view(),
             _ => Default::default(),
         },
+        avatar_failed: avatar_failed.0.clone(),
         avatar_loading: !settings.avatar.file.is_empty()
             && bones.by_name.is_empty()
+            && avatar_failed.0.is_none()
             && crate::avatar::asset_file_path(&settings.avatar.file).exists(),
         props_loading: scene_loading.holding().then_some((scene_loading.waiting, scene_loading.total)),
         calibrating: calibration.now(),

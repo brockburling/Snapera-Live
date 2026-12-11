@@ -105,14 +105,18 @@ fn follow_loading(
     settings: Res<crate::persist::AppSettings>,
     bones: Res<crate::rig::AvatarBones>,
     scene: Res<crate::props::SceneLoading>,
+    failed: Res<crate::avatar::AvatarFailed>,
     mut windows: Query<&mut Window, With<PrimaryWindow>>,
     mut done: Local<bool>,
 ) {
     if *done {
         return;
     }
+    // An avatar file that couldn't be read is done loading too: waited for,
+    // the window stayed hidden the full half minute.
     let avatar_loading = !settings.0.avatar.file.is_empty()
         && bones.by_name.is_empty()
+        && failed.0.is_none()
         && crate::avatar::asset_file_path(&settings.0.avatar.file).exists();
     let props = scene.holding().then_some((scene.waiting, scene.total));
     let stage_now = loading_stage(avatar_loading, props, frames.0);
@@ -123,6 +127,8 @@ fn follow_loading(
             *done = true;
             if late {
                 warn!("Showing the window after {} s, though it's still loading", SHOW_ANYWAY_AFTER.as_secs());
+            } else {
+                info!("Loaded: showing the window after {:.1} s", time.elapsed_secs());
             }
             for mut window in &mut windows {
                 window.visible = true;

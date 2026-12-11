@@ -192,7 +192,7 @@ fn read(data: &[u8]) -> Result<Model, String> {
             }
             other => return Err(format!("a point hangs on its bones in a way Snapera doesn't know ({other})")),
         }
-        let (joints, weights) = crate::fbx_model::strongest_four(of);
+        let (joints, weights) = crate::convert::fbx_model::strongest_four(of);
         m.joints.push(joints);
         m.weights.push(weights);
         r.skip(4)?;
@@ -447,7 +447,7 @@ fn pictures(folder: &Path) -> (HashMap<String, PathBuf>, HashMap<String, PathBuf
 }
 
 /// A picture as PNG (MMD's are often .bmp or .tga, which glTF can't hold).
-pub(crate) fn as_png(path: &Path) -> Option<Vec<u8>> {
+pub fn as_png(path: &Path) -> Option<Vec<u8>> {
     let data = std::fs::read(path).ok()?;
     if data.starts_with(b"\x89PNG") || data.starts_with(&[0xFF, 0xD8, 0xFF]) {
         return Some(data);
@@ -535,7 +535,7 @@ fn to_glb(data: &[u8], picture: &dyn Fn(&str) -> Option<Vec<u8>>) -> Result<Vec<
         }
     }
 
-    let mut pack = crate::fbx_model::Pack::default();
+    let mut pack = crate::convert::fbx_model::Pack::default();
     // Nodes: one per bone (the same numbers), then the armature and the
     // mesh.
     let mut nodes: Vec<Value> = Vec::new();
@@ -577,7 +577,7 @@ fn to_glb(data: &[u8], picture: &dyn Fn(&str) -> Option<Vec<u8>>) -> Result<Vec<
         let texture = *made.entry(material.texture).or_insert_with(|| {
             let name = m.textures.get(usize::try_from(material.texture).ok()?)?;
             let data = picture(name)?;
-            let mode = crate::fbx_model::alpha_mode(&data);
+            let mode = crate::convert::fbx_model::alpha_mode(&data);
             let mime = if data.starts_with(b"\x89PNG") { "image/png" } else { "image/jpeg" };
             let view = pack.view(&data, None);
             images.push(json!({ "bufferView": view, "mimeType": mime }));
@@ -697,8 +697,8 @@ fn to_glb(data: &[u8], picture: &dyn Fn(&str) -> Option<Vec<u8>>) -> Result<Vec<
     // What MMD's physics moved sways on springs (not the avatar's own
     // bones, should a model have bodies on those).
     let swaying: HashSet<usize> = m.swaying.iter().copied().filter(|b| english_bone(&m.bones[*b].name).is_none()).collect();
-    crate::sway::add_springs(&mut doc, &swaying);
-    Ok(snapera_shared::edits::GlbDoc { json: doc, bin: pack.bin }.to_bytes())
+    crate::convert::sway::add_springs(&mut doc, &swaying);
+    Ok(crate::edits::GlbDoc { json: doc, bin: pack.bin }.to_bytes())
 }
 
 #[cfg(test)]
@@ -814,7 +814,7 @@ mod tests {
     #[test]
     fn makes_an_mmd_model_into_an_avatar() {
         let glb = to_glb(&model(), &|_| None).unwrap();
-        let doc = snapera_shared::edits::GlbDoc::parse(&glb).unwrap();
+        let doc = crate::edits::GlbDoc::parse(&glb).unwrap();
         let names: Vec<&str> = doc.json["nodes"].as_array().unwrap().iter().filter_map(|n| n["name"].as_str()).collect();
         assert!(names.contains(&"Hips") && names.contains(&"LeftUpperArm") && names.contains(&"RightFoot"));
         // The upper body hangs from the hips now.
@@ -830,7 +830,7 @@ mod tests {
         assert_eq!(springs.len(), 1);
         assert_eq!(springs[0]["joints"].as_array().unwrap().len(), 3);
         // And it's a character Snapera can make into an avatar.
-        let (_, made) = crate::glb_avatar::to_vrm_with(&glb, "test", "", true).unwrap();
+        let (_, made) = crate::convert::glb_avatar::to_vrm_with(&glb, "test", "", true).unwrap();
         assert!(made.expressions.iter().any(|e| e == "blink"), "{made:?}");
         assert!(made.missing.is_empty(), "{made:?}");
     }
@@ -850,7 +850,7 @@ mod tests {
     fn makes_a_pmx_when_asked() {
         let (Ok(from), Ok(to)) = (std::env::var("SNAPERA_PMX_IN"), std::env::var("SNAPERA_PMX_OUT")) else { return };
         let glb = pmx_to_glb(Path::new(&from)).unwrap();
-        let (made, what) = crate::glb_avatar::to_vrm_with(&glb, "test", "test", true).unwrap();
+        let (made, what) = crate::convert::glb_avatar::to_vrm_with(&glb, "test", "test", true).unwrap();
         println!("{what:?}");
         std::fs::write(to, made).unwrap();
     }

@@ -11,7 +11,7 @@
 
 use std::collections::HashMap;
 
-use bevy::math::{Quat, Vec3};
+use bevy_math::{Quat, Vec3};
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 
@@ -412,7 +412,7 @@ fn prefab_materials(prefab: &str) -> HashMap<String, Vec<String>> {
 /// differently inside. Dynamic Bone's numbers go the way VRM converters
 /// take them the other way (its elasticity is a twentieth of VRM's
 /// stiffness); its damping is VRM's drag.
-fn prefab_sways(prefab: &str) -> Vec<(Vec<String>, crate::sway::Feel, Vec<String>)> {
+fn prefab_sways(prefab: &str) -> Vec<(Vec<String>, crate::convert::sway::Feel, Vec<String>)> {
     let names = prefab_names(prefab);
     // What's under what: a prefab often sorts a model's bones into groups
     // of its own, so it's the prefab's tree that says.
@@ -445,7 +445,7 @@ fn prefab_sways(prefab: &str) -> Vec<(Vec<String>, crate::sway::Feel, Vec<String
         };
         let (root, left_alone, feel, hits) = if let (Some(root), Some(damping), Some(elasticity)) = (field(body, "m_Root"), amount(body, "m_Damping"), amount(body, "m_Elasticity")) {
             let gravity = field(body, "m_Gravity").and_then(|g| g.split("y:").nth(1)).and_then(|y| y.trim_matches(|c: char| c == '}' || c == ',' || c.is_whitespace()).split(',').next()?.trim().parse::<f32>().ok()).unwrap_or(0.0);
-            let feel = crate::sway::Feel {
+            let feel = crate::convert::sway::Feel {
                 stiffness: (elasticity / 0.05 + amount(body, "m_Stiffness").unwrap_or(0.0) * 2.0).clamp(0.1, 4.0),
                 gravity: (-gravity / 0.05).clamp(-2.0, 2.0),
                 drag: damping.clamp(0.05, 0.9),
@@ -453,7 +453,7 @@ fn prefab_sways(prefab: &str) -> Vec<(Vec<String>, crate::sway::Feel, Vec<String
             };
             (root, listed("m_Exclusions:"), feel, listed("m_Colliders:"))
         } else if let (Some(root), Some(pull), Some(spring)) = (field(body, "rootTransform"), amount(body, "pull"), amount(body, "spring")) {
-            let feel = crate::sway::Feel {
+            let feel = crate::convert::sway::Feel {
                 stiffness: (pull * 5.0 + amount(body, "stiffness").unwrap_or(0.0) * 2.0).clamp(0.1, 4.0),
                 // (A PhysBone at full spring bounces on and on; VRM's
                 // springs with no drag whip about, so some always stays.)
@@ -946,7 +946,7 @@ impl Package {
     /// that is changes to the model itself can then be read too.
     fn around_model(model: &Path, glb: &[u8]) -> Option<Self> {
         let mut package = Self::around(model)?;
-        if let Ok(doc) = snapera_shared::edits::GlbDoc::parse(glb) {
+        if let Ok(doc) = crate::edits::GlbDoc::parse(glb) {
             let meta = std::fs::read_to_string(PathBuf::from(format!("{}.meta", model.display()))).unwrap_or_default();
             package.model_text = Some(model_as_prefab(&doc.json, &meta));
         }
@@ -1011,7 +1011,7 @@ impl Package {
         let mut said = SAID.lock().unwrap_or_else(|p| p.into_inner());
         if said.as_deref() != Some(path.as_path()) {
             let variant = std::fs::read_to_string(&path).is_ok_and(|t| t.contains("m_SourcePrefab:"));
-            bevy::log::info!(
+            tracing::info!(
                 "Unity package: read the prefab {}{}: {} sets of sway settings, {} collision shapes, {} prefabs in the package",
                 path.strip_prefix(&self.root).unwrap_or(&path).display(),
                 if variant { " (a variant: read with its changes made to the prefab it's of)" } else { "" },
@@ -1027,7 +1027,7 @@ impl Package {
 
 /// The words in a file's name or folder that mark a cut-down version of a
 /// character (for phones, or shown while the real one loads).
-pub(crate) const LESSER: [&str; 5] = ["quest", "android", "fallback", "mobile", "lod"];
+pub const LESSER: [&str; 5] = ["quest", "android", "fallback", "mobile", "lod"];
 
 /// Gives a model taken from a Unity package the sway it was set up with
 /// there (Dynamic Bone, or VRChat's PhysBones), as VRM's springs: which
@@ -1039,7 +1039,7 @@ pub fn sway_bones(glb: &mut Vec<u8>, model: &Path) -> usize {
     if sways.is_empty() {
         return 0;
     }
-    let Ok(mut doc) = snapera_shared::edits::GlbDoc::parse(glb) else { return 0 };
+    let Ok(mut doc) = crate::edits::GlbDoc::parse(glb) else { return 0 };
     let nodes = doc.json["nodes"].as_array().cloned().unwrap_or_default();
     // (A mesh is often named as the bone its hair hangs from: the bone is
     // the one meant.)
@@ -1072,7 +1072,7 @@ pub fn sway_bones(glb: &mut Vec<u8>, model: &Path) -> usize {
             doc.json["nodes"][bone]["rotation"] = serde_json::json!(turn.map(|v| v / length));
         }
     }
-    let made = crate::sway::add_springs_with(&mut doc.json, &swaying, &feels);
+    let made = crate::convert::sway::add_springs_with(&mut doc.json, &swaying, &feels);
     if made > 0 {
         // The shapes, each on the nearest bone above it that the model has
         // (a prefab often hangs them on objects of its own), as VRM's
@@ -1317,7 +1317,7 @@ fn menu_switches(menu: &str, text_of: &dyn Fn(&str) -> Option<String>, under: &[
 pub fn extras(glb: &mut Vec<u8>, model: &Path) -> (usize, usize) {
     let Some(package) = Package::around_model(model, glb) else { return (0, 0) };
     let Some((at, prefab)) = package.prefab_at() else { return (0, 0) };
-    let Ok(mut doc) = snapera_shared::edits::GlbDoc::parse(glb) else { return (0, 0) };
+    let Ok(mut doc) = crate::edits::GlbDoc::parse(glb) else { return (0, 0) };
     let places = prefab_places(&prefab);
     let names = prefab_names(&prefab);
     let mesh_nodes: HashMap<String, usize> = doc.json["nodes"].as_array().into_iter().flatten().filter_map(|n| Some((n["name"].as_str()?.to_owned(), n["mesh"].as_u64()? as usize))).collect();
@@ -1513,7 +1513,7 @@ pub fn extras(glb: &mut Vec<u8>, model: &Path) -> (usize, usize) {
     // the settings changed).
     let mut made: Vec<(PathBuf, Vec<(String, f32)>, usize)> = Vec::new();
     let mut pictures = HashMap::new();
-    let mut material_for = |doc: &mut snapera_shared::edits::GlbDoc, wanted: &Wanted| -> Option<(String, usize, usize)> {
+    let mut material_for = |doc: &mut crate::edits::GlbDoc, wanted: &Wanted| -> Option<(String, usize, usize)> {
         let (mesh, slot, file, changes) = wanted;
         if let Some((.., index)) = made.iter().find(|(f, c, _)| f == file && c == changes) {
             return Some((mesh.clone(), *slot, *index));
@@ -1591,7 +1591,7 @@ pub fn face_shapes(glb: &mut Vec<u8>, model: &Path) -> usize {
     if wanted.is_empty() {
         return 0;
     }
-    let Ok(mut doc) = snapera_shared::edits::GlbDoc::parse(glb) else { return 0 };
+    let Ok(mut doc) = crate::edits::GlbDoc::parse(glb) else { return 0 };
     let mut renamed = 0;
     for (mesh, shape, known) in wanted {
         let Some(index) = doc.json["nodes"].as_array().into_iter().flatten().find(|n| n["name"].as_str() == Some(mesh.as_str()) && n["mesh"].is_u64()).and_then(|n| n["mesh"].as_u64()) else { continue };
@@ -1603,7 +1603,7 @@ pub fn face_shapes(glb: &mut Vec<u8>, model: &Path) -> usize {
         };
         let Some(at) = at else { continue };
         let now = names[at].as_str().unwrap_or("");
-        if crate::glb_avatar::expression_of(now) != crate::glb_avatar::expression_of(known) {
+        if crate::convert::glb_avatar::expression_of(now) != crate::convert::glb_avatar::expression_of(known) {
             names[at] = known.into();
             renamed += 1;
         }
@@ -1619,7 +1619,7 @@ pub fn face_shapes(glb: &mut Vec<u8>, model: &Path) -> usize {
 /// `pictures`: the pictures taken so far (by their files: the texture
 /// each became, and how it's see-through). Returns whether anything was
 /// set.
-fn dress(doc: &mut snapera_shared::edits::GlbDoc, index: usize, data: &[u8], by_id: &HashMap<String, PathBuf>, pictures: &mut HashMap<PathBuf, (usize, Option<&'static str>)>) -> bool {
+fn dress(doc: &mut crate::edits::GlbDoc, index: usize, data: &[u8], by_id: &HashMap<String, PathBuf>, pictures: &mut HashMap<PathBuf, (usize, Option<&'static str>)>) -> bool {
     let props = Props(data);
     let mut changed = false;
     // Its color picture, where the file names one.
@@ -1639,7 +1639,7 @@ fn dress(doc: &mut snapera_shared::edits::GlbDoc, index: usize, data: &[u8], by_
             material["alphaMode"] = mode.into();
         }
         changed = true;
-    } else if let Some((path, picture)) = picture_at.and_then(|path| Some((path, crate::pmx_model::as_png(path)?))) {
+    } else if let Some((path, picture)) = picture_at.and_then(|path| Some((path, crate::convert::pmx_model::as_png(path)?))) {
         while !doc.bin.len().is_multiple_of(4) {
             doc.bin.push(0);
         }
@@ -1663,7 +1663,7 @@ fn dress(doc: &mut snapera_shared::edits::GlbDoc, index: usize, data: &[u8], by_
         let material = &mut json["materials"][index];
         material["pbrMetallicRoughness"]["baseColorTexture"] = serde_json::json!({ "index": texture });
         material["pbrMetallicRoughness"]["baseColorFactor"] = serde_json::json!([1.0, 1.0, 1.0, 1.0]);
-        let blend = crate::fbx_model::alpha_mode(&picture);
+        let blend = crate::convert::fbx_model::alpha_mode(&picture);
         if let Some(mode) = blend.filter(|_| material["alphaMode"].is_null()) {
             material["alphaMode"] = mode.into();
         }
@@ -1711,7 +1711,7 @@ pub fn toon_materials(glb: &mut Vec<u8>, model: &Path) -> usize {
         return 0;
     }
     let (by_id, mats) = (&package.by_id, &package.mats);
-    let Ok(mut doc) = snapera_shared::edits::GlbDoc::parse(glb) else { return 0 };
+    let Ok(mut doc) = crate::edits::GlbDoc::parse(glb) else { return 0 };
     let count = doc.json["materials"].as_array().map_or(0, Vec::len);
     let mut files: Vec<Option<PathBuf>> = vec![None; count];
     if let Some(prefab) = package.prefab() {
@@ -1920,14 +1920,14 @@ mod tests {
     #[test]
     fn makes_a_package_when_asked() {
         let (Ok(from), Ok(to)) = (std::env::var("SNAPERA_UNITY_IN"), std::env::var("SNAPERA_UNITY_OUT")) else { return };
-        let (folder, model) = crate::library::unpack(Path::new(&from)).unwrap();
+        let (folder, model) = crate::convert::import::unpack(Path::new(&from)).unwrap();
         println!("model: {}", model.display());
-        let mut glb = crate::fbx_model::fbx_to_glb(&model).unwrap();
+        let mut glb = crate::convert::fbx_model::fbx_to_glb(&model).unwrap();
         println!("toon materials: {}", toon_materials(&mut glb, &model));
         println!("parts off and switches from the package: {:?}", extras(&mut glb, &model));
         println!("face shapes named from the package: {}", face_shapes(&mut glb, &model));
         println!("springs from the package: {}", sway_bones(&mut glb, &model));
-        let (made, what) = crate::glb_avatar::to_vrm_with(&glb, "test", "test", true).unwrap();
+        let (made, what) = crate::convert::glb_avatar::to_vrm_with(&glb, "test", "test", true).unwrap();
         println!("{what:?}");
         std::fs::write(to, made).unwrap();
         let _ = std::fs::remove_dir_all(folder);

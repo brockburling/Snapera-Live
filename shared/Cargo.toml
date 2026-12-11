@@ -9,3 +9,11 @@ dirs = "6.0.0"
 egui = "=0.33.3"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = { version = "1.0.154", features = ["float_roundtrip"] }
+# For converting characters (`convert`): the same versions Snapera Live
+# used for them, and Bevy's own math and logging.
+bevy_math = "0.18.1"
+tracing = "0.1"
+ufbx = "0.11"
+zip = { version = "9.8.1", default-features = false, features = ["deflate"] }
+flate2 = "1"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp", "tga"] }

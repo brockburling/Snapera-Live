@@ -18,13 +18,11 @@
 
 #[macro_use]
 mod logfile;
+// Making other kinds of character into VRM avatars: shared with Snapera
+// Create (built into each app), in `shared/src/convert`.
+use snapera_shared::convert::{fbx_model, glb_avatar, unity_package};
 mod avatar;
 mod calibrate;
-mod decals;
-mod face_guess;
-mod pmx_model;
-mod sway;
-mod unity_package;
 mod idle;
 mod locked;
 mod browse;
@@ -52,8 +50,6 @@ mod remote;
 mod steamvr;
 mod kick;
 mod shortcuts;
-mod fbx_model;
-mod glb_avatar;
 mod library;
 mod collide;
 mod updates;

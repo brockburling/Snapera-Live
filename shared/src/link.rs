@@ -1,7 +1,8 @@
 //! The link between Snapera Live and Snapera Create.
 //!
-//! Each app leaves the other a request in the shared assets folder
-//! (`link/to-live.json`, `link/to-create.json`): Create asks Live to show an
+//! Each app leaves the other a request in the settings folder both share
+//! (`%APPDATA%\Snapera\link\to-live.json`, `to-create.json`; not beside
+//! the programs, where an installed copy can't write): Create asks Live to show an
 //! avatar it just saved; Live asks Create to open one for editing (or to
 //! start a new one: no avatar). The other app takes it within a second while
 //! running, or when it starts (Live starts Create for it, from the same
@@ -14,7 +15,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
-use crate::paths::{App, assets_dir, base_dir};
+use crate::paths::{App, base_dir, shared_settings_dir};
 
 /// How long a request waits for the other app.
 const FRESH: Duration = Duration::from_secs(5 * 60);
@@ -28,8 +29,13 @@ pub struct Request {
     pub sent: u64,
 }
 
+/// Where the requests and the "running" marks are.
+fn link_dir() -> PathBuf {
+    shared_settings_dir().join("link")
+}
+
 fn inbox(app: App) -> PathBuf {
-    assets_dir().join("link").join(format!("to-{}.json", app.slug()))
+    link_dir().join(format!("to-{}.json", app.slug()))
 }
 
 fn now_ms() -> u64 {
@@ -60,7 +66,7 @@ pub fn take(app: App) -> Option<Request> {
 }
 
 fn alive_file(app: App) -> PathBuf {
-    assets_dir().join("link").join(format!("{}.alive", app.slug()))
+    link_dir().join(format!("{}.alive", app.slug()))
 }
 
 /// Says this app is running (call it every second or so).
@@ -85,24 +91,41 @@ pub fn waiting(app: App) -> bool {
     inbox(app).exists()
 }
 
-/// The other app's program, beside this one.
-pub fn program(app: App) -> Option<PathBuf> {
+/// The other app's program: beside this one (a build), or in its own
+/// folder next to this one's (installed: `Snapera\Snapera Live` and
+/// `Snapera\Snapera Create`; or the two portable folders side by side).
+/// And whether it's beside this one.
+fn find_program(app: App) -> Option<(PathBuf, bool)> {
     let exe = std::env::current_exe().ok()?;
-    Some(exe.with_file_name(app.program())).filter(|p| p.is_file())
+    let here = exe.parent()?;
+    if here.join(app.program()).is_file() {
+        return Some((here.join(app.program()), true));
+    }
+    let installed = format!("{}{}", app.name(), if cfg!(windows) { ".exe" } else { "" });
+    here.parent().map(|up| up.join(app.name()).join(&installed)).filter(|p| p.is_file()).map(|p| (p, false))
+}
+
+/// The other app's program, if it's there (see `find_program`).
+pub fn program(app: App) -> Option<PathBuf> {
+    find_program(app).map(|(program, _)| program)
 }
 
 /// Starts the other app (it takes its request when it starts).
 pub fn start(app: App) -> Result<(), String> {
-    let Some(program) = program(app) else {
+    let Some((program, beside)) = find_program(app) else {
         return Err(if std::env::var_os("CARGO_MANIFEST_DIR").is_some() {
             format!("{} isn't built yet: cargo build -p snapera-{}", app.name(), app.slug())
         } else {
             format!("{} isn't installed", app.name())
         });
     };
-    std::process::Command::new(&program)
-        // The same assets folder, wherever it was started from.
-        .env("BEVY_ASSET_ROOT", base_dir())
+    let mut command = std::process::Command::new(&program);
+    // A build beside this one: the same assets folder, wherever it was
+    // started from. (Installed, each app has its own.)
+    if beside {
+        command.env("BEVY_ASSET_ROOT", base_dir());
+    }
+    command
         .spawn()
         .map(|_| ())
         .map_err(|e| format!("couldn't start {}: {e}", app.name()))
@@ -115,9 +138,9 @@ mod tests {
     #[test]
     fn requests_are_taken_once() {
         let dir = std::env::temp_dir().join(format!("snapera-link-{}", std::process::id()));
-        std::fs::create_dir_all(dir.join("assets")).unwrap();
+        std::fs::create_dir_all(&dir).unwrap();
         // SAFETY: only this test reads it, before any threads use it.
-        unsafe { std::env::set_var("BEVY_ASSET_ROOT", &dir) };
+        unsafe { std::env::set_var("SNAPERA_SETTINGS_DIR", &dir) };
         send(App::Live, "avatars/Kaiju.vrm").unwrap();
         assert!(waiting(App::Live));
         assert!(!waiting(App::Create));
@@ -128,6 +151,8 @@ mod tests {
         assert!(!running(App::Create));
         beat(App::Create);
         assert!(running(App::Create));
+        // In the shared settings folder, not beside the program.
+        assert!(dir.join("Snapera").join("link").join("create.alive").is_file());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

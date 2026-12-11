@@ -299,6 +299,18 @@ fn smithsonian_known() -> std::sync::MutexGuard<'static, std::collections::HashM
     KNOWN.get_or_init(Default::default).lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+/// A site's answer that means its own server is having trouble, not that
+/// anything was asked wrong: asked again after a moment, it often works.
+fn busy(code: u16) -> bool {
+    matches!(code, 500 | 502 | 503 | 504)
+}
+
+/// A search that failed because the site's server was busy is asked once
+/// more, after a moment, before it's shown as a problem.
+fn search_again(found: &Result<(Vec<Item>, Option<String>), String>) -> bool {
+    found.as_ref().err().is_some_and(|why| why.contains("isn't answering right now"))
+}
+
 fn read_json(answer: Result<ureq::Response, ureq::Error>) -> Result<Value, String> {
     match answer {
         Ok(r) => r
@@ -309,6 +321,9 @@ fn read_json(answer: Result<ureq::Response, ureq::Error>) -> Result<Value, Strin
             let url = r.get_url().to_owned();
             let body = r.into_string().unwrap_or_default();
             warn!("Browse: {url}: refused ({code}) {}", body.chars().take(300).collect::<String>());
+            if busy(code) {
+                return Err(format!("isn't answering right now ({code}: its own server is busy or down); try again in a little while"));
+            }
             Err(format!("refused ({code}){}", if body.len() < 200 && !body.is_empty() { format!(": {body}") } else { String::new() }))
         }
         Err(e) => {
@@ -434,7 +449,12 @@ impl Browse {
             std::thread::Builder::new()
                 .name("browse-search".into())
                 .spawn(move || {
-                    let found = browse.search_site(site, &query, &cursors, client, &refresh);
+                    let mut found = browse.search_site(site, &query, &cursors, client.clone(), &refresh);
+                    if search_again(&found) {
+                        std::thread::sleep(std::time::Duration::from_secs(2));
+                        info!("Browse: {} was busy; asking once more", site.name());
+                        found = browse.search_site(site, &query, &cursors, client, &refresh);
+                    }
                     browse.finish_search(search, site, found);
                 })
                 .ok();
@@ -1713,4 +1733,15 @@ mod tests {
     fn systems_have_no_conflicts() {
         crate::system_check::assert_valid(keep_and_tell);
     }
+    #[test]
+    fn a_busy_site_is_asked_again_and_said_plainly() {
+        assert!(busy(504) && busy(503) && busy(502) && busy(500));
+        assert!(!busy(404) && !busy(401) && !busy(429));
+        let busy_answer: Result<(Vec<Item>, Option<String>), String> =
+            Err("Sketchfab isn't answering right now (504: its own server is busy or down); try again in a little while".into());
+        assert!(search_again(&busy_answer));
+        assert!(!search_again(&Err("Sketchfab refused (404)".into())));
+        assert!(!search_again(&Ok((Vec::new(), None))));
+    }
+
 }

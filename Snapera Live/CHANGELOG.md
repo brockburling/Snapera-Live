@@ -29,6 +29,43 @@ say how it went: https://github.com/brockburling/Snapera-Live/issues
 - **YouTube's slower checking while nobody chats** (1.6.0): not watched on
   a live channel.
 
+## 1.17.4
+
+- Browse: a site whose own server is busy or down (Sketchfab answered
+  "504" for a while) is asked once more after two seconds before it's
+  shown as a problem, and then says so plainly: "isn't answering right
+  now … try again in a little while", not "refused (504)". The other
+  sites' results show as before.
+- Browse, More places: BowlRoll is gone. It only shows its latest few
+  models and is hard to find anything on.
+
+## 1.17.3
+
+- **The FBX, MMD, Unity package, glTF and zip converters are now shared
+  with Snapera Create.** Both apps have the same ones built in, so an
+  avatar comes out the same whichever app adds it. Nothing changes in
+  how adding works here.
+- **Fixed: with both apps installed, Live couldn't open Snapera Create**
+  (or send it an avatar). Each looked for the other beside itself, and
+  left its messages in a folder an installed copy can't write to. Now
+  each finds the other in its own folder under Snapera, and they talk
+  through %APPDATA%\Snapera.
+- **Uninstalling checks for Snapera Create.** While Create is
+  installed, nothing the two apps share is touched. When Live is the
+  last Snapera app, it asks once whether to also remove the look
+  settings they share. Your library in Documents\Snapera always stays.
+
+## 1.17.2
+
+- An avatar whose file can't be read no longer holds Snapera up at
+  start: the window waited for it to finish loading, which it never
+  does, until it gave up after 30 seconds. Now it opens as soon as the
+  rest is ready (0.4 s with a broken file here), and above the output
+  it says "This avatar couldn't be read: pick another in Avatar & pose"
+  (the reason when you point at it) instead of "Loading avatar…" for
+  ever.
+- The log says how long the window took to show.
+
 ## 1.17.1
 
 - Browse, Smithsonian: each of its objects is looked up once per run
