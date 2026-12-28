@@ -1,4 +1,6 @@
 /target
+# Cargo's build folder (CARGO_TARGET_DIR), when it's kept in here.
+/snt
 # Messages between Snapera Live and Snapera Create (made while they run).
 /assets/link/
 # What the DLSS build needs (NVIDIA's SDK may not be passed on); see its README.

@@ -15,6 +15,11 @@ try them on. They're in the app and may work, may half work, or may not
 work at all. Each is marked **Untested** below. If you try one, please
 say how it went: https://github.com/brockburling/Snapera-Live/issues
 
+- **The finer face** (1.18.0): the numbers pass their tests, but no
+  face was in front of a camera for it, and no phone or other program
+  sent it. How well a webcam tells a frown, a crooked smile, a mouth
+  pulled sideways or wide eyes from an ordinary face isn't known yet;
+  the amounts may need tuning. Not yet seen on an avatar in the window.
 - **VR headsets through SteamVR** (1.8.0): never run with SteamVR or a
   headset.
 - **VMC in and out** (1.7.0): never run against VSeeFace, VirtualMotion
@@ -28,6 +33,32 @@ say how it went: https://github.com/brockburling/Snapera-Live/issues
   are tested.
 - **YouTube's slower checking while nobody chats** (1.6.0): not watched on
   a live channel.
+
+## 1.18.0
+
+More of your face on the avatar.
+
+- **A frown.** The camera now sees the corners of your mouth drawn down,
+  each side on its own.
+- **A crooked smile and one brow at a time.** On avatars with a shape
+  for each side (ARKit's names, which Snapera Create's avatars have),
+  a smile can be more on one side, and each brow goes down on its own.
+  Before, both sides always did the same.
+- **The mouth pulled to a side, and eyes opened wide,** from the camera
+  too, on avatars that have those shapes.
+- **Everything an iPhone measures.** With iFacialMocap, or a program
+  sending ARKit's shapes over VMC ("perfect sync"), the rest comes
+  through as well: puffed cheeks, tongue out, squints, sneers, the jaw
+  to a side, pursed and rolled lips, 34 shapes in all, each moving the
+  avatar's shape of the same name. Brows over VMC are read now too.
+- **A switch for it**: Tracking, "Finer face". It follows the Strength
+  slider with brows and smile, and the face cutouts hide what's under
+  them as before.
+
+An avatar only shows what it has shapes for. Snapera Create's avatars
+have the frown, the two smiles and the two brows.
+
+**Untested**: see the list at the top.
 
 ## 1.17.4
 

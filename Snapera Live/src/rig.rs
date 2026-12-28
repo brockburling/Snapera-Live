@@ -303,6 +303,11 @@ fn test_face() -> Option<FacePose> {
                 "gaze_y" => face.gaze_y = value,
                 "shift" => face.body_shift = value,
                 "near" => face.body_near = value,
+                "skew" => face.more.smile_skew = value,
+                // (Any of the finer face by its name: "mouthFrownLeft=1".)
+                fine if crate::face_more::named(fine).is_some_and(|i| crate::face_more::NAMES[i].eq_ignore_ascii_case(fine)) => {
+                    face.more.fine[crate::face_more::named(fine)?] = value;
+                }
                 // (Swings the head's turns to and fro, once in this many
                 // seconds: to see what sways.)
                 "swing" => *SWING.lock().unwrap_or_else(|p| p.into_inner()) = value,
@@ -936,6 +941,7 @@ fn ease(p: &mut FacePose, target: FacePose, rate: f32, tracked: bool, dt: f32) {
     p.gaze_y += (target.gaze_y - p.gaze_y) * k;
     p.body_shift += (target.body_shift - p.body_shift) * k;
     p.body_near += (target.body_near - p.body_near) * k;
+    p.more.ease(&target.more, k);
 }
 
 /// The part of `turn` from fraction `from` to fraction `to`.
@@ -1418,7 +1424,7 @@ pub(crate) struct Bind {
 
 /// The face shapes each driven expression moves: read from the avatar
 /// file, with the choices made by hand on top (`faceshapes`).
-#[derive(Resource, Debug, Default, PartialEq, Clone)]
+#[derive(Resource, Debug, PartialEq, Clone)]
 pub(crate) struct ExpressionBinds {
     pub(crate) mouth: Vec<Bind>,
     pub(crate) mouth_o: Vec<Bind>,
@@ -1449,6 +1455,37 @@ pub(crate) struct ExpressionBinds {
     /// How far its eye bones turn at most, where it has them (degrees:
     /// across, down, up).
     pub(crate) eye_range: Option<[f32; 3]>,
+    /// Which of the brow and smile shapes are one side's own (ARKit's
+    /// "browDownLeft", "mouthSmileRight"): the node, the shape, and
+    /// whether it's the avatar's left.
+    pub(crate) sided: Vec<(String, usize, bool)>,
+    /// The finer face's shapes (see `face_more`), by name.
+    pub(crate) fine: [Vec<Bind>; crate::face_more::N],
+}
+
+impl Default for ExpressionBinds {
+    fn default() -> Self {
+        Self {
+            mouth: Vec::new(),
+            mouth_o: Vec::new(),
+            mouth_i: Vec::new(),
+            mouth_u: Vec::new(),
+            mouth_e: Vec::new(),
+            blink: Vec::new(),
+            blink_left: Vec::new(),
+            blink_right: Vec::new(),
+            brow_up: Vec::new(),
+            brow_down: Vec::new(),
+            smile: Vec::new(),
+            consonants: Default::default(),
+            silence: Vec::new(),
+            look: Default::default(),
+            look_by_shapes: false,
+            eye_range: None,
+            sided: Vec::new(),
+            fine: std::array::from_fn(|_| Vec::new()),
+        }
+    }
 }
 
 impl ExpressionBinds {
@@ -1467,6 +1504,13 @@ impl ExpressionBinds {
             && self.blink.is_empty()
             && self.blink_left.is_empty()
             && self.blink_right.is_empty()
+            && self.fine.iter().all(Vec::is_empty)
+    }
+
+    /// Whether a shape is one side's own: the avatar's left (true) or
+    /// right.
+    fn side_of(&self, bind: &Bind) -> Option<bool> {
+        self.sided.iter().find(|(node, morph, _)| *morph == bind.morph && *node == bind.node).map(|(_, _, left)| *left)
     }
 }
 
@@ -1625,7 +1669,12 @@ fn parse_expressions(json: &Value) -> ExpressionBinds {
             .as_array()
             .or(mesh["primitives"][0]["extras"]["targetNames"].as_array());
         for (morph, name) in names.into_iter().flatten().enumerate() {
-            let list = match named_shape(name.as_str().unwrap_or("")) {
+            let name = name.as_str().unwrap_or("");
+            let shape = named_shape(name);
+            // (One side's own brow or smile.)
+            let side = matches!(shape, Some(NamedShape::BrowUp | NamedShape::BrowDown | NamedShape::Smile)).then(|| shape_side(name)).flatten();
+            let list = match shape {
+                None if let Some(which) = crate::face_more::named(name) => &mut out.fine[which],
                 Some(NamedShape::BrowUp) => &mut out.brow_up,
                 Some(NamedShape::BrowDown) => &mut out.brow_down,
                 Some(NamedShape::Smile) => &mut out.smile,
@@ -1640,11 +1689,27 @@ fn parse_expressions(json: &Value) -> ExpressionBinds {
                         morph,
                         weight: 1.0,
                     });
+                    if let Some(left) = side {
+                        out.sided.push((node_name(i), morph, left));
+                    }
                 }
             }
         }
     }
     out
+}
+
+/// Which side a brow or smile shape is for, by the end of its name
+/// ("browDownLeft"): the avatar's left (true), its right, or both.
+fn shape_side(name: &str) -> Option<bool> {
+    let name: String = name.chars().filter(char::is_ascii_alphanumeric).collect::<String>().to_lowercase();
+    if name.ends_with("left") {
+        Some(true)
+    } else if name.ends_with("right") {
+        Some(false)
+    } else {
+        None
+    }
 }
 
 const LOOK_LEFT: usize = 0;
@@ -1847,10 +1912,34 @@ fn pose_expressions(
     let mut test_silence = false;
     let mut brow = if t.brows && !brows_covered { (p.brow_left + p.brow_right) / 2.0 * gain } else { 0.0 };
     let mut smile = if t.smile && !mouth_covered { (p.smile * gain).clamp(0.0, 1.0) } else { 0.0 };
+    // Each side's own, for the shapes that are one side's.
+    let (mut brow_left, mut brow_right) = if t.brows && !brows_covered { (p.brow_left * gain, p.brow_right * gain) } else { (0.0, 0.0) };
+    let (mut smile_left, mut smile_right) = if t.fine { p.more.smiles(smile) } else { (smile, smile) };
+    // The finer face, where it's wanted and not under a cutout.
+    let mut fine = [0.0f32; crate::face_more::N];
+    if t.fine {
+        for (which, amount) in fine.iter_mut().enumerate() {
+            let covered = match crate::face_more::part(which) {
+                crate::face_more::Part::Eyes => eyes_covered,
+                crate::face_more::Part::Mouth => mouth_covered,
+                crate::face_more::Part::Rest => brows_covered,
+            };
+            if !covered {
+                *amount = (p.more.fine[which] * gain).clamp(0.0, 1.0);
+            }
+        }
+    }
     // The face-shape editor's test: one thing at a time, whatever the
     // camera sees.
     if let Some((role, amount)) = test.0.and_then(crate::faceshapes::test_step) {
         (mouth, blink, brow, smile, consonants) = ([0.0; VOWELS], [0.0; 3], 0.0, 0.0, [0.0; voice::CONSONANTS]);
+        fine = [0.0; crate::face_more::N];
+        match role {
+            FaceRole::Smile => (smile_left, smile_right) = (amount, amount),
+            FaceRole::BrowUp => (brow_left, brow_right) = (amount, amount),
+            FaceRole::BrowDown => (brow_left, brow_right) = (-amount, -amount),
+            _ => (smile_left, smile_right, brow_left, brow_right) = (0.0, 0.0, 0.0, 0.0),
+        }
         match role {
             FaceRole::Blink => blink[0] = amount,
             FaceRole::BlinkLeft => blink[1] = amount,
@@ -1936,8 +2025,12 @@ fn pose_expressions(
     // The mouth at rest, while the voice moves the mouth and says nothing.
     let said = mouth.iter().copied().fold(0.0, f32::max).max(consonants.iter().copied().fold(0.0, f32::max));
     let silence = if test_silence { 1.0 } else if settings.voice.enabled && !mouth_covered { (1.0 - said * 3.0).clamp(0.0, 1.0) } else { 0.0 };
-    for (name, mut weights) in &mut meshes {
-        let driven = [
+    // Each list of shapes with how far it goes: for a shape of both
+    // sides, of the avatar's left, and of its right.
+    let even = |amount: f32| [amount; 3];
+    let mut driven: Vec<(&Vec<Bind>, [f32; 3])> = Vec::with_capacity(32 + crate::face_more::N);
+    driven.extend(
+        [
             (&binds.mouth, mouth[A]),
             (&binds.mouth_i, mouth[I]),
             (&binds.mouth_u, mouth[U]),
@@ -1946,9 +2039,6 @@ fn pose_expressions(
             (&binds.blink, blink[0]),
             (&binds.blink_left, blink[1]),
             (&binds.blink_right, blink[2]),
-            (&binds.brow_up, brow.clamp(0.0, 1.0)),
-            (&binds.brow_down, (-brow).clamp(0.0, 1.0)),
-            (&binds.smile, smile),
             (&binds.consonants[voice::SS], consonants[voice::SS]),
             (&binds.consonants[voice::CH], consonants[voice::CH]),
             (&binds.consonants[voice::FF], consonants[voice::FF]),
@@ -1965,7 +2055,17 @@ fn pose_expressions(
             (&binds.look[LOOK_RIGHT], (-look_x).max(0.0)),
             (&binds.look[LOOK_UP], (-look_y).max(0.0)),
             (&binds.look[LOOK_DOWN], look_y.max(0.0)),
-        ];
+        ]
+        .into_iter()
+        .map(|(list, amount)| (list, even(amount))),
+    );
+    driven.push((&binds.brow_up, [brow, brow_left, brow_right].map(|b| b.clamp(0.0, 1.0))));
+    driven.push((&binds.brow_down, [brow, brow_left, brow_right].map(|b| (-b).clamp(0.0, 1.0))));
+    driven.push((&binds.smile, [smile, smile_left, smile_right]));
+    driven.extend(binds.fine.iter().zip(fine).map(|(list, amount)| (list, even(amount))));
+    driven.retain(|(list, _)| !list.is_empty());
+    let any_sided = !binds.sided.is_empty();
+    for (name, mut weights) in &mut meshes {
         let name = name.as_str();
         if !driven
             .iter()
@@ -1983,8 +2083,16 @@ fn pose_expressions(
                 }
             }
         }
-        for (list, amount) in &driven {
+        for (list, amounts) in &driven {
             for bind in list.iter().filter(|b| b.node == name) {
+                let amount = match (amounts[1] != amounts[0] || amounts[2] != amounts[0]) && any_sided {
+                    true => match binds.side_of(bind) {
+                        Some(true) => amounts[1],
+                        Some(false) => amounts[2],
+                        None => amounts[0],
+                    },
+                    false => amounts[0],
+                };
                 if let Some(v) = values.get_mut(bind.morph) {
                     *v = (*v + bind.weight * amount).clamp(0.0, range);
                 }
@@ -2101,6 +2209,69 @@ mod tests {
         assert_eq!(at(&binds.smile), [("Face".to_owned(), 2)]);
         assert_eq!(at(&binds.look[LOOK_LEFT]), [("Face".to_owned(), 3)]);
         assert!(binds.look_by_shapes && !binds.is_empty());
+    }
+
+    /// The whole way from a shown face to the shapes' weights, on an
+    /// avatar with ARKit's names.
+    #[test]
+    fn the_face_moves_each_sides_own_shapes() {
+        use bevy::ecs::system::RunSystemOnce;
+        let json = serde_json::json!({
+            "nodes": [{"name": "Face", "mesh": 0}],
+            "meshes": [{"extras": {"targetNames": ["browDownLeft", "browDownRight", "browInnerUp", "mouthSmileLeft", "mouthSmileRight", "mouthFrownLeft", "mouthFrownRight", "cheekPuff"]}, "primitives": [{}]}],
+        });
+        let shown = |face: FacePose, fine: bool| -> Vec<f32> {
+            let mut world = World::new();
+            let mut settings = AppSettings(crate::settings::Settings::default());
+            settings.0.tracking.fine = fine;
+            world.insert_resource(settings);
+            world.insert_resource(DisplayedPose(face));
+            world.insert_resource(ShownVoice::default());
+            world.insert_resource(parse_expressions(&json));
+            world.insert_resource(FaceLevels::default());
+            world.insert_resource(crate::faceshapes::FaceTest::default());
+            let face = world.spawn((Name::new("Face"), MorphWeights::new(vec![0.0; 8], None).unwrap())).id();
+            world.run_system_once(pose_expressions).unwrap();
+            world.get::<MorphWeights>(face).unwrap().weights().to_vec()
+        };
+        let near = |a: &[f32], b: [f32; 8]| a.iter().zip(b).all(|(x, y)| (x - y).abs() < 1e-5);
+        // At rest nothing moves.
+        assert!(near(&shown(FacePose::default(), true), [0.0; 8]));
+        // The left brow down alone, a smile leaning left, the right corner
+        // of the mouth down, cheeks puffed.
+        let mut face = FacePose { brow_left: -1.0, smile: 0.5, ..FacePose::default() };
+        face.more.smile_skew = 0.3;
+        face.more.fine[crate::face_more::FROWN_RIGHT] = 0.6;
+        face.more.fine[crate::face_more::named("cheekPuff").unwrap()] = 1.0;
+        let w = shown(face, true);
+        assert!(near(&w, [1.0, 0.0, 0.0, 0.8, 0.2, 0.0, 0.6, 1.0]), "{w:?}");
+        // Both brows up: the shape for both sides.
+        let w = shown(FacePose { brow_left: 1.0, brow_right: 1.0, ..FacePose::default() }, true);
+        assert!(near(&w, [0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0]), "{w:?}");
+        // With the finer face off: brows a side each as tracked, an even
+        // smile, nothing else.
+        let w = shown(face, false);
+        assert!(near(&w, [1.0, 0.0, 0.0, 0.5, 0.5, 0.0, 0.0, 0.0]), "{w:?}");
+    }
+
+    #[test]
+    fn sided_and_finer_shapes_are_found_by_name() {
+        let json = serde_json::json!({
+            "nodes": [{"name": "Face", "mesh": 0}],
+            "meshes": [{"extras": {"targetNames": ["browDownLeft", "browDownRight", "browInnerUp", "mouthSmileLeft", "mouthSmileRight", "mouthFrownLeft", "cheekPuff", "jawOpen"]}, "primitives": [{}]}],
+        });
+        let binds = parse_expressions(&json);
+        let bind = |morph: usize| Bind { node: "Face".to_owned(), morph, weight: 1.0 };
+        assert_eq!(binds.brow_down, [bind(0), bind(1)]);
+        assert_eq!((binds.side_of(&bind(0)), binds.side_of(&bind(1)), binds.side_of(&bind(2))), (Some(true), Some(false), None));
+        assert_eq!((binds.side_of(&bind(3)), binds.side_of(&bind(4))), (Some(true), Some(false)));
+        assert_eq!(binds.fine[crate::face_more::FROWN_LEFT], [bind(5)]);
+        assert_eq!(binds.fine[crate::face_more::named("cheekPuff").unwrap()], [bind(6)]);
+        // (The jaw is the mouth's own business.)
+        assert!(binds.fine.iter().flatten().all(|b| b.morph != 7));
+        // An avatar with only these still has a face to move.
+        let only = serde_json::json!({"nodes": [{"name": "Face", "mesh": 0}], "meshes": [{"extras": {"targetNames": ["tongueOut"]}, "primitives": [{}]}]});
+        assert!(!parse_expressions(&only).is_empty());
     }
 
     #[test]

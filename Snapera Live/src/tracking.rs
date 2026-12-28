@@ -108,6 +108,8 @@ pub struct FacePose {
     /// How much nearer the head is than where it rests (it looks that much
     /// bigger: 0.2 is a fifth), negative when farther.
     pub body_near: f32,
+    /// The finer parts of the face (see `face_more`).
+    pub more: crate::face_more::More,
 }
 
 /// A rotated rectangle in the full-resolution camera frame, in pixels.
@@ -766,6 +768,13 @@ struct Measure {
     /// How far the mouth's corners sit above its middle, divided by face
     /// height (negative: below).
     mouth_lift: f32,
+    /// The same for each corner alone: the person's right and left.
+    lift_right: f32,
+    lift_left: f32,
+    /// How far the mouth's middle is from the face's middle line, toward
+    /// the image's right, divided by the distance between the eyes' outer
+    /// corners.
+    mouth_shift: f32,
     /// Where the pupils sit in the eyes, both eyes averaged: across (toward
     /// the image's right is positive) and down, in eye half-widths. Measured
     /// from the picture (`pupils`), not the landmarks.
@@ -827,6 +836,12 @@ impl Measure {
             brow_left: brow(&LEFT_BROW, LEFT_EYE_OUTER, LEFT_EYE_INNER),
             mouth_width: p[MOUTH_RIGHT].dist2d(p[MOUTH_LEFT]) / eye_span,
             mouth_lift: along_down(corners, lips) / face_height,
+            lift_right: along_down((p[MOUTH_RIGHT].x, p[MOUTH_RIGHT].y), lips) / face_height,
+            lift_left: along_down((p[MOUTH_LEFT].x, p[MOUTH_LEFT].y), lips) / face_height,
+            mouth_shift: {
+                let eyes = mean(p, &[RIGHT_EYE_OUTER, LEFT_EYE_OUTER]);
+                ((corners.0 - eyes.0) * across.0 + (corners.1 - eyes.1) * across.1) / eye_span
+            },
             gaze_x: 0.0,
             gaze_y: 0.0,
             head_x: mean(p, &[RIGHT_EYE_OUTER, LEFT_EYE_OUTER, CHIN]).0,
@@ -910,6 +925,9 @@ struct Neutral {
     brow_left: f32,
     mouth_width: f32,
     mouth_lift: f32,
+    lift_right: f32,
+    lift_left: f32,
+    mouth_shift: f32,
     gaze_x: f32,
     gaze_y: f32,
     /// None until the face has been measured at rest: there's no telling
@@ -931,6 +949,9 @@ impl Default for Neutral {
             brow_left: 0.11,
             mouth_width: 0.55,
             mouth_lift: 0.0,
+            lift_right: 0.0,
+            lift_left: 0.0,
+            mouth_shift: 0.0,
             gaze_x: 0.0,
             gaze_y: 0.0,
             head: None,
@@ -957,6 +978,30 @@ fn to_pose(m: &Measure, n: &Neutral) -> FacePose {
         if change > 0.0 { (change / 0.25).min(1.0) } else { (change / 0.15).max(-1.0) }
     };
     let wide = m.mouth_width / n.mouth_width.max(0.1) - 1.0;
+    // The finer face. (In the mirror, the person's right is the avatar's
+    // left.)
+    let mut more = crate::face_more::More::default();
+    {
+        use crate::face_more::{FROWN_LEFT, FROWN_RIGHT, MOUTH_LEFT, MOUTH_RIGHT, WIDE_LEFT, WIDE_RIGHT};
+        let (right, left) = (m.lift_right - n.lift_right, m.lift_left - n.lift_left);
+        // A corner drawn down, past what a still face wobbles by.
+        let frown = |lift: f32| ((-lift - 0.006) / 0.02).clamp(0.0, 1.0);
+        more.fine[FROWN_LEFT] = frown(right);
+        more.fine[FROWN_RIGHT] = frown(left);
+        // One corner lifted more than the other: a crooked smile.
+        let skew = (right - left) / 0.025 / 2.0;
+        more.smile_skew = (skew - skew.clamp(-0.15, 0.15)).clamp(-1.0, 1.0);
+        // The mouth pulled to a side. (A turned head moves it in the
+        // picture too: less is made of it the further the head is turned.)
+        let turned = (1.0 - wrap_angle(m.yaw - n.yaw).abs() / 0.4).clamp(0.0, 1.0);
+        let shift = m.mouth_shift - n.mouth_shift;
+        more.fine[MOUTH_LEFT] = ((-shift - 0.02) / 0.06).clamp(0.0, 1.0) * turned;
+        more.fine[MOUTH_RIGHT] = ((shift - 0.02) / 0.06).clamp(0.0, 1.0) * turned;
+        // Eyes opened wider than they rest.
+        let wide_eye = |eye: f32, open: f32| ((eye / open.max(0.05) - 1.12) / 0.25).clamp(0.0, 1.0);
+        more.fine[WIDE_LEFT] = wide_eye(m.eye_right, n.eye_right);
+        more.fine[WIDE_RIGHT] = wide_eye(m.eye_left, n.eye_left);
+    }
     FacePose {
         // Mirror: the person's turn toward the image's right becomes a turn
         // toward the viewer's left, a negative rotation about +Y.
@@ -980,6 +1025,7 @@ fn to_pose(m: &Measure, n: &Neutral) -> FacePose {
         // (Toward the image's left is the avatar's left, in the mirror.)
         body_shift: n.head.map_or(0.0, |(x, size)| (-(m.head_x - x) / size.max(1.0)).clamp(-2.0, 2.0)),
         body_near: n.head.map_or(0.0, |(_, size)| (m.head_size / size.max(1.0) - 1.0).clamp(-0.6, 0.6)),
+        more,
     }
 }
 
@@ -1077,7 +1123,7 @@ impl OneEuro {
 }
 
 struct PoseFilter {
-    channels: [OneEuro; 14],
+    channels: [OneEuro; 21],
     last: Option<Instant>,
 }
 
@@ -1091,7 +1137,7 @@ impl PoseFilter {
         // The body is heavy: it follows without the head's quickness.
         let body = OneEuro::new(0.8, 0.4);
         Self {
-            channels: [angle, angle, angle, face, face, face, slow, slow, slow, slow, slow, slow, body, body],
+            channels: [angle, angle, angle, face, face, face, slow, slow, slow, slow, slow, slow, body, body, slow, slow, slow, slow, slow, slow, slow],
             last: None,
         }
     }
@@ -1116,8 +1162,17 @@ impl PoseFilter {
             pose.gaze_y,
             pose.body_shift,
             pose.body_near,
+            // (What the camera works out of the finer face: the first six,
+            // and the smile's lean.)
+            pose.more.smile_skew,
+            pose.more.fine[0],
+            pose.more.fine[1],
+            pose.more.fine[2],
+            pose.more.fine[3],
+            pose.more.fine[4],
+            pose.more.fine[5],
         ];
-        let mut out = [0.0f32; 14];
+        let mut out = [0.0f32; 21];
         for ((o, x), f) in out.iter_mut().zip(raw).zip(&mut self.channels) {
             *o = f.filter(x, dt);
         }
@@ -1136,6 +1191,14 @@ impl PoseFilter {
             gaze_y: out[11].clamp(-1.0, 1.0),
             body_shift: out[12],
             body_near: out[13],
+            more: {
+                let mut more = pose.more;
+                more.smile_skew = out[14].clamp(-1.0, 1.0);
+                for (slot, value) in more.fine.iter_mut().zip(&out[15..21]) {
+                    *slot = value.clamp(0.0, 1.0);
+                }
+                more
+            },
         }
     }
 
@@ -1318,6 +1381,9 @@ impl FaceTracker {
         cal.sum.brow_left += m.brow_left;
         cal.sum.mouth_width += m.mouth_width;
         cal.sum.mouth_lift += m.mouth_lift;
+        cal.sum.lift_right += m.lift_right;
+        cal.sum.lift_left += m.lift_left;
+        cal.sum.mouth_shift += m.mouth_shift;
         cal.sum.gaze_x += m.gaze_x;
         cal.sum.gaze_y += m.gaze_y;
         cal.sum.head_x += m.head_x;
@@ -1338,6 +1404,9 @@ impl FaceTracker {
             brow_left: (cal.sum.brow_left / n).max(0.02),
             mouth_width: (cal.sum.mouth_width / n).max(0.1),
             mouth_lift: cal.sum.mouth_lift / n,
+            lift_right: cal.sum.lift_right / n,
+            lift_left: cal.sum.lift_left / n,
+            mouth_shift: cal.sum.mouth_shift / n,
             gaze_x: cal.sum.gaze_x / n,
             gaze_y: cal.sum.gaze_y / n,
             head: Some((cal.sum.head_x / n, cal.sum.head_size / n)),
@@ -1494,6 +1563,49 @@ mod tests {
             mouth_width: 0.55,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn the_finer_face_comes_from_the_change_since_rest() {
+        use crate::face_more::{FROWN_LEFT, FROWN_RIGHT, MOUTH_LEFT, MOUTH_RIGHT, WIDE_LEFT, WIDE_RIGHT};
+        let rest = Neutral::default();
+        let still = to_pose(&measure_with(0.0, 0.0, 0.0), &rest);
+        assert_eq!(still.more, crate::face_more::More::default());
+        // Both corners drawn down: a frown on both sides, no smile.
+        let mut m = measure_with(0.0, 0.0, 0.0);
+        (m.lift_right, m.lift_left, m.mouth_lift) = (-0.026, -0.026, -0.026);
+        let pose = to_pose(&m, &rest);
+        assert!(pose.more.fine[FROWN_LEFT] > 0.99 && pose.more.fine[FROWN_RIGHT] > 0.99 && pose.smile == 0.0, "{pose:?}");
+        // The person's right corner lifted alone: the avatar's left smiles more.
+        let mut m = measure_with(0.0, 0.0, 0.0);
+        (m.lift_right, m.mouth_lift) = (0.02, 0.01);
+        let pose = to_pose(&m, &rest);
+        assert!(pose.more.smile_skew > 0.2 && pose.more.fine[FROWN_LEFT] == 0.0 && pose.more.fine[FROWN_RIGHT] == 0.0, "{pose:?}");
+        // (A hair's difference between the corners is nothing.)
+        let mut m = measure_with(0.0, 0.0, 0.0);
+        m.lift_right = 0.003;
+        assert_eq!(to_pose(&m, &rest).more.smile_skew, 0.0);
+        // The mouth toward the image's left is toward the avatar's left;
+        // with the head turned well away, nothing is made of it.
+        let mut m = measure_with(0.0, 0.0, 0.0);
+        m.mouth_shift = -0.08;
+        let pose = to_pose(&m, &rest);
+        assert!(pose.more.fine[MOUTH_LEFT] > 0.99 && pose.more.fine[MOUTH_RIGHT] == 0.0, "{pose:?}");
+        m.yaw = 0.5;
+        assert_eq!(to_pose(&m, &rest).more.fine[MOUTH_LEFT], 0.0);
+        // The person's right eye opened well past its rest: the avatar's left.
+        let mut m = measure_with(0.0, 0.0, 0.0);
+        m.eye_right = 0.3 * 1.4;
+        let pose = to_pose(&m, &rest);
+        assert!(pose.more.fine[WIDE_LEFT] > 0.99 && pose.more.fine[WIDE_RIGHT] == 0.0 && pose.blink_left == 0.0, "{pose:?}");
+        // The filter carries them through.
+        let mut filter = PoseFilter::new();
+        let at = Instant::now();
+        let mut out = pose;
+        for k in 0..60 {
+            out = filter.apply(pose, at + std::time::Duration::from_millis(33 * k));
+        }
+        assert!((out.more.fine[WIDE_LEFT] - pose.more.fine[WIDE_LEFT]).abs() < 0.05, "{out:?}");
     }
 
     #[test]

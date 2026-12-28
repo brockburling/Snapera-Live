@@ -298,7 +298,11 @@ fn face_of_blends(blends: &HashMap<String, f32>) -> FacePose {
         mouth_wide: (get("i").max(get("e")) - get("u").max(get("o"))).clamp(-1.0, 1.0),
         blink_left: both.max(get("blink_l")),
         blink_right: both.max(get("blink_r")),
-        smile: get("joy").max(get("fun")),
+        smile: get("joy").max(get("fun")).max((get("mouthsmileleft") + get("mouthsmileright")) / 2.0),
+        // ("Perfect sync" senders give ARKit's shapes by name as well.)
+        brow_left: (get("browinnerup").max(get("browouterupleft")) - get("browdownleft")).clamp(-1.0, 1.0),
+        brow_right: (get("browinnerup").max(get("browouterupright")) - get("browdownright")).clamp(-1.0, 1.0),
+        more: crate::face_more::More::from_names(|name| blends.get(&name.to_lowercase()).copied()),
         ..default()
     }
 }
@@ -321,6 +325,8 @@ fn take_vmc(arrived: &mut Arrived, address: &str, args: &[Arg], mirror: bool) {
             let mut face = face_of_blends(&arrived.blends);
             if mirror {
                 std::mem::swap(&mut face.blink_left, &mut face.blink_right);
+                std::mem::swap(&mut face.brow_left, &mut face.brow_right);
+                face.more = face.more.mirrored();
             }
             arrived.face = Some(face);
             arrived.face_at = Some(Instant::now());
@@ -378,6 +384,12 @@ pub fn face_of_iphone(line: &str, mirror: bool) -> Option<FacePose> {
         // avatar's left is the left eye out and the right eye in.)
         gaze_x: ((get("eyeLookOut", "Left") + get("eyeLookIn", "Right") - get("eyeLookIn", "Left") - get("eyeLookOut", "Right")) / 2.0).clamp(-1.0, 1.0),
         gaze_y: look("eyeLookDown", "eyeLookUp").clamp(-1.0, 1.0),
+        more: crate::face_more::More::from_names(|name| {
+            // (Sided names as the app writes them, "mouthFrown_L", or as
+            // Apple does.)
+            let short = name.strip_suffix("Left").map(|stem| format!("{stem}_l")).or(name.strip_suffix("Right").map(|stem| format!("{stem}_r")));
+            short.and_then(|short| shapes.get(&short.to_lowercase())).or(shapes.get(&name.to_lowercase())).copied()
+        }),
         ..default()
     };
     if mirror {
@@ -386,6 +398,7 @@ pub fn face_of_iphone(line: &str, mirror: bool) -> Option<FacePose> {
         face.gaze_x = -face.gaze_x;
         std::mem::swap(&mut face.blink_left, &mut face.blink_right);
         std::mem::swap(&mut face.brow_left, &mut face.brow_right);
+        face.more = face.more.mirrored();
     }
     Some(face)
 }
@@ -576,6 +589,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn perfect_sync_names_over_vmc_are_read() {
+        let blends: HashMap<String, f32> = [("mouthfrownleft", 0.6), ("browdownleft", 1.0), ("mouthsmileleft", 0.8), ("mouthsmileright", 0.2), ("a", 0.5)].into_iter().map(|(k, v)| (k.to_owned(), v)).collect();
+        let face = face_of_blends(&blends);
+        assert!((face.more.fine[crate::face_more::FROWN_LEFT] - 0.6).abs() < 1e-6);
+        assert!((face.brow_left + 1.0).abs() < 1e-6 && face.brow_right == 0.0);
+        assert!((face.smile - 0.5).abs() < 1e-6 && (face.more.smile_skew - 0.3).abs() < 1e-6);
+        assert!((face.mouth_open - 0.5).abs() < 1e-6);
+    }
+
+    #[test]
     fn osc_goes_out_and_comes_back() {
         let bone = [Arg::Text("Head".into()), Arg::Float(0.0), Arg::Float(1.5), Arg::Float(0.0), Arg::Float(0.0), Arg::Float(0.5), Arg::Float(0.0), Arg::Float(0.866)];
         let one = write_osc("/VMC/Ext/Bone/Pos", &bone);
@@ -665,6 +688,16 @@ mod tests {
         assert!((face_of_iphone("jawOpen&25|eyeBlinkLeft&100", false).unwrap().mouth_open - 0.25).abs() < 1e-6);
         assert_eq!(face_of_iphone("jawOpen&25|eyeBlinkLeft&100", false).unwrap().blink_left, 1.0);
         assert!(face_of_iphone("hello", false).is_none());
+        // The finer face comes through by name, in either spelling, and
+        // swaps sides in the mirror.
+        use crate::face_more::{FROWN_LEFT, FROWN_RIGHT, named};
+        let line = "mouthFrown_L-80|mouthFrownRight&20|cheekPuff-50|tongueOut-100|mouthSmile_L-90|mouthSmile_R-10";
+        let face = face_of_iphone(line, false).unwrap();
+        assert!((face.more.fine[FROWN_LEFT] - 0.8).abs() < 1e-6 && (face.more.fine[FROWN_RIGHT] - 0.2).abs() < 1e-6, "{face:?}");
+        assert!((face.more.fine[named("cheekPuff").unwrap()] - 0.5).abs() < 1e-6 && face.more.fine[named("tongueOut").unwrap()] == 1.0);
+        assert!((face.smile - 0.5).abs() < 1e-6 && (face.more.smile_skew - 0.4).abs() < 1e-6);
+        let mirrored = face_of_iphone(line, true).unwrap();
+        assert!((mirrored.more.fine[FROWN_RIGHT] - 0.8).abs() < 1e-6 && (mirrored.more.smile_skew + 0.4).abs() < 1e-6);
     }
 
     #[test]

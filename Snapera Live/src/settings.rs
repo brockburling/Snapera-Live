@@ -133,6 +133,7 @@ pub struct AvatarTracking {
     pub body_gain: f32,
     pub brows: bool,
     pub smile: bool,
+    pub fine: bool,
     pub face_gain: f32,
     pub mouth_follows_shape: bool,
     pub gaze: bool,
@@ -163,6 +164,7 @@ impl AvatarTracking {
             body_gain: t.body_gain,
             brows: t.brows,
             smile: t.smile,
+            fine: t.fine,
             face_gain: t.face_gain,
             mouth_follows_shape: t.mouth_follows_shape,
             gaze: t.gaze,
@@ -186,6 +188,7 @@ impl AvatarTracking {
         t.body_gain = self.body_gain;
         t.brows = self.brows;
         t.smile = self.smile;
+        t.fine = self.fine;
         t.face_gain = self.face_gain;
         t.mouth_follows_shape = self.mouth_follows_shape;
         t.gaze = self.gaze;
@@ -462,6 +465,9 @@ pub struct TrackingSettings {
     pub brows: bool,
     /// Carry your smile onto the avatar (if it has a smile shape).
     pub smile: bool,
+    /// Carry the finer parts of your face onto the avatar: a crooked
+    /// smile, a frown, wide eyes, puffed cheeks… (where it has the shapes).
+    pub fine: bool,
     /// Multiplies how strongly brows and smile show.
     pub face_gain: f32,
     /// A wide or pursed mouth picks the avatar's mouth shape (camera-driven
@@ -502,6 +508,7 @@ impl Default for TrackingSettings {
             threads: 0,
             brows: true,
             smile: true,
+            fine: true,
             face_gain: 1.0,
             mouth_follows_shape: true,
             gaze: true,

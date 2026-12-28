@@ -45,6 +45,14 @@
 - **Face tracking seen on real avatars** (0.28.0): brows, smile and eye
   direction checked on VRoid's sample avatar and on Seed-san; VRoid's shape
   names recognised, and eyes kept within the avatar's own range.
+- **The finer face** (1.18.0, built from Create's chat at the user's
+  word: "full capabilities compared to other vtube apps"): frown,
+  one-sided smile and brows, mouth to a side and wide eyes from the
+  webcam; all of ARKit's other shapes passed through from an iPhone or
+  VMC (`face_more.rs`). To be seen on a real face. Next in the same
+  direction: cheek puff and tongue from the webcam need a different
+  model (MediaPipe's blendshape model); Create giving its avatars more
+  of these shapes; the face-shape editor offering them by hand.
 - **YouTube chat by Google's pushed stream** (0.28.0): gRPC, with asking
   every 15 seconds as the fallback. Still to be seen with a live broadcast.
 - **Spout without the copy with any upscaler** (0.28.0): it turned out not

@@ -5637,6 +5637,14 @@ fn tracking_section(
                 meter(ui, l, smile);
             });
             missing(ui, has_smile, "This avatar has no smile shape for the mouth alone.");
+            row(ui, l, "Finer face", |ui| {
+                toggle(ui, l, &mut tracking.fine);
+                ui.label(
+                    RichText::new("A crooked smile, a frown, wide eyes; from a phone also cheeks, tongue and more")
+                        .color(l.text_faint)
+                        .small(),
+                );
+            });
             slider_row(ui, l, "Strength", &mut tracking.face_gain, 0.2..=3.0, "×", 2);
             row(ui, l, "Mouth shape", |ui| {
                 toggle(ui, l, &mut tracking.mouth_follows_shape);

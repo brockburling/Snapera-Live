@@ -29,6 +29,8 @@ Tracking
 - Follows your face, hands and fingers from one ordinary webcam. No
   headset, no phone app, no extra hardware.
 - Moves the avatar's mouth to your voice, consonants included.
+- Brows, smiles, frowns and where you look, each side of the face on
+  its own. An iPhone adds cheeks, tongue and the rest of what it sees.
 - Leans and turns the avatar with your head.
 - Hand calibration for your desk and camera, and poses you can set for
   the arms and body.
@@ -119,6 +121,8 @@ them on. They might work, half work, or not work. If you try one, please
 - VR headsets through SteamVR (head and controllers)
 - VMC in and out, for body trackers and other tracking programs
 - iPhone face tracking through the iFacialMocap app
+- The finer face (frown, crooked smile, mouth to a side, wide eyes):
+  not yet tried on a real face
 - Hotkeys pressed while another program has the keyboard
 - The Stream Deck plugin (no Stream Deck here to try it on)
 - Kick follows, subs and gifted subs (Kick chat commands do work)

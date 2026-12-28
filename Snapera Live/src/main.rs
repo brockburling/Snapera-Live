@@ -45,6 +45,7 @@ mod handrig;
 mod hands;
 mod animation;
 mod backdrop;
+mod face_more;
 mod faceshapes;
 mod remote;
 mod steamvr;

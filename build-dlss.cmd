@@ -9,4 +9,6 @@ rem A full Vulkan SDK or an installed LLVM on this PC is used if there is one.
 if not defined VULKAN_SDK set "VULKAN_SDK=%ROOT%third_party\Vulkan-Headers"
 if not defined LIBCLANG_PATH if not exist "%ProgramFiles%\LLVM\bin\libclang.dll" set "LIBCLANG_PATH=%ROOT%third_party\libclang"
 cd /d "%ROOT%"
+rem Builds go in the "snt" folder here, whatever else is set on this PC.
+set "CARGO_TARGET_DIR=%~dp0snt"
 cargo build --release --features snapera-live/dlss %*
