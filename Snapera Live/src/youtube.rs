@@ -315,8 +315,16 @@ impl Session {
     }
 
     fn run(&self, refresh: String) -> Result<(), String> {
-        // The kept token if it still works, else a new code.
-        let kept = if refresh.is_empty() { None } else { self.refresh(&refresh).ok() };
+        // The kept sign-in if Google still takes it, else a new code. (Not
+        // reaching Google is no reason to ask for a code: it's tried again.)
+        let kept = if refresh.is_empty() {
+            None
+        } else {
+            match self.renew(&refresh) {
+                Ok(kept) => kept,
+                Err(Stopped) => return Ok(()),
+            }
+        };
         let mut tokens = match kept {
             Some(tokens) => tokens,
             None => match self.sign_in() {
@@ -337,35 +345,35 @@ impl Session {
             }
             // An access token lasts about an hour.
             if tokens.until.saturating_duration_since(Instant::now()) < Duration::from_secs(120) {
-                match self.refresh(&tokens.refresh) {
-                    Ok(new) => {
+                match self.renew(&tokens.refresh) {
+                    Ok(Some(new)) => {
                         tokens = new;
                         self.keep(&tokens, &channel);
                     }
-                    Err((gone, why)) if gone || failures > 3 => {
-                        return Err(format!(
-                            "Google wants a new sign-in ({why}). Sign in again. While Snapera's YouTube sign-in is \
-                             still in Google's testing stage, that's every 7 days."
-                        ));
+                    Ok(None) => {
+                        return Err(
+                            "Google wants a new sign-in. Sign in again. While Snapera's YouTube sign-in is still in \
+                             Google's testing stage, that's every 7 days."
+                                .into(),
+                        );
                     }
-                    Err(_) => {
-                        failures += 1;
-                        self.youtube.set(self.mine, Status::Reconnecting);
-                        if self.wait(Duration::from_secs(u64::from(failures.min(6)) * 5)).is_err() {
-                            return Ok(());
-                        }
-                        continue;
-                    }
+                    Err(Stopped) => return Ok(()),
                 }
             }
             let found = match self.live_chat(&tokens.access) {
                 Ok(found) => found,
                 Err(ChatEnd::Failed(why)) => return Err(why),
-                Err(ChatEnd::Token) => {
+                // (One turned down again and again is waited with, below:
+                // every look costs units.)
+                Err(ChatEnd::Token) if failures == 0 => {
+                    failures = 1;
                     tokens.until = Instant::now();
                     continue;
                 }
                 Err(end) => {
+                    if matches!(end, ChatEnd::Token) {
+                        tokens.until = Instant::now();
+                    }
                     failures += 1;
                     warn!("YouTube: {end:?}; trying again");
                     self.youtube.set(self.mine, Status::Reconnecting);
@@ -375,8 +383,8 @@ impl Session {
                     continue;
                 }
             };
+            failures = 0;
             let Some(id) = found else {
-                failures = 0;
                 empty_looks += 1;
                 self.youtube.set(self.mine, Status::Waiting { channel: channel.clone() });
                 if self.wait(look_wait(self.pace.look, empty_looks)).is_err() {
@@ -478,6 +486,29 @@ impl Session {
         tokens_of(&got, Some(refresh)).ok_or_else(|| (false, "Google's answer had no token".to_owned()))
     }
 
+    /// Renews the kept sign-in, trying for as long as Google can't be
+    /// reached. `Ok(None)`: Google says it's no longer good.
+    fn renew(&self, refresh: &str) -> Result<Option<Tokens>, Stopped> {
+        let mut tries = 0u64;
+        loop {
+            match self.refresh(refresh) {
+                Ok(tokens) => return Ok(Some(tokens)),
+                Err((true, why)) => {
+                    warn!("YouTube: the kept sign-in is no longer good ({why})");
+                    return Ok(None);
+                }
+                Err((false, why)) => {
+                    tries += 1;
+                    if tries == 1 {
+                        warn!("YouTube: Google couldn't be reached ({why}); trying again");
+                    }
+                    self.youtube.set(self.mine, Status::Reconnecting);
+                    self.wait(Duration::from_secs((tries * 5).min(30)))?;
+                }
+            }
+        }
+    }
+
     /// The device code way. `Err(None)`: stopped.
     fn sign_in(&self) -> Result<Tokens, Option<String>> {
         let start = self
@@ -516,6 +547,8 @@ impl Session {
                 }
                 // Not typed in yet.
                 Err((_, why)) if why.contains("authorization_pending") => {}
+                // (Not reached this time: the code is still good.)
+                Err((0, _)) => {}
                 Err((_, why)) if why.contains("slow_down") => every += Duration::from_secs(2),
                 Err((_, why)) if why.contains("access_denied") => {
                     return Err(Some(
@@ -1228,6 +1261,24 @@ mod tests {
         let looks = |asked: &Arc<Mutex<Vec<String>>>| asked.lock().unwrap().iter().filter(|a| a.contains("liveBroadcasts")).count();
         let before = looks(&asked);
         assert!(wait_for(|| looks(&asked) > before));
+        youtube.disconnect();
+    }
+
+    #[test]
+    fn not_reaching_google_keeps_the_sign_in() {
+        // (An address nothing listens at.)
+        let taken = TcpListener::bind("127.0.0.1:0").unwrap();
+        let nowhere = format!("http://{}", taken.local_addr().unwrap());
+        drop(taken);
+        let endpoints = Endpoints { oauth: nowhere.clone(), api: nowhere.clone(), push: nowhere };
+        let youtube = YouTube::default();
+        let settings = YouTubeSettings { refresh_token: "kept".into(), ..Default::default() };
+        youtube.start(&settings, StreamEvents::default(), endpoints, quick());
+        assert!(wait_for(|| youtube.status() == Status::Reconnecting), "{:?}", youtube.status());
+        // It keeps trying with the sign-in it has: no code, no failure.
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(youtube.status(), Status::Reconnecting);
+        assert_eq!(youtube.0.signed_in.lock().unwrap().clone(), None);
         youtube.disconnect();
     }
 

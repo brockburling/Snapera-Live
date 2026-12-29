@@ -16,7 +16,7 @@
 
 use tract_onnx::prelude::*;
 
-use crate::tracking::{Plan, Roi, SmallFrame, load_model, sample};
+use crate::tracking::{Plan, Roi, SmallFrame, crop, load_model};
 
 static PALM_ONNX: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../assets/models/palm_detection.onnx"));
 static HAND_ONNX: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../assets/models/hand_landmark.onnx"));
@@ -216,15 +216,7 @@ impl HandTracker {
         let side = w.max(h);
         let (x0, y0) = ((w - side) / 2.0, (h - side) / 2.0);
         let scale = side / PALM_SIZE as f32;
-        for y in 0..PALM_SIZE {
-            for x in 0..PALM_SIZE {
-                let rgb = sample(frame, x0 + (x as f32 + 0.5) * scale, y0 + (y as f32 + 0.5) * scale);
-                let i = (y * PALM_SIZE + x) * 3;
-                for (dst, value) in self.palm_input[i..i + 3].iter_mut().zip(rgb) {
-                    *dst = value / 255.0;
-                }
-            }
-        }
+        crop(frame, &Roi::square(x0, y0, side), PALM_SIZE, &mut self.palm_input);
         let input = Tensor::from_shape(&[1, PALM_SIZE, PALM_SIZE, 3], &self.palm_input)?;
         let outputs = self.palm.run(tvec!(input.into_tvalue()))?;
         let boxes = outputs[0].to_plain_array_view::<f32>()?;
@@ -270,16 +262,7 @@ impl HandTracker {
         if !(roi.size.is_finite() && roi.size > 12.0) {
             return Ok(None);
         }
-        for y in 0..HAND_SIZE {
-            for x in 0..HAND_SIZE {
-                let (fx, fy) = roi.point((x as f32 + 0.5) / HAND_SIZE as f32, (y as f32 + 0.5) / HAND_SIZE as f32);
-                let rgb = sample(frame, fx, fy);
-                let i = (y * HAND_SIZE + x) * 3;
-                for (dst, value) in self.hand_input[i..i + 3].iter_mut().zip(rgb) {
-                    *dst = value / 255.0;
-                }
-            }
-        }
+        crop(frame, roi, HAND_SIZE, &mut self.hand_input);
         let input = Tensor::from_shape(&[1, HAND_SIZE, HAND_SIZE, 3], &self.hand_input)?;
         let outputs = self.hand.run(tvec!(input.into_tvalue()))?;
         let first = |i: usize| -> TractResult<f32> {
@@ -300,7 +283,11 @@ impl HandTracker {
             world: [[0.0; 3]; JOINTS],
             right_score: first(2)?,
         };
-        for (i, (p, w)) in points.iter().copied().collect::<Vec<_>>().chunks(3).zip(world.iter().copied().collect::<Vec<_>>().chunks(3)).enumerate() {
+        let flat = |v: &[f32], i: usize| [v[i * 3], v[i * 3 + 1], v[i * 3 + 2]];
+        let points = points.as_slice().ok_or_else(|| TractError::msg("hand points aren't contiguous"))?;
+        let world = world.as_slice().ok_or_else(|| TractError::msg("hand points aren't contiguous"))?;
+        for i in 0..JOINTS {
+            let (p, w) = (flat(points, i), flat(world, i));
             let (fx, fy) = roi.point(p[0] / HAND_SIZE as f32, p[1] / HAND_SIZE as f32);
             found.image[i] = [fx, fy, p[2] * crop_to_frame];
             // The crop is turned; the joints in metres go back to the picture's axes.

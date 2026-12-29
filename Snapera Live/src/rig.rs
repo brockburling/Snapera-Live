@@ -274,13 +274,12 @@ fn rotation_in_root(
     }
 }
 
-/// Eases the displayed pose toward the newest tracking result, or back to
-/// neutral when no face is tracked.
+/// How often a held test face swings (seconds; see `test_face`).
+static SWING: std::sync::Mutex<f32> = std::sync::Mutex::new(0.0);
+
 /// Developer check: a face held a given way without a camera, as in
 /// `SNAPERA_TEST_FACE="brow=1,smile=1,gaze_x=-1,yaw=0.3"` (anything left
 /// out is at rest), to see what an avatar does with it.
-static SWING: std::sync::Mutex<f32> = std::sync::Mutex::new(0.0);
-
 fn test_face() -> Option<FacePose> {
     use std::sync::OnceLock;
     static FACE: OnceLock<Option<FacePose>> = OnceLock::new();
@@ -327,6 +326,8 @@ fn test_face() -> Option<FacePose> {
     })
 }
 
+/// Eases the displayed pose toward the newest tracking result, or back to
+/// neutral when no face is tracked.
 fn follow_tracking(
     time: Res<Time>,
     tracking: Res<Tracking>,
@@ -337,9 +338,7 @@ fn follow_tracking(
     let mut state = tracking.0.state();
     // A face tracked by another program or a phone (see `remote`) comes
     // before the webcam's while it arrives.
-    if (settings.remote.vmc_in || settings.remote.iphone || settings.remote.steamvr)
-        && let Some(face) = remote.face()
-    {
+    if let Some(face) = remote.face_for(&settings.remote) {
         state.pose = face;
         state.tracking = true;
     }
@@ -568,6 +567,7 @@ pub(crate) fn arm_bones(side: Side) -> ([BoneName; 3], [[BoneName; 3]; 5]) {
 /// The turns hand tracking gives an arm's bones (with how much they count),
 /// added to `out`. `at` gives a bone's rest position in the avatar's space;
 /// `carried` is the turn of the body above the arm.
+#[allow(clippy::too_many_arguments)]
 fn hand_turns(
     shown: &mut ShownHand,
     side: Side,
@@ -668,6 +668,7 @@ fn follow_voice(
     mic: Res<Mic>,
     tracking: Res<Tracking>,
     settings: Res<AppSettings>,
+    remote: Res<crate::remote::Remote>,
     mut shown: ResMut<ShownVoice>,
 ) {
     let v = &settings.voice;
@@ -678,7 +679,7 @@ fn follow_voice(
         return;
     }
     let heard = mic.voice();
-    let face_tracked = tracking.0.state().tracking && settings.tracking.enabled;
+    let face_tracked = settings.tracking.enabled && (tracking.0.state().tracking || remote.face_for(&settings.remote).is_some());
     ease_voice(&mut shown, heard, v.mode, face_tracked, time.delta_secs());
     // Consonants: quick to show, a little slower to go, and only while the
     // voice has the mouth.
@@ -1057,13 +1058,15 @@ fn pose_bones(
         }
     }
     let pose = &settings.pose;
-    // A bone's turn from the pose alone.
+    // A bone's turn from the pose alone. (Those set by hand are looked up
+    // by name once a frame: collision asks for them hundreds of times.)
+    let by_hand: Vec<(BoneName, Quat)> = bones
+        .iter()
+        .filter_map(|(_, bone, _)| pose.bones.get(&bone_name(bone.name)).map(|[x, y, z]| (bone.name, deg(*x, *y, *z))))
+        .collect();
     let posed = |name: BoneName| {
         let q = quick_pose(name, pose).unwrap_or(Quat::IDENTITY);
-        match pose.bones.get(&bone_name(name)) {
-            Some([x, y, z]) => deg(*x, *y, *z) * q,
-            None => q,
-        }
+        by_hand.iter().find(|(bone, _)| *bone == name).map_or(q, |(_, turn)| *turn * q)
     };
     // Collision: how much of the tracked lean and head turn the avatar can
     // take before its body, or what it wears (headphones), comes too close

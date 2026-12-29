@@ -258,6 +258,12 @@ impl Remote {
         a.face.filter(|_| a.face_at.is_some_and(|at| at.elapsed() < FRESH))
     }
 
+    /// The same, if any of these is turned on (one just turned off can have
+    /// sent a face a moment ago).
+    pub fn face_for(&self, settings: &RemoteSettings) -> Option<FacePose> {
+        (settings.vmc_in || settings.iphone || settings.steamvr).then(|| self.face()).flatten()
+    }
+
     /// Whether bone turns are arriving.
     pub fn has_bones(&self) -> bool {
         self.lock().bones_at.is_some_and(|at| at.elapsed() < FRESH)
@@ -349,11 +355,11 @@ pub fn face_of_iphone(line: &str, mirror: bool) -> Option<FacePose> {
                 *slot = value.trim().parse().unwrap_or(0.0);
             }
             any = true;
-        } else if let Some((name, value)) = part.rsplit_once('&').or(part.rsplit_once('-')) {
-            if let Ok(value) = value.trim().parse::<f32>() {
-                shapes.insert(name.trim().to_lowercase(), (value / 100.0).clamp(0.0, 1.0));
-                any = true;
-            }
+        } else if let Some((name, value)) = part.rsplit_once('&').or(part.rsplit_once('-'))
+            && let Ok(value) = value.trim().parse::<f32>()
+        {
+            shapes.insert(name.trim().to_lowercase(), (value / 100.0).clamp(0.0, 1.0));
+            any = true;
         }
     }
     if !any {

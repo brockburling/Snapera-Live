@@ -20,7 +20,7 @@ pub const NEEDS: &str = "5.0";
 
 macro_rules! plugin_file {
     ($name:literal) => {
-        ($name, include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../stream-deck/com.snapera.live.sdPlugin/", $name)).as_slice())
+        ($name, include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/stream-deck/com.snapera.live.sdPlugin/", $name)).as_slice())
     };
 }
 

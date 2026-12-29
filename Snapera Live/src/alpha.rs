@@ -327,8 +327,8 @@ fn params_bytes(
         flag(has_motion),
     ];
     let mut bytes = [0u8; PARAMS_BYTES];
-    for (slot, value) in bytes.chunks_exact_mut(4).zip(values) {
-        slot.copy_from_slice(&value.to_le_bytes());
+    for (slot, value) in bytes.as_chunks_mut::<4>().0.iter_mut().zip(values) {
+        *slot = value.to_le_bytes();
     }
     bytes
 }

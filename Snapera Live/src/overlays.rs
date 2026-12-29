@@ -85,7 +85,11 @@ pub fn hooked() -> Vec<String> {
         return Vec::new();
     }
     modules.truncate((needed as usize / size_of::<isize>()).min(modules.len()));
-    let ours = std::env::current_exe().ok().and_then(|e| e.parent().map(|p| p.to_string_lossy().to_lowercase()));
+    // (AMD's and NVIDIA's files are in `assets`, which isn't always beside
+    // the program.)
+    let beside = std::env::current_exe().ok().and_then(|e| e.parent().map(std::path::Path::to_path_buf));
+    let assets = snapera_shared::paths::tidy(&snapera_shared::paths::assets_dir());
+    let ours: Vec<String> = beside.into_iter().chain([assets]).map(|p| p.to_string_lossy().to_lowercase()).collect();
     let windows = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".into()).to_lowercase();
     let mut out = Vec::new();
     for module in modules {
@@ -93,7 +97,7 @@ pub fn hooked() -> Vec<String> {
         // SAFETY: the buffer and its length are given.
         let len = unsafe { GetModuleFileNameW(module, name.as_mut_ptr(), name.len() as u32) } as usize;
         let path = String::from_utf16_lossy(&name[..len.min(name.len())]);
-        if is_outside(&path, &windows, ours.as_deref()) {
+        if is_outside(&path, &windows, &ours) {
             out.push(path);
         }
     }
@@ -108,11 +112,11 @@ pub fn hooked() -> Vec<String> {
 }
 
 /// Whether a loaded file is another program's (see [`hooked`]).
-fn is_outside(path: &str, windows: &str, ours: Option<&str>) -> bool {
+fn is_outside(path: &str, windows: &str, ours: &[String]) -> bool {
     let low = path.to_lowercase();
     !(low.is_empty()
         || low.starts_with(windows)
-        || ours.is_some_and(|o| low.starts_with(o))
+        || ours.iter().any(|o| low.starts_with(o.as_str()))
         || low.contains("\\nvidia corporation\\")
         || low.contains("\\nvidia\\")
         || low.contains("\\amd\\")
@@ -125,7 +129,8 @@ mod tests {
 
     #[test]
     fn tells_other_programs_files_from_its_own() {
-        let (windows, ours) = ("c:\\windows", Some("c:\\program files\\snapera live"));
+        let (windows, ours) = ("c:\\windows", &["c:\\program files\\snapera live".to_owned(), "d:\\snapera\\assets".to_owned()]);
+        assert!(!is_outside("D:\\Snapera\\assets\\fsr\\amd_fidelityfx_loader_vk.dll", windows, ours));
         assert!(is_outside("C:\\Program Files (x86)\\Overwolf\\0.317.0.19\\OWClient.dll", windows, ours));
         assert!(is_outside("C:\\ProgramData\\obs-studio-hook\\graphics-hook64.dll", windows, ours));
         assert!(!is_outside("C:\\Windows\\System32\\vulkan-1.dll", windows, ours));

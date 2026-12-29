@@ -10,8 +10,6 @@
 /settings/
 # The itch.io download that package.cmd makes.
 /dist/
-# Old and unused files kept as a backup (the dev settings hold sign-in tokens).
-/old files/
 # Keys and secrets for Snapera's own sign-ins (see secrets.env.example).
 /secrets.env
 # People's own library (it lives in Documents\Snapera since Live 1.1) and
@@ -30,7 +28,6 @@
 /CREATE_SETUP.md
 /run-create.cmd
 /package-create.cmd
-/assets/icon/snapera-create*
 # Working notes for the AI coding sessions, and the keys template: kept on this PC only.
 /CLAUDE.md
 /Snapera Create/CLAUDE.md

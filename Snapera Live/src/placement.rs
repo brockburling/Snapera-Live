@@ -13,6 +13,7 @@
 
 use std::time::{Duration, Instant};
 
+use bevy::ecs::system::NonSendMarker;
 use bevy::prelude::*;
 use bevy::window::{Monitor, MonitorSelection, PrimaryWindow, WindowPosition};
 
@@ -42,6 +43,43 @@ pub fn at_start(window: &mut Window, saved: &WindowPlace) {
     if saved.maximized {
         window.set_maximized(true);
     }
+}
+
+/// Developer check: a place on the monitor `SNAPERA_TEST_MONITOR` says.
+#[cfg(windows)]
+pub fn test_monitor() -> Option<WindowPlace> {
+    use windows::Win32::Foundation::{LPARAM, RECT};
+    use windows::Win32::Graphics::Gdi::{EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO, MONITORINFOEXW};
+    use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext};
+    use windows::core::BOOL;
+    unsafe extern "system" fn each(monitor: HMONITOR, _: HDC, _: *mut RECT, all: LPARAM) -> BOOL {
+        // SAFETY: `all` is the list below, alive while the monitors are gone
+        // through; the information is written into a value that lives here.
+        unsafe {
+            let mut info = MONITORINFOEXW { monitorInfo: MONITORINFO { cbSize: size_of::<MONITORINFOEXW>() as u32, ..Default::default() }, ..Default::default() };
+            if GetMonitorInfoW(monitor, (&raw mut info).cast()).as_bool() {
+                let all = &mut *(all.0 as *mut Vec<(String, RECT)>);
+                all.push((String::from_utf16_lossy(&info.szDevice).trim_end_matches('\0').to_owned(), info.monitorInfo.rcWork));
+            }
+        }
+        true.into()
+    }
+    let wanted = std::env::var("SNAPERA_TEST_MONITOR").ok()?;
+    let mut all: Vec<(String, RECT)> = Vec::new();
+    // SAFETY: calls `each` with the list above, before this returns.
+    unsafe {
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        let _ = EnumDisplayMonitors(None, None, Some(each), LPARAM((&raw mut all) as isize));
+    }
+    eprintln!("Monitors: {all:?}");
+    let at = all.iter().find(|(name, _)| name.trim_start_matches(r"\\.\DISPLAY") == wanted)?.1;
+    let (width, height) = ((at.right - at.left - 80).clamp(640, 1600), (at.bottom - at.top - 120).clamp(400, 1150));
+    Some(WindowPlace { x: at.left + 40, y: at.top + 60, width: width as u32, height: height as u32, maximized: false, known: true })
+}
+
+#[cfg(not(windows))]
+pub fn test_monitor() -> Option<WindowPlace> {
+    None
 }
 
 /// Whether enough of a window at `place` (its top edge, to grab it by) is on
@@ -85,6 +123,9 @@ fn onto_a_monitor(
 
 /// Saves the window's place once it has settled.
 fn remember(
+    // (Only the main thread knows the window itself: on another one, it's
+    // never maximized.)
+    _main_thread: NonSendMarker,
     mut settings: ResMut<AppSettings>,
     windows: Query<(Entity, &Window), With<PrimaryWindow>>,
     mut seen: Local<Option<(WindowPlace, Instant)>>,

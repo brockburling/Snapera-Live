@@ -219,7 +219,7 @@ pub(crate) fn shrunk(src: &[u8], w: u32, h: u32, stride: usize, to: (u32, u32)) 
         let y1 = (y0 + 1).min(h - 1);
         let (top, bottom) = (&src[y0 * stride..], &src[y1 * stride..]);
         let row = &mut out[y * tw * 4..(y + 1) * tw * 4];
-        for (x, px) in row.chunks_exact_mut(4).enumerate() {
+        for (x, px) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
             let fx = (x * step_x + step_x / 2).saturating_sub(128);
             let (x0, wx) = ((fx >> 8).min(w - 1), fx & 255);
             let x1 = (x0 + 1).min(w - 1);

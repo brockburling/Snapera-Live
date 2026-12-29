@@ -40,8 +40,9 @@ fn set(f: impl FnOnce(&mut Status)) {
     }
 }
 
-/// Puts the splash up (once). Does nothing where there's no splash.
-pub fn show() {
+/// Puts the splash up (once), on the monitor the window was last on (`over`),
+/// or the main one. Does nothing where there's no splash.
+pub fn show(over: Option<crate::settings::WindowPlace>) {
     if let Ok(mut s) = STATUS.lock() {
         if s.is_some() {
             return;
@@ -50,8 +51,10 @@ pub fn show() {
     }
     #[cfg(windows)]
     {
-        let _ = std::thread::Builder::new().name("splash".into()).spawn(win::run);
+        let _ = std::thread::Builder::new().name("splash".into()).spawn(move || win::run(over));
     }
+    #[cfg(not(windows))]
+    let _ = over;
 }
 
 /// What's loading now, and how far along (0 to 1) the whole start is.
@@ -99,6 +102,7 @@ pub fn loading_stage(avatar_loading: bool, props: Option<(usize, usize)>, frames
     None
 }
 
+#[allow(clippy::too_many_arguments)]
 fn follow_loading(
     frames: Res<FrameCount>,
     time: Res<Time<Real>>,
@@ -150,22 +154,23 @@ impl Plugin for SplashPlugin {
 mod win {
     use std::cell::RefCell;
 
-    use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, WPARAM};
+    use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
     use windows::Win32::Graphics::Dwm::{DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmSetWindowAttribute};
     use windows::Win32::Graphics::Gdi::{
-        AddFontMemResourceEx, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BeginPaint, BitBlt, CLEARTYPE_QUALITY,
+        AddFontMemResourceEx, BI_RGB, GetMonitorInfoW, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromRect, BITMAPINFO, BITMAPINFOHEADER, BeginPaint, BitBlt, CLEARTYPE_QUALITY,
         CLIP_DEFAULT_PRECIS, CreateCompatibleDC, CreateDIBSection, CreateFontW, DEFAULT_CHARSET, DIB_RGB_COLORS,
         DeleteDC, DeleteObject, EndPaint, HFONT, InvalidateRect, OUT_DEFAULT_PRECIS, PAINTSTRUCT, SRCCOPY,
         SelectObject, SetBkMode, SetTextAlign, SetTextColor, TA_LEFT, TA_RIGHT, TA_TOP, TRANSPARENT, TextOutW,
     };
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::HiDpi::{
-        DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForSystem, SetProcessDpiAwarenessContext,
+        DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForMonitor, GetDpiForSystem, MDT_EFFECTIVE_DPI,
+        SetProcessDpiAwarenessContext,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, GetSystemMetrics, IDC_ARROW,
-        LoadCursorW, LoadIconW, MSG, PostQuitMessage, RegisterClassW, SM_CXSCREEN, SM_CYSCREEN, SetTimer, TranslateMessage,
-        WM_DESTROY, WM_ERASEBKGND, WM_PAINT, WM_TIMER, WNDCLASSW, WS_EX_APPWINDOW, WS_POPUP, WS_VISIBLE,
+        CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, IDC_ARROW,
+        LoadCursorW, LoadIconW, MSG, PostQuitMessage, RegisterClassW, SetTimer, TranslateMessage,
+        WM_DESTROY, WM_ERASEBKGND, WM_PAINT, WM_TIMER, WNDCLASSW, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_POPUP, WS_VISIBLE,
     };
     use windows::core::w;
 
@@ -191,15 +196,33 @@ mod win {
         static PAINTER: RefCell<Option<Painter>> = const { RefCell::new(None) };
     }
 
-    pub fn run() {
+    pub fn run(over: Option<crate::settings::WindowPlace>) {
         // SAFETY: plain Win32 calls on this thread's own window; every
         // pointer handed over lives for the call.
         unsafe {
             // Sharp on high-DPI screens. (Bevy's window asks for the same
             // later; a second ask is refused, harmlessly.)
             let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-            let scale = GetDpiForSystem() as f32 / 96.0;
-            let (screen_w, screen_h) = (GetSystemMetrics(SM_CXSCREEN) as f32, GetSystemMetrics(SM_CYSCREEN) as f32);
+            // (No place known yet, or one that's on no monitor now: the
+            // main one, which has its corner at 0, 0.)
+            let place = over.map_or(RECT { left: 0, top: 0, right: 1, bottom: 1 }, |w| RECT {
+                left: w.x,
+                top: w.y,
+                right: w.x + w.width as i32,
+                bottom: w.y + w.height as i32,
+            });
+            let monitor = MonitorFromRect(&place, MONITOR_DEFAULTTOPRIMARY);
+            let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+            if !GetMonitorInfoW(monitor, &mut info).as_bool() {
+                return;
+            }
+            let screen = info.rcMonitor;
+            let (mut dpi, mut dpi_y) = (0, 0);
+            if GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi, &mut dpi_y).is_err() || dpi == 0 {
+                dpi = GetDpiForSystem();
+            }
+            let scale = dpi as f32 / 96.0;
+            let (screen_w, screen_h) = ((screen.right - screen.left) as f32, (screen.bottom - screen.top) as f32);
             let mut width = DESIGN.0 * scale;
             let fit = (screen_w * 0.6 / width).min(screen_h * 0.6 / (DESIGN.1 * scale)).min(1.0);
             width *= fit;
@@ -210,7 +233,7 @@ mod win {
             let Ok(art) = image::load_from_memory_with_format(super::ART, image::ImageFormat::Png) else { return };
             let art = image::imageops::resize(&art.to_rgba8(), width as u32, height as u32, image::imageops::FilterType::Triangle);
             let mut base = art.into_raw();
-            for px in base.chunks_exact_mut(4) {
+            for px in base.as_chunks_mut::<4>().0 {
                 px.swap(0, 2); // RGBA to BGRA
             }
 
@@ -261,12 +284,13 @@ mod win {
             };
             RegisterClassW(&class);
             let Ok(hwnd) = CreateWindowExW(
-                WS_EX_APPWINDOW,
+                // (Started for a test, it leaves the keyboard where it is.)
+                if crate::devshot::testing() { WS_EX_APPWINDOW | WS_EX_NOACTIVATE } else { WS_EX_APPWINDOW },
                 w!("SnaperaLiveSplash"),
                 w!("Snapera Live"),
                 WS_POPUP | WS_VISIBLE,
-                ((screen_w as i32) - width) / 2,
-                ((screen_h as i32) - height) / 2,
+                screen.left + ((screen_w as i32) - width) / 2,
+                screen.top + ((screen_h as i32) - height) / 2,
                 width,
                 height,
                 None,
@@ -427,7 +451,7 @@ mod tests {
 
     #[test]
     fn the_bar_never_goes_back() {
-        show();
+        show(None);
         stage("A", 0.5);
         stage("B", 0.3);
         let s = STATUS.lock().unwrap().clone().unwrap();

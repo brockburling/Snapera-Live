@@ -10,8 +10,15 @@
 pub mod bodymap;
 pub mod browse;
 pub mod faceshapes;
+pub mod frame;
+#[cfg(test)]
+mod look_tests;
+pub mod pages;
 pub mod panel;
+pub mod preview;
 pub mod wizard;
+#[cfg(test)]
+mod wording_tests;
 pub use snapera_shared::look::{theme, widgets};
 
 use snapera_shared::link;
@@ -74,6 +81,9 @@ fn setup_ui_camera(mut commands: Commands) {
             clear_color: ClearColorConfig::Custom(Color::BLACK),
             ..default()
         },
+        // (The panel smooths its own edges; Bevy's smoothing would only
+        // take graphics memory.)
+        Msaa::Off,
         PrimaryEguiContext,
     ));
     info!("Press F1 to hide the controls and show only the output (for OBS).");
@@ -102,16 +112,6 @@ fn share_output_only(panel: Res<Panel>, mut only: ResMut<crate::output::OutputOn
     let now = crate::output::OutputOnly(panel.state.clean);
     if *only != now {
         *only = now;
-    }
-}
-
-/// What to say when Snapera Create couldn't be started: testers don't have
-/// it yet.
-fn create_missing(why: String) -> String {
-    if why.contains("isn't installed") || why.contains("isn't built yet") {
-        "Snapera Create is coming soon: it isn't part of this version yet.".to_owned()
-    } else {
-        why
     }
 }
 
@@ -210,7 +210,7 @@ struct Link<'w, 's> {
     browse_preview_view: Option<Res<'w, crate::browse_preview::PreviewView>>,
     /// When the link with Snapera Create was last looked at, and whether
     /// Create was running then.
-    create: Local<'s, (f64, bool)>,
+    link_checked: Local<'s, f64>,
 }
 
 /// What a scene holds, to tell when it has unsaved changes.
@@ -396,7 +396,7 @@ fn draw_panel(
         browse_preview_view,
         mut scene_saved,
         mut scene_avatar,
-        mut create,
+        mut link_checked,
     } = link;
     // Another avatar: its own scene, pose and placement come with it.
     if scene_avatar.is_empty() {
@@ -446,11 +446,14 @@ fn draw_panel(
     // Snapera Create: avatars it sends are shown right away (once a second,
     // say we're here, and see whether Create is).
     let seconds = time.elapsed_secs_f64();
-    if seconds - create.0 > 1.0 {
-        link::beat(SnaperaApp::Live);
-        create.0 = seconds;
-        create.1 = link::running(SnaperaApp::Create);
-        if let Some(request) = link::take(SnaperaApp::Live)
+    if seconds - *link_checked > 1.0 {
+        *link_checked = seconds;
+        let create = link::around(SnaperaApp::Create);
+        if create {
+            link::beat(SnaperaApp::Live);
+        }
+        if create
+            && let Some(request) = link::take(SnaperaApp::Live)
             && !request.avatar.is_empty()
         {
             *library = library::scan();
@@ -460,9 +463,9 @@ fn draw_panel(
                 } else {
                     settings.avatar.file = request.avatar.clone();
                 }
-                panel.state.link_message = Some(format!("Snapera Create sent {}", request.avatar));
+                panel.state.link_message = Some(format!("Loaded {}", request.avatar));
             } else {
-                panel.state.link_message = Some(format!("Snapera Create sent {}, but it isn't there", request.avatar));
+                panel.state.link_message = Some(format!("Couldn't find {}", request.avatar));
             }
         }
     }
@@ -520,20 +523,19 @@ fn draw_panel(
             browse_preview.show_file(&item, &file);
             panel.state.browse.selected = Some(item);
         }
+        // Open on Home until setup is done, then on the page left last time,
+        // or the one a test asks for (see `devshot`).
+        if settings.home.set_up
+            && let Some(page) = Section::from_name(&settings.home.last_page)
+        {
+            panel.state.section = page;
+        }
         if let Some(name) = crate::devshot::start_section() {
-            panel.state.section = match name.as_str() {
-                "scene" => Section::Props,
-                "camera" => Section::Output,
-                "tracking" => Section::Tracking,
-                "cutouts" => Section::Cutouts,
-                "triggers" | "twitch" => Section::Triggers,
-                "youtube" => Section::Triggers,
-                "vr" => Section::Vr,
-                "browse" => Section::Browse,
-                "output" => Section::Output,
-                "style" | "settings" => Section::Settings,
-                _ => Section::Avatar,
-            };
+            panel.state.section = Section::from_name(&name).unwrap_or(Section::Avatar);
+        }
+        if let Some(tab) = crate::devshot::start_tab() {
+            let section = panel.state.section;
+            panel.state.set_tab(section, tab);
         }
         return;
     }
@@ -576,13 +578,14 @@ fn draw_panel(
         camera_status: &status.status,
         camera_fps: status.fps,
         tracking: tracking.0.state().tracking,
+        other_face: remote.face_for(&settings.remote).is_some(),
         tracking_fps,
         tracking_ms,
         output_fps: stats.fps,
         frame_ms: stats.frame_ms,
         avatars: &library.avatars,
         library_notice: library.notice.as_ref(),
-        browse_preview: if panel.state.section == panel::Section::Browse && browse_preview.is_open() {
+        browse_preview: if panel.state.section == panel::Section::Find && browse_preview.is_open() {
             browse_preview_view
                 .as_ref()
                 .map(|v| (browse_preview.state().1, user_textures.add_image(EguiTextureHandle::Weak(v.image.id()))))
@@ -607,13 +610,14 @@ fn draw_panel(
         upscale: upscale.clone(),
         // (Only built while Browse is open: it copies every result.)
         browse: match panel.state.section {
-            panel::Section::Browse => browse.view(),
+            panel::Section::Find => browse.view(),
             // (Settings shows the sign-ins: without them it said "sign in"
             // to someone signed in.)
             panel::Section::Settings => browse.accounts_view(),
             _ => Default::default(),
         },
         avatar_failed: avatar_failed.0.clone(),
+        avatar_loaded: !bones.by_name.is_empty(),
         avatar_loading: !settings.avatar.file.is_empty()
             && bones.by_name.is_empty()
             && avatar_failed.0.is_none()
@@ -650,6 +654,7 @@ fn draw_panel(
             devices: &mic_status.devices,
             status: &mic_status.status,
             listening: mic_status.listening,
+            waiting: mic_status.waiting,
             db: heard.db,
             level: heard.level,
             vowels: heard.vowels,
@@ -689,13 +694,12 @@ fn draw_panel(
             up: prop_hover.up,
             depth: prop_hover.depth,
         }),
-        create_running: create.1,
         logo: panel.logo.as_ref().map(egui::TextureHandle::id),
     };
 
     // Browse's thumbnails: those that arrived become pictures the panel can
     // draw; those it shows but hasn't got are asked for.
-    if panel.state.section == panel::Section::Browse {
+    if panel.state.section == panel::Section::Find {
         for (url, picture) in browse.take_pictures() {
             let image = egui::ColorImage::from_rgba_unmultiplied(picture.size, &picture.rgba);
             let texture = ctx.load_texture(format!("browse:{url}"), image, egui::TextureOptions::LINEAR);
@@ -705,6 +709,15 @@ fn draw_panel(
             if !panel.state.browse.pictures.contains_key(&item.thumb) {
                 browse.want_picture(&item.thumb);
             }
+        }
+        // Those of earlier searches are let go of (they're kept on the
+        // graphics card, and would only pile up).
+        if !info.browse.searching && panel.state.browse.pictures.len() > info.browse.items.len() + 20 {
+            let looked_at = panel.state.browse.selected.as_ref().map(|i| i.big.clone());
+            let shown: std::collections::HashSet<&str> =
+                info.browse.items.iter().map(|i| i.thumb.as_str()).chain(looked_at.as_deref()).collect();
+            panel.state.browse.pictures.retain(|url, _| shown.contains(url.as_str()));
+            browse.keep_pictures(|url| shown.contains(url));
         }
         // The one being looked at: its bigger picture.
         if let Some(item) = &panel.state.browse.selected
@@ -718,7 +731,7 @@ fn draw_panel(
     let actions = panel::draw(ctx, &mut edited, &mut panel.state, &info);
     prop_hover_request.0 = panel.state.hover_request.take().map(|[x, y]| Vec2::new(x, y));
     // The preview closes (its model goes) when Browse does, or on Close.
-    if browse_preview.is_open() && (panel.state.section != panel::Section::Browse || panel.state.browse.selected.is_none()) {
+    if browse_preview.is_open() && (panel.state.section != panel::Section::Find || panel.state.browse.selected.is_none()) {
         browse_preview.close();
         panel.state.browse.selected = None;
     }
@@ -727,7 +740,7 @@ fn draw_panel(
         selected: panel
             .state
             .selected_prop
-            .filter(|_| !panel.state.clean && panel.state.section == Section::Props && !edited.scene.locked),
+            .filter(|_| !panel.state.clean && panel.state.section == Section::Scene && !edited.scene.locked),
         attaching: panel.state.attaching.is_some() && !edited.scene.locked,
     };
     if *gizmo_request != wanted_gizmo {
@@ -748,22 +761,17 @@ fn draw_panel(
     // The shape being tried in the face-shape editor is held on the avatar
     // (only while that editor is open and showing).
     let trying = crate::faceshapes::ShapePreview(
-        panel.state.face_editor.preview.clone().filter(|_| panel.state.face_editor.open && panel.state.section == Section::Avatar && panel.state.wizard.is_none()),
+        panel.state.face_editor.preview.clone().filter(|_| panel.state.edits_face()),
     );
     if *shape_preview != trying {
         *shape_preview = trying;
     }
-    let editing = panel.state.face_editor.open && panel.state.section == Section::Avatar && panel.state.wizard.is_none();
+    let editing = panel.state.edits_face();
     let testing = crate::faceshapes::FaceTest(panel.state.face_editor.test.filter(|_| editing));
     if *face_test != testing {
         *face_test = testing;
     }
-    // (The setup's camera page shows the webcam too.)
-    let show_webcam = !panel.state.clean
-        && match panel.state.wizard {
-            Some(page) => page == wizard::Page::Camera,
-            None => panel.state.section == Section::Output,
-        };
+    let show_webcam = panel.state.shows_webcam();
     if wanted.0 != show_webcam {
         wanted.0 = show_webcam;
     }
@@ -771,10 +779,10 @@ fn draw_panel(
     // Features switched off don't go online: what's asked of them is
     // dropped, and anything they had open is closed.
     let online = settings.online;
-    if !online.twitch {
+    if !online.twitch && twitch.status() != crate::twitch::Status::Off {
         twitch.disconnect();
     }
-    if !online.youtube {
+    if !online.youtube && youtube.status() != crate::youtube::Status::Off {
         youtube.disconnect();
     }
     if !online.kick && kick.status() != crate::kick::Status::Off {
@@ -817,26 +825,6 @@ fn draw_panel(
                 browse.forget(&file);
                 // Take it out of the scene too.
                 settings.props.retain(|p| p.file != file);
-            }
-            Action::EditInCreate(file) => {
-                let opened = link::send(SnaperaApp::Create, &file).and_then(|()| {
-                    if create.1 { Ok(()) } else { link::start(SnaperaApp::Create) }
-                });
-                let opened = opened.map_err(create_missing);
-                panel.state.link_message = Some(match opened {
-                    Ok(()) => format!("Opening {file} in Snapera Create"),
-                    Err(e) => e,
-                });
-            }
-            Action::NewInCreate => {
-                let opened = link::send(SnaperaApp::Create, "").and_then(|()| {
-                    if create.1 { Ok(()) } else { link::start(SnaperaApp::Create) }
-                });
-                let opened = opened.map_err(create_missing);
-                panel.state.link_message = Some(match opened {
-                    Ok(()) => "Opening Snapera Create for a new avatar".to_owned(),
-                    Err(e) => e,
-                });
             }
             Action::SaveScene(name) => {
                 let scene = SceneSnapshot::of(&settings);
@@ -1054,6 +1042,30 @@ fn draw_panel(
     }
 }
 
+/// Adds Windows' own fonts for Japanese, Korean and Chinese after the
+/// app's, so names in those scripts (an avatar's parts and switches, a
+/// model's title) show as written and not as boxes. Each is used only
+/// for letters the app's font lacks; one that isn't on the PC is left
+/// out.
+fn add_world_fonts(ctx: &bevy_egui::egui::Context) {
+    use bevy_egui::egui::epaint::text::{FontInsert, FontPriority, InsertFontFamily};
+    use bevy_egui::egui::{FontData, FontFamily};
+    let folder = std::path::PathBuf::from(std::env::var_os("WINDIR").unwrap_or_else(|| "C:\\Windows".into())).join("Fonts");
+    // (The first of each that's there.)
+    for (name, files) in [("japanese", &["YuGothM.ttc", "meiryo.ttc", "msgothic.ttc"][..]), ("korean", &["malgun.ttf"][..]), ("chinese", &["msyh.ttc", "simsun.ttc"][..])] {
+        let Some(bytes) = files.iter().find_map(|f| std::fs::read(folder.join(f)).ok()) else { continue };
+        ctx.add_font(FontInsert::new(
+            name,
+            FontData::from_owned(bytes),
+            vec![
+                InsertFontFamily { family: FontFamily::Proportional, priority: FontPriority::Lowest },
+                InsertFontFamily { family: FontFamily::Name(theme::BOLD.into()), priority: FontPriority::Lowest },
+                InsertFontFamily { family: FontFamily::Monospace, priority: FontPriority::Lowest },
+            ],
+        ));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1127,30 +1139,5 @@ mod tests {
             ..ThemeSettings::default()
         };
         assert!((ui_zoom(&fixed, DESIGN_SIZE * 2.0) - 1.2).abs() < 1e-6);
-    }
-}
-
-
-/// Adds Windows' own fonts for Japanese, Korean and Chinese after the
-/// app's, so names in those scripts (an avatar's parts and switches, a
-/// model's title) show as written and not as boxes. Each is used only
-/// for letters the app's font lacks; one that isn't on the PC is left
-/// out.
-fn add_world_fonts(ctx: &bevy_egui::egui::Context) {
-    use bevy_egui::egui::epaint::text::{FontInsert, FontPriority, InsertFontFamily};
-    use bevy_egui::egui::{FontData, FontFamily};
-    let folder = std::path::PathBuf::from(std::env::var_os("WINDIR").unwrap_or_else(|| "C:\\Windows".into())).join("Fonts");
-    // (The first of each that's there.)
-    for (name, files) in [("japanese", &["YuGothM.ttc", "meiryo.ttc", "msgothic.ttc"][..]), ("korean", &["malgun.ttf"][..]), ("chinese", &["msyh.ttc", "simsun.ttc"][..])] {
-        let Some(bytes) = files.iter().find_map(|f| std::fs::read(folder.join(f)).ok()) else { continue };
-        ctx.add_font(FontInsert::new(
-            name,
-            FontData::from_owned(bytes),
-            vec![
-                InsertFontFamily { family: FontFamily::Proportional, priority: FontPriority::Lowest },
-                InsertFontFamily { family: FontFamily::Name(theme::BOLD.into()), priority: FontPriority::Lowest },
-                InsertFontFamily { family: FontFamily::Monospace, priority: FontPriority::Lowest },
-            ],
-        ));
     }
 }

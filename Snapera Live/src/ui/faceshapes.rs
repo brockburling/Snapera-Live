@@ -6,7 +6,8 @@ use egui::{RichText, Ui};
 
 use super::panel::{PanelInfo, PanelState};
 use super::theme::Look;
-use super::widgets::{button, card, toggle};
+use snapera_shared::look::icons::Icon;
+use super::widgets::{Head, button, card_with, toggle};
 use crate::faceshapes::{FaceChoice, FaceRole, ShapeInfo};
 use crate::settings::Settings;
 
@@ -72,15 +73,15 @@ pub fn face_shapes_card(ui: &mut Ui, l: &Look, settings: &mut Settings, state: &
     // body are drawn by two closures.)
     let (reset, flip) = (std::cell::Cell::new(false), std::cell::Cell::new(false));
     let (open, by_hand) = (editor.open, settings.face_maps.contains_key(&file));
-    card(
+    card_with(
         ui,
         l,
-        "Face shapes",
+        Head { icon: Some(Icon::Face), title: "Face shapes", line: Some("The avatar's blinks, mouth shapes and expressions.") },
         |ui| {
             if shapes.is_empty() {
                 return;
             }
-            if open && by_hand && ui.link(RichText::new("Back to the file's own").color(l.text_faint).small()).clicked() {
+            if open && by_hand && ui.link(RichText::new("Reset").color(l.text_faint).small()).clicked() {
                 reset.set(true);
             }
             if button(ui, l, if open { "Done" } else { "Edit face shapes" }).clicked() {
@@ -91,7 +92,7 @@ pub fn face_shapes_card(ui: &mut Ui, l: &Look, settings: &mut Settings, state: &
             if shapes.is_empty() {
                 ui.add(
                     egui::Label::new(
-                        RichText::new("This avatar has no face shapes: its face can't blink or move its mouth. Only its head and body follow you.")
+                        RichText::new("This avatar can't blink or move its mouth. Only the head and body follow you.")
                             .color(l.text_faint)
                             .small(),
                     )
@@ -129,7 +130,7 @@ pub fn face_shapes_card(ui: &mut Ui, l: &Look, settings: &mut Settings, state: &
                 if !parts[0].1 || !parts[1].1 {
                     ui.add(
                         egui::Label::new(
-                            RichText::new("Something's missing: \"Edit face shapes\" lets you pick by eye which shape is the blink and which the mouth.")
+                            RichText::new("Something's missing. Click Edit face shapes to choose which shape is the blink and which is the mouth.")
                                 .color(l.text_faint)
                                 .small(),
                         )
@@ -142,7 +143,7 @@ pub fn face_shapes_card(ui: &mut Ui, l: &Look, settings: &mut Settings, state: &
             ui.add_space(4.0);
             ui.add(
                 egui::Label::new(
-                    RichText::new("Drag a shape's slider and watch the avatar's face, then say on the right what the shape is. It's kept for this avatar.")
+                    RichText::new("Drag a slider and watch the avatar's face, then pick on the right what that shape does. Kept for this avatar.")
                         .color(l.text_faint)
                         .small(),
                 )
@@ -150,7 +151,7 @@ pub fn face_shapes_card(ui: &mut Ui, l: &Look, settings: &mut Settings, state: &
             );
             ui.add_space(4.0);
             ui.horizontal(|ui| {
-                ui.add(egui::TextEdit::singleline(&mut editor.search).hint_text("Search by name").desired_width(l.text_size * 9.0));
+                crate::ui::widgets::field(ui, l, &mut editor.search, l.text_size * 10.0, "Search by name");
                 let mut nodes: Vec<&str> = shapes.iter().map(|s| s.node.as_str()).collect();
                 nodes.dedup();
                 if nodes.len() > 1 {

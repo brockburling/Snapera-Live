@@ -1,16 +1,38 @@
 [package]
 name = "snapera-live"
-version = "1.18.0"
+version = "1.20.0"
 edition = "2024"
 build = "build.rs"
 description = "Snapera Live: your face-tracked avatar, live for streams and calls."
 
 [dependencies]
-bevy = { version = "0.18.1", features = ["jpeg"] }
+# (Only the parts Snapera uses. Bevy's own choice also has sound, gamepads and
+# game menus: a silent stream held open on the speakers, a thread watching for
+# controllers, and more to do every frame.)
+bevy = { version = "0.18.1", default-features = false, features = [
+    "std",
+    "async_executor",
+    "multi_threaded",
+    "reflect_auto_register",
+    "bevy_asset",
+    "bevy_input_focus",
+    "bevy_log",
+    "bevy_window",
+    "bevy_winit",
+    "x11",
+    "2d_bevy_render",
+    "3d_bevy_render",
+    "scene",
+    "bevy_picking",
+    "mesh_picking",
+    "jpeg",
+] }
 bevy_egui = "0.39.1"
 bevy_vrm = "0.3.0"
 egui = "=0.33.3"
 nokhwa = { version = "0.10.11", features = ["input-native"] }
+# Opening webcam pictures that come squeezed (the same mozjpeg nokhwa uses).
+mozjpeg = "0.10"
 rfd = "0.18.0"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = { version = "1.0.154", features = ["float_roundtrip"] }
@@ -25,9 +47,9 @@ wgpu = { version = "27", default-features = false, features = ["vulkan"] }
 ash = "0.38"
 # The microphone, for lip sync (the same cpal Bevy's sound already uses).
 cpal = "0.15"
-snapera-vcam-shared = { path = "../vcam-shared" }
+snapera-vcam-shared = { path = "../crates/vcam-shared" }
 # Shared with Snapera Create: the look, paths, the link between the apps.
-snapera-shared = { path = "../shared" }
+snapera-shared = { path = "../crates/shared" }
 # Reads the app icon (already used by Bevy).
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp", "tga"] }
 # Talking to Twitch: its sign-in and requests (ureq) and its event feed
@@ -49,7 +71,7 @@ flate2 = "1"
 sha2 = "0.10"
 # Locking avatars downloaded from VRoid Hub (the same ring rustls uses).
 ring = "0.17"
-snapera-sysinfo = { path = "../sysinfo" }
+snapera-sysinfo = { path = "../crates/sysinfo" }
 # The window's icon (the same winit Bevy uses; no extra features).
 winit = { version = "0.30", default-features = false }
 zip = { version = "9.8.1", default-features = false, features = ["deflate"] }
@@ -57,7 +79,7 @@ zip = { version = "9.8.1", default-features = false, features = ["deflate"] }
 [features]
 # NVIDIA DLSS as a third upscaler. Building with it needs NVIDIA's DLSS SDK
 # (see ../third_party/README.md), so it's off unless asked for, with
-# .\run-dlss.cmd (build and start) or .\build-dlss.cmd (build only) in the
+# .\run-dlss.cmd (build and start) or .\packaging\build-dlss.cmd (build only) in the
 # Snapera folder. Plain cargo commands build without it.
 dlss = ["bevy/dlss"]
 # No terminal window (the itch.io build, from package.cmd). Without it, the
@@ -90,6 +112,7 @@ windows = { version = "0.62", default-features = false, features = [
     "Win32_System_Threading",
     "Win32_UI_HiDpi",
     "Win32_UI_Input",
+    "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }
 

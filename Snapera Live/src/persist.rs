@@ -92,8 +92,7 @@ fn sync_threads(
         tracking.0.set_enabled(settings.tracking.enabled);
     }
     tracking.0.set_max_fps(settings.tracking.max_fps);
-    let processor = std::thread::available_parallelism().map_or(1, usize::from);
-    tracking.0.set_threads(crate::settings::tracking_threads(settings.tracking.threads, processor));
+    tracking.0.set_threads(crate::settings::tracking_threads(settings.tracking.threads));
     tracking.0.set_hands(settings.tracking.hands, settings.tracking.hands_swap);
     tracking.0.set_cutouts(settings.cutouts.enabled);
     // (Eye cutouts show the real eyes: where they look isn't needed.)

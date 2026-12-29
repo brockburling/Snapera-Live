@@ -1012,7 +1012,7 @@ mod tests {
     use super::*;
 
     fn sample() -> GlbDoc {
-        GlbDoc::parse(&std::fs::read("../assets/avatar.vrm").unwrap()).unwrap()
+        GlbDoc::parse(&std::fs::read("../../assets/avatar.vrm").unwrap()).unwrap()
     }
 
     fn confirmed(doc: &GlbDoc) -> License {

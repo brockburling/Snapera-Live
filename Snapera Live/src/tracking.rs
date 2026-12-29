@@ -1,6 +1,6 @@
 //! Stage 3: face tracking on its own thread.
 //!
-//! The capture thread hands a half-resolution RGB copy of each webcam frame to
+//! The capture thread writes each webcam frame at half size, as RGB, for
 //! [`TrackerShared::offer_frame`]. The tracking thread runs two small MediaPipe
 //! models on the CPU through `tract` (pure Rust, so no extra DLLs):
 //!
@@ -121,16 +121,6 @@ pub struct Region {
     pub height: f32,
     /// Rotation in radians (image coordinates, y down).
     pub angle: f32,
-}
-
-impl Region {
-    /// Maps region coordinates (0..1 on each axis) to frame pixels.
-    pub fn point(&self, u: f32, v: f32) -> (f32, f32) {
-        let (sin, cos) = self.angle.sin_cos();
-        let dx = (u - 0.5) * self.width;
-        let dy = (v - 0.5) * self.height;
-        (self.cx + dx * cos - dy * sin, self.cy + dx * sin + dy * cos)
-    }
 }
 
 /// Where the eyes and mouth are in the camera frame, for the face cutouts.
@@ -254,38 +244,39 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl TrackerShared {
-    /// Called by the capture thread with each decoded RGBA frame. Copies a
-    /// half-size RGB version for the tracker, reusing buffers. Cheap no-op when
-    /// tracking is off or the tracker is not running.
-    pub fn offer_frame(&self, rgba: &[u8], width: u32, height: u32, seq: u64) {
+    /// Whether a frame would be tracked now: tracking is on and running, and
+    /// it's time for the next one (see `set_max_fps`).
+    pub fn wants_frame(&self) -> bool {
         if !self.is_enabled() || !self.0.running.load(Ordering::Relaxed) {
-            return;
+            return false;
         }
-        // Skip frames above the tracking rate limit, before any copying.
         let min = Duration::from_micros(self.0.min_interval_us.load(Ordering::Relaxed));
-        {
-            let mut last = lock(&self.0.last_offer);
-            let now = Instant::now();
-            if last.is_some_and(|t| now.saturating_duration_since(t) < min) {
-                return;
-            }
-            *last = Some(now);
-        }
-        let (width, height) = (width as usize, height as usize);
-        let (small_w, small_h) = (width / 2, height / 2);
-        if small_w == 0 || small_h == 0 || rgba.len() < width * height * 4 {
-            return;
-        }
-        let len = small_w * small_h * 3;
+        !lock(&self.0.last_offer).is_some_and(|t| t.elapsed() < min)
+    }
 
+    /// Hands the tracker a frame `width` by `height` pixels: `fill` writes it
+    /// at half that size, as RGB, into the bytes it's given (reused from one
+    /// frame to the next), and says whether it could. Ask `wants_frame` first.
+    /// Returns what `fill` said.
+    pub fn offer_frame(&self, width: u32, height: u32, seq: u64, fill: impl FnOnce(&mut [u8]) -> bool) -> bool {
+        let (small_w, small_h) = (width as usize / 2, height as usize / 2);
+        if small_w == 0 || small_h == 0 {
+            return false;
+        }
+        *lock(&self.0.last_offer) = Some(Instant::now());
+        let len = small_w * small_h * 3;
         let recycled = lock(&self.0.inbox).spare.take();
         let mut rgb = match recycled {
             Some(buf) if buf.len() == len => buf,
             _ => vec![0u8; len],
         };
-        downscale_half_rgba_to_rgb(rgba, width, small_w, small_h, &mut rgb);
+        let filled = fill(&mut rgb);
 
         let mut inbox = lock(&self.0.inbox);
+        if !filled {
+            inbox.spare = Some(rgb);
+            return false;
+        }
         let frame = SmallFrame {
             width: small_w,
             height: small_h,
@@ -298,6 +289,7 @@ impl TrackerShared {
         }
         drop(inbox);
         self.0.frame_ready.notify_one();
+        true
     }
 
     /// Newest tracking result.
@@ -390,15 +382,10 @@ impl TrackerShared {
     }
 }
 
-/// Box-filters RGBA down to half size and drops alpha.
-fn downscale_half_rgba_to_rgb(
-    rgba: &[u8],
-    src_w: usize,
-    dst_w: usize,
-    dst_h: usize,
-    out: &mut [u8],
-) {
-    let stride = src_w * 4;
+/// Shrinks an RGBA picture `src_w` pixels across to half its size, as RGB.
+pub fn half_from_rgba(rgba: &[u8], src_w: usize, out: &mut [u8]) {
+    let (dst_w, stride) = (src_w / 2, src_w * 4);
+    let dst_h = out.len() / (dst_w * 3).max(1);
     for y in 0..dst_h {
         let row0 = &rgba[2 * y * stride..][..stride];
         let row1 = &rgba[(2 * y + 1) * stride..][..stride];
@@ -622,6 +609,11 @@ pub(crate) struct Roi {
 }
 
 impl Roi {
+    /// The square with its top left corner at `x0`, `y0`, not turned.
+    pub(crate) fn square(x0: f32, y0: f32, side: f32) -> Self {
+        Self { cx: x0 + side / 2.0, cy: y0 + side / 2.0, size: side, angle: 0.0 }
+    }
+
     /// Maps crop coordinates (0..1 on each axis) to frame pixels.
     pub(crate) fn point(self, u: f32, v: f32) -> (f32, f32) {
         let (sin, cos) = self.angle.sin_cos();
@@ -657,7 +649,7 @@ impl Roi {
 }
 
 /// Bilinear sample of an RGB frame at pixel coordinates; black outside it.
-pub(crate) fn sample(frame: &SmallFrame, x: f32, y: f32) -> [f32; 3] {
+fn sample(frame: &SmallFrame, x: f32, y: f32) -> [f32; 3] {
     let x = x - 0.5;
     let y = y - 0.5;
     let x0 = x.floor();
@@ -694,7 +686,7 @@ pub(crate) fn crop(frame: &SmallFrame, roi: &Roi, size: usize, out: &mut [f32]) 
     let rgb = &frame.rgb;
     for (y, row) in out.chunks_exact_mut(size * 3).take(size).enumerate() {
         let dy = ((y as f32 + 0.5) / size as f32 - 0.5) * roi.size;
-        for (x, pixel) in row.chunks_exact_mut(3).enumerate() {
+        for (x, pixel) in row.as_chunks_mut::<3>().0.iter_mut().enumerate() {
             let dx = ((x as f32 + 0.5) / size as f32 - 0.5) * roi.size;
             let fx = roi.cx + dx * cos - dy * sin;
             let fy = roi.cy + dx * sin + dy * cos;
@@ -1451,17 +1443,10 @@ impl FaceTracker {
         y0: f32,
         side: f32,
     ) -> TractResult<Option<Roi>> {
-        let scale = side / DET_SIZE as f32;
-        for y in 0..DET_SIZE {
-            for x in 0..DET_SIZE {
-                let fx = x0 + (x as f32 + 0.5) * scale;
-                let fy = y0 + (y as f32 + 0.5) * scale;
-                let rgb = sample(frame, fx, fy);
-                let i = (y * DET_SIZE + x) * 3;
-                for (dst, value) in self.det_input[i..i + 3].iter_mut().zip(rgb) {
-                    *dst = value / 127.5 - 1.0;
-                }
-            }
+        crop(frame, &Roi::square(x0, y0, side), DET_SIZE, &mut self.det_input);
+        // (This model wants -1 to 1.)
+        for value in &mut self.det_input {
+            *value = *value * 2.0 - 1.0;
         }
 
         let input = Tensor::from_shape(&[1, DET_SIZE, DET_SIZE, 3], &self.det_input)?;
@@ -1549,6 +1534,30 @@ impl FaceTracker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn frames_are_taken_at_half_size_and_no_faster_than_asked() {
+        let tracker = TrackerShared::default();
+        // (Not running yet: nothing is wanted.)
+        assert!(!tracker.wants_frame());
+        tracker.0.running.store(true, Ordering::Relaxed);
+        tracker.set_max_fps(1);
+        assert!(tracker.wants_frame());
+        tracker.offer_frame(8, 4, 7, |rgb| {
+            assert_eq!(rgb.len(), 4 * 2 * 3);
+            rgb.fill(9);
+            true
+        });
+        let frame = tracker.wait_for_frame();
+        assert_eq!((frame.width, frame.height, frame.seq), (4, 2, 7));
+        assert!(frame.rgb.iter().all(|b| *b == 9));
+        // One a second: not again yet.
+        assert!(!tracker.wants_frame());
+        tracker.set_max_fps(0);
+        assert!(tracker.wants_frame());
+        tracker.set_enabled(false);
+        assert!(!tracker.wants_frame());
+    }
 
     fn measure_with(yaw: f32, pitch: f32, roll: f32) -> Measure {
         Measure {
@@ -1762,7 +1771,7 @@ mod tests {
             0, 200, 0, 255, 100, 200, 40, 255,
         ];
         let mut out = [0u8; 3];
-        downscale_half_rgba_to_rgb(&rgba, 2, 1, 1, &mut out);
+        half_from_rgba(&rgba, 2, &mut out);
         assert_eq!(out, [50, 100, 10]);
     }
 

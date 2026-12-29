@@ -1091,7 +1091,7 @@ mod tests {
     use super::*;
 
     fn sample() -> GlbDoc {
-        let bytes = std::fs::read("../assets/avatar.vrm").expect("sample avatar");
+        let bytes = std::fs::read("../../assets/avatar.vrm").expect("sample avatar");
         GlbDoc::parse(&bytes).expect("parses")
     }
 

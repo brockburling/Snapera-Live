@@ -292,10 +292,13 @@ fn agent() -> ureq::Agent {
         .build()
 }
 
+/// Smithsonian objects by their address: each one's small and large picture.
+type KnownObjects = std::collections::HashMap<String, Option<(String, String)>>;
+
 /// Each Smithsonian object's description, by its address, as found this
 /// session: its pictures, or none if it's been taken away.
-fn smithsonian_known() -> std::sync::MutexGuard<'static, std::collections::HashMap<String, Option<(String, String)>>> {
-    static KNOWN: std::sync::OnceLock<Mutex<std::collections::HashMap<String, Option<(String, String)>>>> = std::sync::OnceLock::new();
+fn smithsonian_known() -> std::sync::MutexGuard<'static, KnownObjects> {
+    static KNOWN: std::sync::OnceLock<Mutex<KnownObjects>> = std::sync::OnceLock::new();
     KNOWN.get_or_init(Default::default).lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
@@ -401,7 +404,6 @@ impl Browse {
         self.state.try_lock().map(|mut s| std::mem::take(&mut s.thumbs_ready)).unwrap_or_default()
     }
 
-    /// Fetches a thumbnail (once).
     /// Asks for a picture at the preview's size (up to 1024 across).
     pub fn want_big_picture(&self, url: &str) {
         if !url.is_empty() {
@@ -410,6 +412,7 @@ impl Browse {
         }
     }
 
+    /// Fetches a thumbnail (once).
     pub fn want_picture(&self, url: &str) {
         if url.is_empty() {
             return;
@@ -420,26 +423,38 @@ impl Browse {
         }
     }
 
+    /// Forgets the pictures that aren't kept: asked for again, they come
+    /// again.
+    pub fn keep_pictures(&self, keep: impl Fn(&str) -> bool) {
+        let mut s = self.lock();
+        s.thumbs_asked.retain(|url| keep(url));
+        s.big_pictures.retain(|url| keep(url));
+    }
+
+    /// The state side of [`Browse::search`]: which search it is, the sites
+    /// to ask, and where each one left off.
+    fn begin_search(&self, query: &Query, more: bool) -> (u64, Vec<Site>, More) {
+        let mut s = self.lock();
+        if !more {
+            s.search += 1;
+            s.query = query.clone();
+            s.found.clear();
+            s.notes.clear();
+            s.problems.clear();
+            s.more = More::default();
+            s.more_left.clear();
+            // (What the search before still waits for doesn't count any more.)
+            s.searching.clear();
+        }
+        let sites: Vec<Site> = if more { s.more_left.iter().copied().collect() } else { query.sites() };
+        s.searched = true;
+        s.searching.extend(sites.iter().copied());
+        (s.search, sites, s.more.clone())
+    }
+
     /// Starts a new search, or (`more`) asks for more of the last one.
     pub fn search(&self, query: Query, more: bool, settings: &BrowseSettings) {
-        let (search, sites, cursors) = {
-            let mut s = self.lock();
-            if !more {
-                s.search += 1;
-                s.query = query.clone();
-                s.found.clear();
-                s.notes.clear();
-                s.problems.clear();
-                s.more = More::default();
-                s.more_left.clear();
-            }
-            let sites: Vec<Site> = if more { s.more_left.iter().copied().collect() } else { query.sites() };
-            s.searched = true;
-            for site in &sites {
-                s.searching.insert(*site);
-            }
-            (s.search, sites, s.more.clone())
-        };
+        let (search, sites, cursors) = self.begin_search(&query, more);
         let query = if more { self.lock().query.clone() } else { query };
         for site in sites {
             let browse = self.clone();
@@ -1577,6 +1592,32 @@ impl Plugin for BrowsePlugin {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_new_search_doesnt_wait_for_the_last_one() {
+        let browse = Browse::default();
+        let one = |site: Site| Query { without: Query::default().sites().into_iter().filter(|s| *s != site).collect(), ..Default::default() };
+        let (first, ..) = browse.begin_search(&one(Site::PolyPizza), false);
+        // Another is asked for before that one is back.
+        let (second, sites, _) = browse.begin_search(&one(Site::PolyHaven), false);
+        assert_eq!(sites, [Site::PolyHaven]);
+        browse.finish_search(first, Site::PolyPizza, Ok((Vec::new(), None)));
+        assert!(browse.view().searching);
+        browse.finish_search(second, Site::PolyHaven, Ok((Vec::new(), None)));
+        assert!(!browse.view().searching);
+    }
+
+    #[test]
+    fn pictures_no_longer_shown_are_let_go_and_can_come_again() {
+        let browse = Browse::default();
+        for url in ["a", "b"] {
+            browse.want_picture(url);
+        }
+        browse.want_big_picture("a-big");
+        browse.keep_pictures(|url| url == "b");
+        let s = browse.lock();
+        assert!(s.thumbs_asked.contains("b") && s.thumbs_asked.len() == 1 && s.big_pictures.is_empty());
+    }
 
     /// With `SNAPERA_SI_TEST=<words>` and `SNAPERA_SI_OUT=<folder>` set:
     /// searches the Smithsonian for real and downloads the first found.

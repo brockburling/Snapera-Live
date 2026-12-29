@@ -534,6 +534,8 @@ struct SceneBefore {
 /// What triggers have changed for a while, and when it goes back.
 #[derive(Resource, Default)]
 struct Effects {
+    /// The avatar these were done to (its file).
+    on: String,
     scene: Option<(SceneBefore, f64)>,
     pose: Option<(PoseSettings, f64)>,
     /// Prop name, whether it showed before, when it goes back.
@@ -555,6 +557,12 @@ struct Effects {
 }
 
 impl Effects {
+    /// Whether anything has run its time.
+    fn due(&self, now: f64) -> bool {
+        let times = [self.scene.as_ref().map(|s| s.1), self.pose.as_ref().map(|p| p.1), self.animation, self.avatar.as_ref().map(|a| a.1)];
+        times.into_iter().flatten().chain(self.props.iter().map(|p| p.2)).chain(self.parts.iter().map(|p| p.3)).any(|t| t <= now)
+    }
+
     fn any(&self) -> bool {
         self.scene.is_some() || self.pose.is_some() || !self.props.is_empty() || self.animation.is_some() || self.avatar.is_some() || !self.parts.is_empty()
     }
@@ -627,6 +635,7 @@ fn apply(then: &Then, settings: &mut Settings, effects: &mut Effects, until: Opt
             // (For a while: a visit. The triggers stay this avatar's.)
             settings.visiting = switched && until.is_some() && before != *file;
             settings.avatar.file.clone_from(file);
+            effects.on.clone_from(file);
             effects.avatar = until.filter(|_| before != *file).map(|t| (before, t));
             if !animation.is_empty() {
                 if switched {
@@ -685,6 +694,8 @@ fn apply(then: &Then, settings: &mut Settings, effects: &mut Effects, until: Opt
 
 /// Puts back what has run its time (everything, with `all`).
 fn end_due(settings: &mut Settings, effects: &mut Effects, now: f64, all: bool) -> bool {
+    // (Leaving an avatar a trigger visited: what others did to it ends too.)
+    let all = all || effects.avatar.as_ref().is_some_and(|(_, t)| *t <= now);
     let mut changed = false;
     if effects.scene.as_ref().is_some_and(|(_, t)| all || *t <= now)
         && let Some((before, _)) = effects.scene.take()
@@ -721,6 +732,7 @@ fn end_due(settings: &mut Settings, effects: &mut Effects, now: f64, all: bool) 
         && let Some((before, _)) = effects.avatar.take()
         && settings.avatar.file != before
     {
+        effects.on.clone_from(&before);
         settings.avatar.file = before;
         changed = true;
     }
@@ -735,6 +747,28 @@ fn end_due(settings: &mut Settings, effects: &mut Effects, now: f64, all: bool) 
         }
     }
     changed
+}
+
+/// Another avatar was chosen by hand: what triggers hold for a while belongs
+/// to the one being left, and goes back before its scene is put away. (Left
+/// to run its time, it would put that scene on the new avatar.)
+fn let_go_of_avatar(settings: &mut Settings, effects: &mut Effects) {
+    if effects.on == settings.avatar.file {
+        return;
+    }
+    if !effects.on.is_empty() && effects.any() {
+        // (One a trigger is visiting from isn't gone back to.)
+        effects.avatar = None;
+        end_due(settings, effects, 0.0, true);
+    }
+    effects.on.clone_from(&settings.avatar.file);
+}
+
+fn watch_avatar(mut settings: ResMut<AppSettings>, mut effects: ResMut<Effects>) {
+    // (Settings only marked as changed when there's something to change.)
+    if effects.on != settings.avatar.file {
+        let_go_of_avatar(&mut settings, &mut effects);
+    }
 }
 
 /// Looks at what happened on stream and sets off the triggers it matches.
@@ -824,6 +858,9 @@ fn end_effects(
         return;
     }
     let closing = exits.read().next().is_some();
+    if !closing && !effects.due(time.elapsed_secs_f64()) {
+        return;
+    }
     let mut copy = (**settings).clone();
     if end_due(&mut copy, &mut effects, time.elapsed_secs_f64(), closing) {
         **settings = copy;
@@ -856,7 +893,7 @@ impl Plugin for TriggersPlugin {
         app.init_resource::<StreamEvents>()
             .init_resource::<TriggerLog>()
             .init_resource::<Effects>()
-            .add_systems(Update, (run_triggers, end_effects, play_on_new_avatar).chain());
+            .add_systems(Update, (watch_avatar, run_triggers, end_effects, play_on_new_avatar).chain());
     }
 }
 
@@ -870,6 +907,44 @@ mod tests {
             text: text.into(),
             roles,
         }
+    }
+
+    #[test]
+    fn choosing_an_avatar_by_hand_leaves_a_triggers_scene_behind() {
+        let mut settings = Settings::default();
+        settings.avatar.file = "avatars/a.vrm".into();
+        settings.props = vec![PropSettings { name: "Mug".into(), visible: false, ..Default::default() }];
+        settings.pose.lean = 3.0;
+        let mut effects = Effects::default();
+        let_go_of_avatar(&mut settings, &mut effects);
+        // A trigger shows the mug and holds a pose for a while.
+        let show = Then::Prop { name: "Mug".into(), show: true };
+        apply(&show, &mut settings, &mut effects, Some(10.0)).unwrap();
+        effects.pose = Some((settings.pose.clone(), 10.0));
+        settings.pose.lean = 40.0;
+        // Meanwhile nothing is due, so nothing needs copying.
+        assert!(effects.any() && !effects.due(5.0) && effects.due(10.0));
+        // Another avatar is chosen: this one's scene goes back first.
+        settings.avatar.file = "avatars/b.vrm".into();
+        let_go_of_avatar(&mut settings, &mut effects);
+        assert!(!settings.props[0].visible && settings.pose.lean == 3.0 && !effects.any());
+        assert_eq!(settings.avatar.file, "avatars/b.vrm");
+        // On a visit (a trigger's), choosing one ends the visit there.
+        effects.avatar = Some(("avatars/a.vrm".into(), 10.0));
+        settings.avatar.file = "avatars/c.vrm".into();
+        let_go_of_avatar(&mut settings, &mut effects);
+        end_due(&mut settings, &mut effects, 99.0, false);
+        assert_eq!(settings.avatar.file, "avatars/c.vrm");
+        // A visit that runs its time comes back, and isn't taken for a
+        // choice made by hand.
+        effects.avatar = Some(("avatars/a.vrm".into(), 10.0));
+        effects.pose = Some((settings.pose.clone(), 30.0));
+        settings.pose.lean = 40.0;
+        assert!(end_due(&mut settings, &mut effects, 10.0, false));
+        assert!(settings.pose.lean == 3.0 && effects.pose.is_none());
+        effects.pose = Some((PoseSettings::default(), 20.0));
+        let_go_of_avatar(&mut settings, &mut effects);
+        assert!(settings.avatar.file == "avatars/a.vrm" && effects.pose.is_some());
     }
 
     #[test]

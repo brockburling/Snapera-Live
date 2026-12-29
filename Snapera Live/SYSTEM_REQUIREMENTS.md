@@ -2,7 +2,6 @@
 
 These are the targets Snapera Live is built and tested against. The
 installer checks them and **warns** (it never blocks) when a PC falls short.
-Snapera Create has its own (`../Snapera Create/SYSTEM_REQUIREMENTS.md`).
 
 | | Minimum |
 |---|---|
@@ -34,8 +33,7 @@ installer, with NVIDIA's license text).
 
 ## Installer (to build)
 
-- Installs Snapera Live (with the Snapera Camera); Snapera Create is a
-  separate choice.
+- Installs Snapera Live (with the Snapera Camera).
 - Checks, each with a plain warning if not met: Windows version (Windows 11
   for the Snapera Camera), processor cores, RAM, graphics (DirectX 12 /
   Vulkan).

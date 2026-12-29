@@ -162,51 +162,47 @@ pub fn crop(
 ) {
     let (w, h) = (width as usize, height as usize);
     let feather = feather.clamp(0.02, 1.0);
-    let zoomed = Region {
-        width: region.width * zoom,
-        height: region.height * zoom,
-        ..*region
-    };
-    for y in 0..out_h as usize {
-        for x in 0..out_w as usize {
+    let (sin, cos) = region.angle.sin_cos();
+    let (across, down) = (region.width * zoom, region.height * zoom);
+    let (most_x, most_y) = (w as f32 - 1.0, h as f32 - 1.0);
+    // How far each column is from the middle: in the picture, and in the oval.
+    let columns: Vec<(f32, f32)> = (0..out_w)
+        .map(|x| {
             let u = (x as f32 + 0.5) / out_w as f32;
-            let v = (y as f32 + 0.5) / out_h as f32;
-            let su = if mirror { 1.0 - u } else { u };
-            let (fx, fy) = zoomed.point(su, v);
-            // Bilinear sample.
-            let (x0, y0) = ((fx - 0.5).floor(), (fy - 0.5).floor());
-            let (ax, ay) = (fx - 0.5 - x0, fy - 0.5 - y0);
-            let mut rgb = [0.0f32; 3];
-            let mut inside = true;
-            for (dx, dy, weight) in [
-                (0.0, 0.0, (1.0 - ax) * (1.0 - ay)),
-                (1.0, 0.0, ax * (1.0 - ay)),
-                (0.0, 1.0, (1.0 - ax) * ay),
-                (1.0, 1.0, ax * ay),
-            ] {
-                let (sx, sy) = (x0 + dx, y0 + dy);
-                if sx < 0.0 || sy < 0.0 || sx >= w as f32 || sy >= h as f32 {
-                    inside = false;
-                    continue;
-                }
-                // In range and non-negative, checked just above.
-                let i = (sy as usize * w + sx as usize) * 4;
-                for (c, value) in rgb.iter_mut().enumerate() {
-                    *value += weight * f32::from(rgba[i + c]);
-                }
+            let from_middle = if mirror { 0.5 - u } else { u - 0.5 };
+            (from_middle * across, ((u - 0.5) * 2.0).powi(2))
+        })
+        .collect();
+    for (y, row) in out.chunks_exact_mut(out_w as usize * 4).take(out_h as usize).enumerate() {
+        let v = (y as f32 + 0.5) / out_h as f32;
+        let (dy, oval_y) = ((v - 0.5) * down, ((v - 0.5) * 2.0).powi(2));
+        for ((dx, oval_x), pixel) in columns.iter().zip(row.as_chunks_mut::<4>().0) {
+            // (Pixel middles sit at half coordinates.)
+            let (sx, sy) = (region.cx + dx * cos - dy * sin - 0.5, region.cy + dx * sin + dy * cos - 0.5);
+            // Clear outside the oval (but with its color: the texture is
+            // smoothed, and black there would leave a dark rim), and where
+            // the picture ends.
+            let alpha = ((1.0 - (oval_x + oval_y).sqrt()) / feather).clamp(0.0, 1.0);
+            if sx < 0.0 || sy < 0.0 || sx >= most_x || sy >= most_y {
+                *pixel = [0; 4];
+                continue;
             }
-            // Oval mask with a soft edge.
-            let d = (((u - 0.5) / 0.5).powi(2) + ((v - 0.5) / 0.5).powi(2)).sqrt();
-            let alpha = if inside {
-                ((1.0 - d) / feather).clamp(0.0, 1.0)
-            } else {
-                0.0
+            let (x0, y0) = (sx as usize, sy as usize);
+            let (ax, ay) = (sx - x0 as f32, sy - y0 as f32);
+            let top = (y0 * w + x0) * 4;
+            let Some((top, bottom)) = rgba.get(top..top + 8).zip(rgba.get(top + w * 4..top + w * 4 + 8)) else {
+                *pixel = [0; 4];
+                continue;
             };
-            let o = (y * out_w as usize + x) * 4;
+            let weights = [(1.0 - ax) * (1.0 - ay), ax * (1.0 - ay), (1.0 - ax) * ay, ax * ay];
             for c in 0..3 {
-                out[o + c] = rgb[c].round().clamp(0.0, 255.0) as u8;
+                let value = weights[0] * f32::from(top[c])
+                    + weights[1] * f32::from(top[c + 4])
+                    + weights[2] * f32::from(bottom[c])
+                    + weights[3] * f32::from(bottom[c + 4]);
+                pixel[c] = (value + 0.5) as u8;
             }
-            out[o + 3] = (alpha * 255.0).round() as u8;
+            pixel[3] = (alpha * 255.0 + 0.5) as u8;
         }
     }
 }
@@ -389,8 +385,8 @@ fn keep_triangles(positions: &[[f32; 3]], indices: &[u32], targets: &[(Vec3, f32
         }
         x
     }
-    for tri in indices.chunks_exact(3) {
-        let [a, b, c] = [tri[0], tri[1], tri[2]].map(|v| rep.get(v as usize).copied().unwrap_or(0));
+    for tri in indices.as_chunks::<3>().0 {
+        let [a, b, c] = tri.map(|v| rep.get(v as usize).copied().unwrap_or(0));
         for (u, v) in [(a, b), (b, c)] {
             let (ru, rv) = (root(&mut parent, u), root(&mut parent, v));
             if ru != rv {
@@ -417,7 +413,9 @@ fn keep_triangles(positions: &[[f32; 3]], indices: &[u32], targets: &[(Vec3, f32
         .map(|(id, _)| *id)
         .collect();
     indices
-        .chunks_exact(3)
+        .as_chunks::<3>()
+        .0
+        .iter()
         .map(|tri| !hidden.contains(&island[tri[0] as usize % n.max(1)]))
         .collect()
 }
@@ -521,7 +519,9 @@ fn hide_avatar_features(
             continue;
         }
         let kept: Vec<u32> = flat
-            .chunks_exact(3)
+            .as_chunks::<3>()
+            .0
+            .iter()
             .zip(&keep)
             .filter(|(_, k)| **k)
             .flat_map(|(tri, _)| tri.iter().copied())
@@ -832,6 +832,15 @@ mod tests {
         // Corners are outside the oval, so transparent; the middle is solid.
         assert_eq!(px(0, 0)[3], 0);
         assert!(px(3, 2)[3] > 200);
+        // Outside the oval it's clear, but still has its color: black there
+        // would show as a dark rim.
+        let blue = [20u8, 40, 220, 255].repeat(40 * 20);
+        let inside = Region { cx: 20.0, cy: 10.0, width: 8.0, height: 5.0, angle: 0.2 };
+        crop(&blue, 40, 20, &inside, true, 0.05, 1.0, &mut out, 8, 4);
+        assert_eq!(out[..4], [20, 40, 220, 0]);
+        // Past the edge of the picture there's nothing to show.
+        crop(&blue, 40, 20, &Region { cx: -20.0, ..inside }, true, 0.05, 1.0, &mut out, 8, 4);
+        assert!(out.iter().all(|b| *b == 0));
     }
 
     #[test]

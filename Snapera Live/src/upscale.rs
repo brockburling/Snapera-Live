@@ -159,6 +159,8 @@ fn sdk_image(width: u32, height: u32) -> Image {
         TextureFormat::Rgba16Float,
         default(),
     );
+    // (Only ever on the graphics card: no copy of it beside.)
+    image.data = None;
     image.texture_descriptor.usage = TextureUsages::STORAGE_BINDING | TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST;
     image
 }
@@ -169,6 +171,23 @@ pub fn render_size(width: u32, height: u32, scale: RenderScale) -> (u32, u32) {
     // Even sizes, and never tiny.
     let part = |v: u32| (((v as f32 * f / 2.0).round() as u32) * 2).clamp(16, v.max(16));
     (part(width), part(height))
+}
+
+/// A picture nothing uses right now.
+const UNUSED: (u32, u32) = (16, 16);
+
+/// How big each picture of an upscaler has to be: what the avatar is
+/// rendered into, the middle one, AMD's, and the kept alpha. `small`: the
+/// size it's rendered at. (They're kept on the graphics card: 60 MB of them
+/// at 1440p, so none is bigger than it has to be.)
+fn picture_sizes(mode: Mode, small: (u32, u32), full: (u32, u32), transparent: bool) -> [(u32, u32); 4] {
+    let when = |used: bool, size: (u32, u32)| if used { size } else { UNUSED };
+    [
+        when(matches!(mode, Mode::Fsr1 | Mode::Sdk), small),
+        when(matches!(mode, Mode::Fsr1 | Mode::Dlss), full),
+        when(mode == Mode::Sdk, full),
+        when(transparent && matches!(mode, Mode::Sdk | Mode::Dlss), full),
+    ]
 }
 
 /// Sharpening strength for the shader, from the 0..1 setting (as FSR: each
@@ -191,10 +210,11 @@ fn setup(
     mut materials: ResMut<Assets<UpscaleMaterial>>,
     output: Res<OutputImage>,
 ) {
-    let render = images.add(target_image(output.width, output.height));
-    let mid = images.add(target_image(output.width, output.height));
-    let sdk_out = images.add(sdk_image(output.width, output.height));
-    let alpha = images.add(crate::alpha::alpha_image(output.width, output.height));
+    // (`apply` makes them bigger when they're used.)
+    let render = images.add(target_image(UNUSED.0, UNUSED.1));
+    let mid = images.add(target_image(UNUSED.0, UNUSED.1));
+    let sdk_out = images.add(sdk_image(UNUSED.0, UNUSED.1));
+    let alpha = images.add(crate::alpha::alpha_image(UNUSED.0, UNUSED.1));
     let size = Vec2::new(output.width as f32, output.height as f32);
     let easu = materials.add(UpscaleMaterial {
         params: size.extend(1.0).extend(0.0),
@@ -480,16 +500,8 @@ fn apply(
             });
         }
     }
-    if mode == Mode::Native {
-        return;
-    }
-    let full = (output.width, output.height);
-    for (handle, (width, height)) in [
-        (&upscale.render, (w, h)),
-        (&upscale.mid, full),
-        (&upscale.sdk_out, full),
-        (&upscale.alpha, full),
-    ] {
+    let sizes = picture_sizes(mode, (w, h), (output.width, output.height), o.transparent);
+    for (handle, (width, height)) in [&upscale.render, &upscale.mid, &upscale.sdk_out, &upscale.alpha].into_iter().zip(sizes) {
         if let Some(image) = images.get_mut(handle)
             && (image.width(), image.height()) != (width, height)
         {
@@ -499,6 +511,9 @@ fn apply(
                 depth_or_array_layers: 1,
             });
         }
+    }
+    if mode == Mode::Native {
+        return;
     }
     let full = Vec2::new(output.width as f32, output.height as f32);
     if let Some(m) = materials.get_mut(&upscale.easu) {
@@ -552,6 +567,17 @@ mod tests {
     #[test]
     fn systems_have_no_conflicts() {
         crate::system_check::assert_valid((setup, apply, jitter_view, closed_properly));
+    }
+
+    #[test]
+    fn pictures_are_only_as_big_as_the_upscaler_needs() {
+        let (small, full) = ((960, 540), (1920, 1080));
+        let sizes = |mode, transparent| picture_sizes(mode, small, full, transparent);
+        assert_eq!(sizes(Mode::Native, true), [UNUSED; 4]);
+        assert_eq!(sizes(Mode::Fsr1, false), [small, full, UNUSED, UNUSED]);
+        assert_eq!(sizes(Mode::Fsr1, true), [small, full, UNUSED, UNUSED]);
+        assert_eq!(sizes(Mode::Sdk, false), [small, UNUSED, full, UNUSED]);
+        assert_eq!(sizes(Mode::Dlss, true), [UNUSED, full, UNUSED, full]);
     }
 
     #[test]

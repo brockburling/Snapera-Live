@@ -7,7 +7,8 @@ use egui::{Align, Color32, Layout, RichText, Sense, Ui, Vec2};
 
 use super::panel::{Action, PanelInfo};
 use super::theme::{Look, radius, with_alpha};
-use super::widgets::{button, card, primary_button, row, segmented};
+use snapera_shared::look::icons::Icon;
+use super::widgets::{Head, button, card, card_with, page_head, primary_button, row, segmented, fold, note};
 use crate::browse::{Account, Download};
 use crate::browse_api::{Item, Kind, Price, PropKind, Query, Site};
 
@@ -20,8 +21,6 @@ pub struct BrowseUi {
     pub query: Query,
     /// Thumbnails, as the interface draws them (by address).
     pub pictures: HashMap<String, egui::TextureHandle>,
-    /// The "More places" list is open.
-    pub places_open: bool,
     /// A new search is due (the filters changed).
     dirty: bool,
     /// Every sign-in shown, not only the ones that need something.
@@ -54,19 +53,16 @@ pub fn browse_section(ui: &mut Ui, l: &Look, state: &mut BrowseUi, kept: &mut cr
         actions.push(Action::BrowseSearch(state.query.clone()));
     }
 
-    card(
+    page_head(ui, l, "Find more", "Free avatars and props from websites. Click one to see it, then add it to Snapera.");
+    card_with(
         ui,
         l,
-        "Find avatars and props",
+        Head { icon: Some(Icon::Find), title: "Search", line: None },
         |_| {},
         |ui| {
             let mut go = false;
             ui.horizontal(|ui| {
-                let field = ui.add(
-                    egui::TextEdit::singleline(&mut state.query.text)
-                        .hint_text("Search: desk, gaming mouse, cat girl…")
-                        .desired_width((ui.available_width() - 90.0).max(120.0)),
-                );
+                let field = crate::ui::widgets::field(ui, l, &mut state.query.text, (ui.available_width() - 90.0).max(120.0), "desk, gaming mouse, cat girl…");
                 if field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                     go = true;
                 }
@@ -137,7 +133,7 @@ pub fn browse_section(ui: &mut Ui, l: &Look, state: &mut BrowseUi, kept: &mut cr
                 row(ui, l, "Face", |ui| {
                     if ui
                         .checkbox(&mut q.face_only, "Only avatars with face expressions")
-                        .on_hover_text("VRM avatars have them. From Sketchfab, only characters tagged for their face shapes (blendshapes, shapekeys, ARKit, visemes): Sketchfab can't say what a character really has, so some still won't; one you've downloaded that had none is left out from then on. Poly Pizza's have none.")
+                        .on_hover_text("Leaves out avatars that can't blink or move their mouth. Sketchfab can't always tell, so a few may slip through.")
                         .changed()
                     {
                         *any_face = !q.face_only;
@@ -150,9 +146,9 @@ pub fn browse_section(ui: &mut Ui, l: &Look, state: &mut BrowseUi, kept: &mut cr
                 if q.face_only && faceless > 0 {
                     row(ui, l, "", |ui| {
                         let (text, link) = if q.show_faceless {
-                            (format!("Showing the {faceless} you've downloaded that had no face"), "Leave them out")
+                            (format!("Showing {faceless} that turned out to have no face"), "Hide")
                         } else {
-                            (format!("Leaving out {faceless} you've downloaded that had no face"), "Show them")
+                            (format!("Hiding {faceless} that turned out to have no face"), "Show")
                         };
                         ui.label(RichText::new(text).color(l.text_dim).small());
                         if ui.link(RichText::new(link).small()).clicked() {
@@ -162,10 +158,10 @@ pub fn browse_section(ui: &mut Ui, l: &Look, state: &mut BrowseUi, kept: &mut cr
                     });
                 }
                 if !without.contains(&crate::browse_api::Site::Sketchfab) {
-                    row(ui, l, "Skeleton", |ui| {
+                    row(ui, l, "Can move", |ui| {
                         if ui
-                            .checkbox(&mut q.sketchfab_animated, "Sketchfab: only animated characters")
-                            .on_hover_text("Sketchfab's search can't tell whether a character has a skeleton; it can tell whether it has an animation, and one that has nearly always has a whole skeleton. Fewer characters, far fewer statues.")
+                            .checkbox(&mut q.sketchfab_animated, "Only animated characters from Sketchfab")
+                            .on_hover_text("Shows fewer results, but most of them can move. Without this, many are statues.")
                             .changed()
                         {
                             *sketchfab_unanimated = !q.sketchfab_animated;
@@ -178,7 +174,7 @@ pub fn browse_section(ui: &mut Ui, l: &Look, state: &mut BrowseUi, kept: &mut cr
                         let mut strict = !q.sketchfab_all;
                         if ui
                             .checkbox(&mut strict, "Only characters made for avatars")
-                            .on_hover_text("Those tagged Mixamo, VRChat, VRM or VRoid: they nearly always have a whole human skeleton. Off: everything tagged \"rigged\", which is far more, but many are statues, creatures or have a few bones only.")
+                            .on_hover_text("Off shows far more, but many are statues or creatures that can't move like a person.")
                             .changed()
                         {
                             q.sketchfab_all = !strict;
@@ -194,7 +190,7 @@ pub fn browse_section(ui: &mut Ui, l: &Look, state: &mut BrowseUi, kept: &mut cr
                         ui.label(
                             RichText::new(format!("{} that couldn't be made into avatars", not_avatars.len())).color(l.text_dim).small(),
                         );
-                        if ui.link(RichText::new("Show them again").small()).clicked() {
+                        if ui.link(RichText::new("Show again").small()).clicked() {
                             not_avatars.clear();
                             actions.push(Action::BrowseShowHidden);
                         }
@@ -214,14 +210,6 @@ pub fn browse_section(ui: &mut Ui, l: &Look, state: &mut BrowseUi, kept: &mut cr
                         });
                 });
             }
-            ui.label(
-                RichText::new(
-                    "Avatars come from Open Source Avatars (all free) and VRoid Hub as VRM, and from Poly Pizza and Sketchfab as rigged characters \
-                     (made into VRM when downloaded). Props come from Poly Haven, Poly Pizza and the Smithsonian's museum scans (all free) and Sketchfab. Only files Snapera can use are shown.",
-                )
-                .color(l.text_faint)
-                .small(),
-            );
             if go || std::mem::take(&mut state.dirty) {
                 actions.push(Action::BrowseSearch(state.query.clone()));
             }
@@ -229,12 +217,12 @@ pub fn browse_section(ui: &mut Ui, l: &Look, state: &mut BrowseUi, kept: &mut cr
     );
 
     accounts_card(ui, l, state, info, actions);
-    more_places(ui, l, state);
+    more_places(ui, l);
 
     // What's found.
     ui.add_space(6.0);
     ui.horizontal(|ui| {
-        ui.label(RichText::new("RESULTS").font(super::theme::bold(l.text_size * 0.78)).color(l.text_dim));
+        ui.label(RichText::new("Results").font(super::theme::bold(l.text_size * 1.1)).color(l.text));
         if view.searching {
             ui.spinner();
             ui.label(RichText::new("Searching…").color(l.text_faint).small());
@@ -322,7 +310,7 @@ fn accounts_card(ui: &mut Ui, l: &Look, state: &mut BrowseUi, info: &PanelInfo, 
     card(
         ui,
         l,
-        "Sign-ins",
+        "Websites for avatars and props",
         |_| {},
         |ui| {
             for site in shown {
@@ -401,9 +389,19 @@ fn tiles(ui: &mut Ui, l: &Look, state: &BrowseUi, info: &PanelInfo, actions: &mu
     }
 }
 
+/// " · 2.8 MB", where the site says how big the file is.
+fn file_size(bytes: Option<u64>) -> String {
+    match bytes {
+        None | Some(0) => String::new(),
+        Some(b) if b < 104_858 => format!(" · {} KB", b.div_ceil(1024)),
+        Some(b) => format!(" · {:.1} MB", b as f64 / 1_048_576.0),
+    }
+}
+
 fn tile(ui: &mut Ui, l: &Look, state: &BrowseUi, info: &PanelInfo, item: &Item, w: f32, actions: &mut Vec<Action>) {
     let frame = egui::Frame::NONE
-        .fill(with_alpha(l.control, 0.6))
+        .fill(l.control)
+        .stroke(egui::Stroke::new(1.0_f32, l.edge))
         .corner_radius(radius(l.control_radius + 2.0))
         .inner_margin(egui::Margin::same(6));
     frame.show(ui, |ui| {
@@ -421,7 +419,7 @@ fn tile(ui: &mut Ui, l: &Look, state: &BrowseUi, info: &PanelInfo, item: &Item, 
         if state.selected.as_ref().is_some_and(|s| s.site == item.site && s.id == item.id) {
             ui.painter().rect_stroke(rect, radius(l.control_radius), egui::Stroke::new(2.0_f32, l.accent), egui::StrokeKind::Inside);
         }
-        if response.on_hover_text("Show it in the preview").clicked() {
+        if response.on_hover_text("Show this on the right").clicked() {
             actions.push(Action::BrowsePreview(Box::new(item.clone())));
         }
         // One that was made into an avatar before: said on the picture.
@@ -451,7 +449,7 @@ fn tile(ui: &mut Ui, l: &Look, state: &BrowseUi, info: &PanelInfo, item: &Item, 
                 .on_hover_text(&item.license);
         }
         // The kind of file it is, and its size where the site says.
-        let size = item.size.map_or(String::new(), |s| format!(" · {:.1} MB", s as f64 / 1_048_576.0));
+        let size = file_size(item.size);
         ui.label(RichText::new(format!("{}{size}", item.site.file_kind())).color(l.text_faint).small())
             .on_hover_text("The kind of file the download is. Snapera makes glTF and GLB characters into VRM avatars itself.");
         ui.add_space(2.0);
@@ -471,7 +469,7 @@ fn item_actions(ui: &mut Ui, l: &Look, info: &PanelInfo, item: &Item, actions: &
             });
         }
         Some(Download::Done(file)) => {
-            ui.label(RichText::new("In your library").color(l.good).small());
+            ui.label(RichText::new("Added to Snapera").color(l.good).small());
             let (text, action) = match item.kind {
                 Kind::Avatar => ("Use this avatar", Action::BrowseUseAvatar(file.clone())),
                 Kind::Prop => ("Add to scene", Action::AddPropFromLibrary(file.clone())),
@@ -484,8 +482,8 @@ fn item_actions(ui: &mut Ui, l: &Look, info: &PanelInfo, item: &Item, actions: &
             ui.label(RichText::new(why).color(l.warn).small());
             // Only some bones weren't found: it can be used as it is.
             if why.contains(crate::glb_avatar::MISSING_BONES) {
-                if button(ui, l, "Use it anyway")
-                    .on_hover_text("Makes it into an avatar as it is. The parts whose bones weren't found (named above) won't move.")
+                if button(ui, l, "Use anyway")
+                    .on_hover_text("The parts named above won't move.")
                     .clicked()
                 {
                     actions.push(Action::BrowseDownloadAnyway(Box::new(item.clone())));
@@ -498,8 +496,8 @@ fn item_actions(ui: &mut Ui, l: &Look, info: &PanelInfo, item: &Item, actions: &
             let needs_sign_in = !item.site.free_only()
                 && !matches!(info.browse.accounts.get(&item.site), Some(Account::SignedIn(_)));
             if needs_sign_in {
-                ui.label(RichText::new(format!("Sign in to {} (above) to download", item.site.name())).color(l.text_faint).small());
-            } else if primary_button(ui, l, if item.kind == Kind::Avatar && item.site.converts() { "Download & convert" } else { "Download" })
+                ui.label(RichText::new(format!("Sign in to {} first", item.site.name())).color(l.text_faint).small());
+            } else if primary_button(ui, l, "Add to Snapera")
                 .clicked()
             {
                 actions.push(Action::BrowseDownload(Box::new(item.clone())));
@@ -508,9 +506,9 @@ fn item_actions(ui: &mut Ui, l: &Look, info: &PanelInfo, item: &Item, actions: &
         None => {
             let shop = item.shop.clone().unwrap_or_else(|| item.page.clone());
             let text = match (item.paid, item.site) {
-                (true, Site::Sketchfab) => "Find it on Fab",
-                (true, _) => "Buy on its site",
-                (false, _) => "See its page",
+                (true, Site::Sketchfab) => "Find on Fab",
+                (true, _) => "Buy on the website",
+                (false, _) => "Open website",
             };
             if button(ui, l, text).clicked() {
                 actions.push(Action::BrowseOpen(shop));
@@ -518,9 +516,9 @@ fn item_actions(ui: &mut Ui, l: &Look, info: &PanelInfo, item: &Item, actions: &
             if item.paid {
                 ui.label(
                     RichText::new(if item.site == Site::Sketchfab {
-                        "Paid: Sketchfab's store moved to Fab, so this looks it up there by name. Once bought and downloaded, add the file with Add (Scene or Avatar)"
+                        "Paid. Sketchfab's shop moved to Fab, so this searches there by name. After buying, add the file on the Avatar or Scene and props page."
                     } else {
-                        "Paid: once bought and downloaded, add the file with Add (Scene or Avatar)"
+                        "Paid. After buying, add the file on the Avatar or Scene and props page."
                     })
                         .color(l.text_faint)
                         .small(),
@@ -552,13 +550,13 @@ pub fn preview_card(ui: &mut Ui, l: &Look, state: &mut BrowseUi, info: &PanelInf
                 if button(ui, l, "Close").clicked() {
                     state.selected = None;
                 }
-                if button(ui, l, "See its page ↗").clicked() {
+                if button(ui, l, "Open website ↗").clicked() {
                     actions.push(Action::BrowseOpen(item.page.clone()));
                 }
             });
         });
         let by = if item.author.is_empty() { String::new() } else { format!("by {} · ", item.author) };
-        let size = item.size.map_or(String::new(), |s| format!(" · {:.1} MB", s as f64 / 1_048_576.0));
+        let size = file_size(item.size);
         ui.label(RichText::new(format!("{by}{} · {} · {}{size}", item.site.name(), item.site.file_kind(), item.license)).color(l.text_dim).small());
         ui.add_space(6.0);
         // The view: square-ish, filling what's left above the buttons.
@@ -600,7 +598,7 @@ pub fn preview_card(ui: &mut Ui, l: &Look, state: &mut BrowseUi, info: &PanelInf
                     let d = response.drag_delta();
                     actions.push(Action::BrowsePreviewTurn(d.x, d.y));
                 }
-                note(ui, "Drag to turn it", with_alpha(Color32::WHITE, 0.6));
+                note(ui, "Drag to turn", with_alpha(Color32::WHITE, 0.6));
             }
             P::Fetching(done) => {
                 picture(ui);
@@ -632,42 +630,22 @@ pub fn preview_card(ui: &mut Ui, l: &Look, state: &mut BrowseUi, info: &PanelInf
 /// prop", zip and all. (Only places whose things aren't already found
 /// here: Quaternius, Kenney and KayKit come through Poly Pizza.)
 const PLACES: [(&str, &str, &str); 3] = [
-    ("BOOTH", BOOTH_VRM, "The biggest shop for VRChat and VTuber avatars, many free. Its zips hold a VRM or a Unity package: add the zip as it is."),
+    ("BOOTH", BOOTH_VRM, "The biggest shop for VRChat and VTuber avatars, many of them free."),
     ("Niconi Solid", "https://3d.nicovideo.jp/", "MMD models (.pmx), free with a Niconico account. Read each model's rules: many forbid changing it or using it to earn."),
     ("Mixamo", "https://www.mixamo.com/", "Adobe's free rigged characters and animations (.fbx), with an Adobe account."),
 ];
 
-fn more_places(ui: &mut Ui, l: &Look, state: &mut BrowseUi) {
-    let open = state.places_open;
-    let mut toggle = false;
-    card(
-        ui,
-        l,
-        "More places",
-        |ui| toggle = button(ui, l, if open { "Hide" } else { "Show" }).clicked(),
-        |ui| {
-            if !open {
-                ui.label(RichText::new("BOOTH, Niconi Solid and Mixamo, which can't be searched from here.").color(l.text_faint).small());
-                return;
-            }
-            ui.add(
-                egui::Label::new(
-                    RichText::new("These can't be searched from here. Open one, download there, then use + Add avatar or + Add prop: Snapera takes the zip as it comes (VRM, Unity package, MMD, FBX, glTF).")
-                        .color(l.text_faint)
-                        .small(),
-                )
-                .wrap(),
-            );
-            for (name, url, what) in PLACES {
-                ui.horizontal(|ui| {
-                    if button(ui, l, format!("Open {name}")).clicked() {
-                        ui.ctx().open_url(egui::OpenUrl::new_tab(url));
-                    }
-                    ui.add(egui::Label::new(RichText::new(what).color(l.text_dim).small()).wrap());
-                });
-            }
-        },
-    );    if toggle {
-        state.places_open = !open;
-    }
+fn more_places(ui: &mut Ui, l: &Look) {
+    fold(ui, l, "other-websites", "Other websites", "BOOTH, Niconi Solid, Mixamo", |ui| {
+        note(ui, l, "Download on the website, then add the file on the Avatar or Scene and props page. A zip works as it is.");
+        for (name, url, what) in PLACES {
+            ui.horizontal(|ui| {
+                if button(ui, l, format!("Open {name}")).clicked() {
+                    ui.ctx().open_url(egui::OpenUrl::new_tab(url));
+                }
+                ui.add(egui::Label::new(RichText::new(what).color(l.text_dim).small()).wrap());
+            });
+        }
+    });
+    ui.add_space(10.0 * l.density);
 }

@@ -4,7 +4,7 @@ What building Snapera Live **with DLSS** needs. Nothing here is used by the
 ordinary build (`cargo build --release`), and none of it is kept in git.
 
     .\run-dlss.cmd        (build, then start Snapera Live)
-    .\build-dlss.cmd      (build only)
+    .\packaging\build-dlss.cmd      (build only)
 
 (in the Snapera folder; they set the three variables below and run
 `cargo run` or `cargo build` with `--release --features snapera-live/dlss`).
@@ -19,7 +19,7 @@ Plain `cargo run --release` or `cargo build --release` builds Snapera Live
 | `Vulkan-Headers/Include/` | The Vulkan headers NVIDIA's headers refer to. | github.com/KhronosGroup/Vulkan-Headers, tag v1.4.321 |
 | `libclang/` | A spare `libclang.dll` 18.1.1 (see below). | the `libclang` package on PyPI |
 
-`.\build-dlss.cmd` points the build at these: `DLSS_SDK` at `DLSS`, and, unless
+`.\packaging\build-dlss.cmd` points the build at these: `DLSS_SDK` at `DLSS`, and, unless
 this PC already has them, `VULKAN_SDK` at `Vulkan-Headers` (a full Vulkan SDK
 is used instead if installed) and `LIBCLANG_PATH` at `libclang` (an installed
 LLVM in Program Files is used instead; building Snapera Create needs one
@@ -41,6 +41,6 @@ NVIDIA's terms (`DLSS/LICENSE.txt`) apply to anything that ships with DLSS:
 ## If the build stops
 
 - "Unable to find libclang": install LLVM (`winget install LLVM.LLVM`) and
-  run `.\build-dlss.cmd` again.
+  run `.\packaging\build-dlss.cmd` again.
 - "DLSS_SDK environment variable not set": the build was started with plain
-  `cargo build --features ...` instead of `.\build-dlss.cmd`.
+  `cargo build --features ...` instead of `.\packaging\build-dlss.cmd`.

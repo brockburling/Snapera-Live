@@ -37,6 +37,8 @@ pub struct MicStatus {
     pub status: String,
     /// It's open and measuring.
     pub listening: bool,
+    /// It isn't yet, on purpose: Snapera has only just started.
+    pub waiting: bool,
 }
 
 struct Heard {
@@ -153,6 +155,10 @@ fn follow_settings(settings: Res<AppSettings>, mic: Res<Mic>) {
 /// How long after the app starts the microphone is first opened.
 const QUIET_START: Duration = Duration::from_secs(10);
 
+/// How often to look whether the chosen microphone is back, while it's
+/// unplugged.
+const LOOK_AGAIN: Duration = Duration::from_secs(10);
+
 fn spawn_mic_thread(mic: Mic) {
     let spawned = thread::Builder::new().name("microphone".into()).spawn(move || {
         let host = cpal::default_host();
@@ -181,20 +187,32 @@ fn spawn_mic_thread(mic: Mic) {
                 mic.update_status(|s| {
                     s.status = "Listening starts a few seconds after Snapera does".into();
                     s.listening = false;
+                    s.waiting = true;
                 });
                 wait_for_change(&mic, generation, left);
+                mic.update_status(|s| s.waiting = false);
                 continue;
             }
             mic.0.failed.store(false, Ordering::Relaxed);
             match open(&host, &config.device, &mic) {
-                Ok((stream, note)) => {
+                Ok((stream, note, missing)) => {
                     mic.update_status(|s| {
                         s.status = note;
                         s.listening = true;
                     });
-                    // Listen until the settings change or the stream fails.
+                    // Listen until the settings change or the stream fails,
+                    // or the chosen microphone is back (another stands in
+                    // for it while it's unplugged).
+                    let mut looked = Instant::now();
                     while mic.generation() == generation && !mic.0.failed.load(Ordering::Relaxed) {
                         thread::sleep(Duration::from_millis(150));
+                        if missing && looked.elapsed() > LOOK_AGAIN {
+                            looked = Instant::now();
+                            if device_names(&host).contains(&config.device) {
+                                mic.0.refresh.store(true, Ordering::Relaxed);
+                                break;
+                            }
+                        }
                     }
                     drop(stream);
                     *lock(&mic.0.heard) = None;
@@ -241,9 +259,9 @@ fn device_names(host: &cpal::Host) -> Vec<String> {
     names
 }
 
-/// Opens the named microphone (or the default one). Returns the stream and a
-/// status line.
-fn open(host: &cpal::Host, wanted: &str, mic: &Mic) -> Result<(cpal::Stream, String), String> {
+/// Opens the named microphone (or the default one). Returns the stream, a
+/// status line, and whether the named one is missing.
+fn open(host: &cpal::Host, wanted: &str, mic: &Mic) -> Result<(cpal::Stream, String, bool), String> {
     let named = (!wanted.is_empty())
         .then(|| {
             host.input_devices()
@@ -281,7 +299,7 @@ fn open(host: &cpal::Host, wanted: &str, mic: &Mic) -> Result<(cpal::Stream, Str
     } else {
         format!("Listening on {name}")
     };
-    Ok((stream, note))
+    Ok((stream, note, missing))
 }
 
 fn build<T>(device: &cpal::Device, config: &cpal::StreamConfig, mic: &Mic) -> Result<cpal::Stream, cpal::BuildStreamError>

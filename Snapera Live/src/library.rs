@@ -405,9 +405,47 @@ pub(crate) fn free_name(dir: &Path, name: &str) -> String {
         .unwrap_or_else(|| name.to_owned())
 }
 
+/// Copies a `.gltf` and the files it names (its shapes and pictures, also
+/// those in folders beside it) into `target`. Nothing else in its folder,
+/// which may be all of someone's downloads.
+fn copy_gltf(source: &Path, target: &Path) -> std::io::Result<()> {
+    let json: serde_json::Value = serde_json::from_slice(&std::fs::read(source)?).map_err(|e| std::io::Error::other(format!("it isn't a glTF file: {e}")))?;
+    let folder = source.parent().unwrap_or(Path::new(""));
+    let named = ["buffers", "images"].iter().filter_map(|part| json[*part].as_array()).flatten().filter_map(|one| one["uri"].as_str());
+    for uri in named.filter(|uri| !uri.starts_with("data:")) {
+        let file = PathBuf::from(plain_name(uri));
+        // (Only from its own folder down: never up, or somewhere else.)
+        if !file.components().all(|c| matches!(c, std::path::Component::Normal(_) | std::path::Component::CurDir)) || uri.contains(':') {
+            warn!("{} names a file outside its folder, left out: {uri}", source.display());
+            continue;
+        }
+        let to = target.join(&file);
+        if let Some(dir) = to.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        if let Err(why) = std::fs::copy(folder.join(&file), &to) {
+            warn!("{} needs {}, which couldn't be copied: {why}", source.display(), file.display());
+        }
+    }
+    let name = source.file_name().ok_or_else(|| std::io::Error::other("no file name"))?;
+    std::fs::copy(source, target.join(name)).map(|_| ())
+}
+
+/// A file's name as it's written in a link ("wood%20grain.png"), plain.
+fn plain_name(link: &str) -> String {
+    let bytes = link.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut at = 0;
+    while at < bytes.len() {
+        let code = (bytes[at] == b'%').then(|| link.get(at + 1..at + 3).and_then(|hex| u8::from_str_radix(hex, 16).ok())).flatten();
+        out.push(code.unwrap_or(bytes[at]));
+        at += if code.is_some() { 3 } else { 1 };
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 /// Copies a picked file into the library and returns its path inside `assets`.
-/// A `.gltf` file usually needs the files next to it (buffers, textures), so
-/// its whole folder is copied into a subfolder of `props`.
+/// A `.gltf` gets a subfolder of `props`, with the files it needs.
 pub fn import(kind: Kind, source: &Path) -> std::io::Result<String> {
     let (folder, prefix) = match kind {
         Kind::Avatar => ("avatars", "avatars/"),
@@ -436,13 +474,9 @@ pub fn import(kind: Kind, source: &Path) -> std::io::Result<String> {
         let sub = free_name(&dir, &stem);
         let target = dir.join(&sub);
         std::fs::create_dir_all(&target)?;
-        if let Some(src_dir) = source.parent() {
-            for entry in std::fs::read_dir(src_dir)?.flatten() {
-                let path = entry.path();
-                if path.is_file() {
-                    std::fs::copy(&path, target.join(entry.file_name()))?;
-                }
-            }
+        if let Err(why) = copy_gltf(source, &target) {
+            let _ = std::fs::remove_dir_all(&target);
+            return Err(why);
         }
         return Ok(format!("{prefix}{sub}/{file_name}"));
     }
@@ -518,6 +552,10 @@ pub(crate) fn model_size(path: &Path) -> Option<f32> {
     (low.x <= high.x).then(|| (high - low).max_element())
 }
 
+/// A file to add: what it's added as, the file, the folder to take away
+/// after, and the version chosen of a model with several in its package.
+type Picked = (Kind, PathBuf, Option<Arc<Tidy>>, Option<PathBuf>);
+
 fn finish_dialogs(
     dialogs: Res<Dialogs>,
     mut library: ResMut<Library>,
@@ -531,9 +569,7 @@ fn finish_dialogs(
             dialogs.picked.lock().unwrap_or_else(|p| p.into_inner()).push((Kind::Avatar, PathBuf::from(file)));
         }
     });
-    // (Each: what it's added as, its file, the folder to take away after,
-    // and the version chosen of a model with several in its package.)
-    let mut picked: Vec<(Kind, PathBuf, Option<Arc<Tidy>>, Option<PathBuf>)> = {
+    let mut picked: Vec<Picked> = {
         let mut guard = dialogs.picked.lock().unwrap_or_else(|p| p.into_inner());
         guard.drain(..).map(|(kind, path)| (kind, path, None, None)).collect()
     };
@@ -764,6 +800,33 @@ pub fn open_folder(dir: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_gltf_brings_its_own_files_and_no_others() {
+        let base = std::env::temp_dir().join(format!("snapera-gltf-{}", std::process::id()));
+        let (from, to) = (base.join("Downloads"), base.join("props/chair"));
+        std::fs::create_dir_all(from.join("textures")).unwrap();
+        std::fs::create_dir_all(&to).unwrap();
+        let gltf = r#"{ "buffers": [{ "uri": "chair data.bin" }, { "uri": "data:application/octet-stream;base64,AA==" }],
+            "images": [{ "uri": "textures/wood%20grain.png" }, { "uri": "../secret.txt" }, { "uri": "C:/secret.txt" }, { "bufferView": 0 }, { "uri": "gone.png" }] }"#;
+        std::fs::write(from.join("chair.gltf"), gltf).unwrap();
+        std::fs::write(from.join("chair data.bin"), "b").unwrap();
+        std::fs::write(from.join("textures/wood grain.png"), "p").unwrap();
+        std::fs::write(from.join("holiday video.mp4"), "not this").unwrap();
+        std::fs::write(base.join("secret.txt"), "nor this").unwrap();
+        copy_gltf(&from.join("chair.gltf"), &to).unwrap();
+        let mut found: Vec<String> = Vec::new();
+        for dir in [to.clone(), to.join("textures")] {
+            found.extend(std::fs::read_dir(dir).unwrap().flatten().filter(|e| e.path().is_file()).map(|e| e.file_name().to_string_lossy().into_owned()));
+        }
+        found.sort();
+        // (A picture that's missing doesn't stop the rest.)
+        assert_eq!(found, ["chair data.bin", "chair.gltf", "wood grain.png"]);
+        // Not a glTF at all: said, and nothing copied.
+        std::fs::write(from.join("fake.gltf"), "hello").unwrap();
+        assert!(copy_gltf(&from.join("fake.gltf"), &to).is_err());
+        let _ = std::fs::remove_dir_all(&base);
+    }
 
     #[test]
     fn systems_have_no_conflicts() {

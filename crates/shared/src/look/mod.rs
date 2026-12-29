@@ -1,11 +1,12 @@
 //! The look both apps share: theme settings (saved with each app's
-//! settings), the glass panels and fonts (`theme`), and the controls
-//! (`widgets`).
+//! settings), the glass panels and fonts (`theme`), the controls
+//! (`widgets`) and their line icons (`icons`).
 
 use serde::{Deserialize, Serialize};
 
 pub use crate::Rgb;
 
+pub mod icons;
 pub mod theme;
 pub mod widgets;
 
@@ -72,6 +73,8 @@ pub struct ThemeSettings {
     pub panel_fraction: f32,
     /// Show the list of keyboard shortcuts over the preview.
     pub show_shortcuts: bool,
+    /// No fades, slides or other animation in the controls.
+    pub less_motion: bool,
 }
 
 impl ThemeSettings {
@@ -99,7 +102,7 @@ impl Default for ThemeSettings {
             accent: Self::ACCENT,
             dark: Palette::DARK,
             light: Palette::LIGHT,
-            panel_radius: 14.0,
+            panel_radius: 12.0,
             control_radius: 9.0,
             glass_opacity: 0.55,
             glow: 0.6,
@@ -109,6 +112,7 @@ impl Default for ThemeSettings {
             ui_scale: 1.0,
             panel_fraction: 0.34,
             show_shortcuts: true,
+            less_motion: false,
         }
     }
 }

@@ -35,13 +35,13 @@ pub fn to_rgb32(src: &[u8], src_w: u32, src_h: u32, dst: &mut [u8], dst_w: u32, 
     for (y, row) in rows.iter().enumerate() {
         let out = &mut dst[y * w * 4..(y + 1) * w * 4];
         let Some(sy) = row else {
-            for px in out.chunks_exact_mut(4) {
+            for px in out.as_chunks_mut::<4>().0 {
                 px.copy_from_slice(&[0, 0, 0, 255]);
             }
             continue;
         };
         let line = &src[sy * sw * 4..(sy + 1) * sw * 4];
-        for (px, col) in out.chunks_exact_mut(4).zip(&cols) {
+        for (px, col) in out.as_chunks_mut::<4>().0.iter_mut().zip(&cols) {
             match col {
                 Some(sx) => {
                     px[..3].copy_from_slice(&line[sx * 4..sx * 4 + 3]);

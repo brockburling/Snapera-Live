@@ -17,7 +17,7 @@
 #     clean-builds.ps1 -Keep 5    keeps the last 5 versions' builds (3 unless said)
 #     clean-builds.ps1 -Quiet     says nothing unless something went
 #
-# Only ever deletes inside this folder's own build folders (snt, target and
+# Only ever deletes inside the Snapera folder's own build folders (snt, target and
 # target\package), and there only the builds of Snapera's own programs. What
 # the last run that did something took away is in claude-build\cleaned.txt.
 # To start over completely, "cargo clean" does that (and the next build then
@@ -29,7 +29,7 @@ param(
 )
 
 $ErrorActionPreference = 'SilentlyContinue'
-$root = Split-Path -Parent $MyInvocation.MyCommand.Path
+$root = Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)
 if ($Keep -lt 1) { $Keep = 1 }
 
 # Snapera's own programs and libraries, and where Cargo builds them.

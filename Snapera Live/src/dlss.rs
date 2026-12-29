@@ -4,7 +4,7 @@
 //! crate); this module switches it on for the output camera and makes up
 //! for one thing in it (see `OrderNode`).
 //!
-//! It is only part of builds made with the `dlss` feature (`.\build-dlss.cmd`
+//! It is only part of builds made with the `dlss` feature (`.\packaging\build-dlss.cmd`
 //! in the Snapera folder), because building it needs NVIDIA's DLSS SDK (see
 //! `third_party/README.md`). A build without
 //! it still has the choice in the settings and says why it isn't in use.
@@ -206,8 +206,10 @@ fn version_in(library: &[u8]) -> Option<String> {
     let key = wide("FileVersion");
     let at = library.windows(key.len()).position(|w| w == key)? + key.len();
     let letters: Vec<u16> = library[at..]
-        .chunks_exact(2)
-        .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|pair| u16::from_le_bytes(*pair))
         .skip_while(|c| *c == 0)
         .take_while(|c| *c != 0)
         .take(40)
@@ -247,15 +249,6 @@ pub fn name_of(version: &str) -> String {
         Some(n) => format!("DLSS {n}"),
         None => format!("DLSS (library {version})"),
     }
-}
-
-/// The model (NVIDIA calls it a preset) DLSS uses for Snapera's render
-/// sizes when left to choose, which Snapera does. From NVIDIA's programming
-/// guide for 310.4: preset K, its transformer model, is the default for
-/// Quality, Balanced and Performance. Other versions may choose otherwise,
-/// so nothing is claimed for them.
-pub fn default_model(version: &str) -> Option<&'static str> {
-    version.starts_with("310.4").then_some("K")
 }
 
 /// Shows the program's folder in the file manager (to put the library in).
@@ -469,7 +462,6 @@ mod tests {
         file.extend(wide("310,4,0,0"));
         file.extend([0, 0, 9, 9]);
         assert_eq!(version_in(&file).as_deref(), Some("310.4.0"));
-        assert_eq!(default_model("310.4.0"), Some("K"));
         // Shown by NVIDIA's own name for it.
         assert_eq!(name_of("310.4.0"), "DLSS 4");
         assert_eq!(name_of("3.7.20"), "DLSS 3");
@@ -482,7 +474,6 @@ mod tests {
         other.extend(wide("3.7.20.0"));
         other.extend([0, 0]);
         assert_eq!(version_in(&other).as_deref(), Some("3.7.20"));
-        assert_eq!(default_model("3.7.20"), None);
         // No version text, or not a number: nothing, not a guess.
         assert_eq!(version_in(b"just some bytes"), None);
         let mut odd = wide("FileVersion");

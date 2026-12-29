@@ -732,6 +732,7 @@ fn set_up_springs(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn set_up_springs_of(
     commands: &mut Commands,
     root: Entity,

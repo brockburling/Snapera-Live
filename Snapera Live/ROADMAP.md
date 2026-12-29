@@ -53,6 +53,9 @@
   direction: cheek puff and tongue from the webcam need a different
   model (MediaPipe's blendshape model); Create giving its avatars more
   of these shapes; the face-shape editor offering them by hand.
+- **The new interface** (1.19.0): a Home page with the steps to go live,
+  pages with tabs, plainer words, a new look, and the setup guide shown
+  once more to everyone.
 - **YouTube chat by Google's pushed stream** (0.28.0): gRPC, with asking
   every 15 seconds as the fallback. Still to be seen with a live broadcast.
 - **Spout without the copy with any upscaler** (0.28.0): it turned out not

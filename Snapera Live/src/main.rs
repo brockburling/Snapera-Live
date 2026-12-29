@@ -19,7 +19,7 @@
 #[macro_use]
 mod logfile;
 // Making other kinds of character into VRM avatars: shared with Snapera
-// Create (built into each app), in `shared/src/convert`.
+// Create (built into each app), in `crates/shared/src/convert`.
 use snapera_shared::convert::{fbx_model, glb_avatar, unity_package};
 mod avatar;
 mod calibrate;
@@ -72,6 +72,8 @@ mod stabilize;
 #[cfg(test)]
 mod system_check;
 mod tracking;
+mod tray;
+mod webcam_picture;
 mod triggers;
 mod advice;
 mod alpha;
@@ -87,6 +89,7 @@ mod ui;
 mod vcam;
 mod voice;
 
+use bevy::app::{TaskPoolOptions, TaskPoolPlugin};
 use bevy::prelude::*;
 
 /// Version shown in the app: major.minor, plus .patch for small changes.
@@ -103,6 +106,33 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 const QUIET_LOGS: &str = "wgpu=error,naga=warn,bevy_vrm::extensions=error,bevy_gltf::loader=error,\
                           bevy_ecs::hierarchy=error,bevy_render::render_phase=error";
 
+/// The threads Bevy keeps for sharing out a frame's work: one, beside the main
+/// one. (By default it takes most of the processor's. Snapera's frame is
+/// over in two or three milliseconds, too soon for sharing it out to pay:
+/// waking a dozen threads for it took a third of a processor core, more
+/// than the work itself, and a game wants those threads.)
+fn helpers() -> TaskPoolOptions {
+    let mut options = TaskPoolOptions::default();
+    options.compute.min_threads = 1;
+    options.compute.max_threads = 1;
+    options
+}
+
+/// Runs a frame's systems one after another on the main thread, for the same
+/// reason. (Loading files and building shaders still have their own threads.)
+fn one_at_a_time(app: &mut App) {
+    use bevy::ecs::schedule::{ExecutorKind, Schedules};
+    let each = |world: &mut World| {
+        for (_, schedule) in world.resource_mut::<Schedules>().iter_mut() {
+            schedule.set_executor_kind(ExecutorKind::SingleThreaded);
+        }
+    };
+    each(app.world_mut());
+    if let Some(render) = app.get_sub_app_mut(bevy::render::RenderApp) {
+        each(render.world_mut());
+    }
+}
+
 fn main() {
     // Other apps' overlays stay out (before any thread starts).
     overlays::keep_out();
@@ -110,8 +140,13 @@ fn main() {
     if let Some(code) = vcam::handle_command_line() {
         std::process::exit(code);
     }
+    // Already running, in the tray: that one opens, and this one is done.
+    if tray::open_the_running_one() {
+        return;
+    }
     // The splash first: it's up while everything below starts.
-    splash::show();
+    let test_monitor = placement::test_monitor();
+    splash::show(test_monitor.or_else(settings::last_window));
     // The library (avatars, props, scenes in Documents\Snapera): filled the
     // first time from what came with the program, or a library kept beside
     // it before.
@@ -158,6 +193,10 @@ fn main() {
     splash::stage("Starting the graphics…", 0.3);
     // Hidden behind the splash until the avatar and props are in (`splash`).
     let mut window = output::main_window(&settings.output);
+    if let Some(place) = test_monitor {
+        settings.window = place;
+        window.focused = false;
+    }
     placement::at_start(&mut window, &settings.window);
     window.visible = !splash::hide_main_window();
     let mut app = App::new();
@@ -165,6 +204,7 @@ fn main() {
     locked::register(&mut app, snapera_shared::paths::assets_relative());
     app.add_plugins(
             DefaultPlugins
+                .set(TaskPoolPlugin { task_pool_options: helpers() })
                 .set(WindowPlugin {
                     primary_window: Some(window),
                     ..default()
@@ -194,7 +234,7 @@ fn main() {
         .insert_resource(shared)
         .insert_resource(capture)
         .insert_resource(rig::Tracking(tracker))
-        .add_plugins((logfile::LogFilePlugin, splash::SplashPlugin, browse_preview::BrowsePreviewPlugin, rawcam::RawCameraPlugin, placement::PlacementPlugin))
+        .add_plugins((logfile::LogFilePlugin, splash::SplashPlugin, browse_preview::BrowsePreviewPlugin, rawcam::RawCameraPlugin, placement::PlacementPlugin, tray::TrayPlugin))
         .add_plugins((
             persist::PersistPlugin,
             output::OutputPlugin,
@@ -216,6 +256,7 @@ fn main() {
         .add_plugins(streamdeck::StreamDeckPlugin)
         .add_plugins((upscale::UpscalePlugin, fsr_sdk::FsrSdkPlugin, dlss::DlssSetupPlugin, parts::PartsPlugin))
         .add_plugins((kick::KickPlugin, remote::RemotePlugin, animation::AnimationPlugin, steamvr::SteamVrPlugin))
-        .add_plugins((triggers::TriggersPlugin, shortcuts::ShortcutsPlugin, backdrop::BackdropPlugin, twitch::TwitchPlugin, youtube::YouTubePlugin, obs_plugin::ObsPluginPlugin, advice::AdvicePlugin, alpha::AlphaPlugin, spout_direct::SpoutDirectPlugin, grip::GripPlugin, magnet::MagnetPlugin, collide::CollidePlugin, realmouse::RealMousePlugin, calibrate::CalibrationPlugin, browse::BrowsePlugin))
-        .run();
+        .add_plugins((triggers::TriggersPlugin, shortcuts::ShortcutsPlugin, backdrop::BackdropPlugin, twitch::TwitchPlugin, youtube::YouTubePlugin, obs_plugin::ObsPluginPlugin, advice::AdvicePlugin, alpha::AlphaPlugin, spout_direct::SpoutDirectPlugin, grip::GripPlugin, magnet::MagnetPlugin, collide::CollidePlugin, realmouse::RealMousePlugin, calibrate::CalibrationPlugin, browse::BrowsePlugin));
+    one_at_a_time(&mut app);
+    app.run();
 }

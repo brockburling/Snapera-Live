@@ -9,11 +9,30 @@
 //! This file has no Bevy code; the app wraps [`Settings`] in a resource.
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
 pub use snapera_shared::Rgb;
+
+/// What the Home page's setup checklist can't see for itself, and the page
+/// the controls were left on.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+#[serde(default)]
+pub struct HomeSettings {
+    /// A face calibration has worked at least once.
+    pub face_calibrated: bool,
+    /// Where the output goes has been chosen at least once.
+    pub output_chosen: bool,
+    /// The newest setup guide this person has been through (see
+    /// `ui::wizard::GUIDE`): 0 before 1.19, whatever was set up then.
+    pub setup_seen: u32,
+    /// Every step is done (or was skipped): Snapera opens on the last page.
+    pub set_up: bool,
+    /// The page that was open last (`Section::name`).
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub last_page: String,
+}
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
 #[serde(default)]
@@ -45,8 +64,12 @@ pub struct Settings {
     pub online: OnlineSettings,
     /// What is kept from passing through what.
     pub collision: CollisionSettings,
+    /// The Home page's checklist and the page the panel opens on.
+    pub home: HomeSettings,
     /// Where the window was (see `placement`).
     pub window: WindowPlace,
+    /// Minimizing hides the window and leaves an icon by the clock (see `tray`).
+    pub to_tray: bool,
     /// A picture behind the avatar (a file in the library, see
     /// `backdrop`), or none.
     #[serde(skip_serializing_if = "String::is_empty")]
@@ -69,6 +92,9 @@ pub struct Settings {
     /// triggers, put by until it's left. Not kept.
     #[serde(skip)]
     pub visited_triggers: Option<Option<Vec<crate::triggers::Trigger>>>,
+    /// And the avatar it left (by name). Not kept.
+    #[serde(skip)]
+    pub visited_from: String,
 }
 
 /// One avatar's scene, pose and placement, kept while another avatar is in
@@ -458,8 +484,8 @@ pub struct TrackingSettings {
     /// While the body leans, the hands stay where the pose put them (on a
     /// mouse, on a keyboard): the arms give instead.
     pub body_hands_stay: bool,
-    /// How many processor threads the tracking models may use: 1, 2 or 4,
-    /// or 0 to go by the processor (see `tracking_threads`).
+    /// How many processor threads the tracking models may use: 1, 2 or 4
+    /// (0, not chosen, is 1: see `tracking_threads`).
     pub threads: u32,
     /// Carry your brows onto the avatar (if it has brow shapes).
     pub brows: bool,
@@ -1206,8 +1232,19 @@ impl Settings {
         // on, and one with none has none (they can be imported).
         if entering {
             self.visited_triggers = Some(next.triggers);
+            // (A visit from a visit: still from the first.)
+            if leaving.is_none() {
+                self.visited_from.clone_from(&old);
+            }
         } else if leaving.is_none() {
             self.triggers = next.triggers.unwrap_or_default();
+        } else if self.visited_from != new {
+            // Not back from the visit, but on to an avatar chosen by hand:
+            // the triggers go back to the one they're from.
+            let theirs = std::mem::replace(&mut self.triggers, next.triggers.unwrap_or_default());
+            if let Some(first) = self.avatar_states.get_mut(&self.visited_from) {
+                first.triggers = Some(theirs);
+            }
         }
         self.avatar_states.insert(old, previous);
     }
@@ -1280,20 +1317,70 @@ pub fn load() -> Settings {
 
 /// Live's own settings file, as it is.
 fn load_own() -> Settings {
-    let path = settings_path();
-    match std::fs::read_to_string(&path) {
-        Ok(text) => match serde_json::from_str(&text) {
-            Ok(settings) => settings,
-            Err(err) => {
-                eprintln!(
-                    "[settings] {} is not valid ({err}); using defaults",
-                    path.display()
-                );
-                Settings::default()
+    read_or_recover(&settings_path())
+}
+
+/// Reads the settings file. Each time that works, a spare copy is kept
+/// beside it (`settings.backup.json`). A file that can't be read (the power
+/// went while it was being written) is put aside as
+/// `settings.unreadable.json`, not saved over, and the spare is used.
+fn read_or_recover(path: &Path) -> Settings {
+    let (spare, aside) = (path.with_extension("backup.json"), path.with_extension("unreadable.json"));
+    let why = match std::fs::read(path) {
+        Ok(bytes) => match serde_json::from_slice(&bytes) {
+            Ok(settings) => {
+                keep_spare(&bytes, &spare);
+                return settings;
             }
+            Err(why) => why.to_string(),
         },
-        Err(_) => Settings::starter(),
+        Err(why) if why.kind() == std::io::ErrorKind::NotFound => return Settings::starter(),
+        Err(why) => why.to_string(),
+    };
+    let _ = std::fs::copy(path, &aside);
+    let from_spare = std::fs::read(&spare).ok().and_then(|bytes| serde_json::from_slice(&bytes).ok());
+    eprintln!("[settings] {} can't be read ({why}): using {}", path.display(), if from_spare.is_some() { "the spare copy" } else { "the usual settings" });
+    from_spare.unwrap_or_default()
+}
+
+/// Writes the spare copy of the settings, without the sign-ins: those
+/// change as they're used, and signing out should leave none behind.
+fn keep_spare(bytes: &[u8], spare: &Path) {
+    fn without_sign_ins(value: &mut serde_json::Value) {
+        match value {
+            serde_json::Value::Object(all) => {
+                for (name, value) in all {
+                    if name.ends_with("_token") {
+                        *value = "".into();
+                    } else {
+                        without_sign_ins(value);
+                    }
+                }
+            }
+            serde_json::Value::Array(all) => all.iter_mut().for_each(without_sign_ins),
+            _ => {}
+        }
     }
+    let Ok(mut value) = serde_json::from_slice(bytes) else { return };
+    without_sign_ins(&mut value);
+    let Ok(text) = serde_json::to_vec_pretty(&value) else { return };
+    if std::fs::read(spare).is_ok_and(|before| before == text) {
+        return;
+    }
+    if let Err(why) = std::fs::write(spare, text) {
+        eprintln!("[settings] couldn't keep a spare copy: {why}");
+    }
+}
+
+/// Where the window was last, read before anything else is (the splash
+/// opens on the same monitor).
+pub fn last_window() -> Option<WindowPlace> {
+    #[derive(Deserialize)]
+    struct OnlyThat {
+        window: WindowPlace,
+    }
+    let text = std::fs::read(settings_path()).ok()?;
+    serde_json::from_slice::<OnlyThat>(&text).ok().map(|s| s.window).filter(|w| w.known)
 }
 
 /// What collision does. Each part can be switched off on its own: an
@@ -1484,14 +1571,11 @@ pub fn one_mouth_source(was: (bool, bool), now: (bool, bool)) -> (bool, bool) {
 }
 
 /// How many processor threads the tracking models use: what was chosen, or
-/// (chosen 0) two on a processor with twelve threads or more, where two are
-/// hardly missed and tracking a frame takes about a fifth less, else one.
-pub fn tracking_threads(chosen: u32, processor_threads: usize) -> u32 {
-    match chosen {
-        0 if processor_threads >= 12 => 2,
-        0 => 1,
-        n => n.min(4),
-    }
+/// (chosen 0) one. (Two were used on bigger processors before 1.20: a frame
+/// took a fifth less, but the two together took twice the processor, mostly
+/// waiting for each other.)
+pub fn tracking_threads(chosen: u32) -> u32 {
+    chosen.clamp(1, 4)
 }
 
 /// Where the output goes: one place at a time.
@@ -1552,10 +1636,63 @@ mod tests {
     use super::*;
 
     #[test]
+    fn settings_that_cant_be_read_are_kept_and_the_spare_is_used() {
+        let dir = std::env::temp_dir().join(format!("snapera-settings-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.json");
+        // The very first start.
+        assert_eq!(read_or_recover(&path), Settings::starter());
+        // A good file, signed in to Twitch.
+        let mut mine = Settings { background_image: "mine.png".into(), ..Default::default() };
+        mine.twitch.refresh_token = "a-sign-in".into();
+        std::fs::write(&path, serde_json::to_string(&mine).unwrap()).unwrap();
+        assert_eq!(read_or_recover(&path), mine);
+        // Then the power goes while it's written.
+        std::fs::write(&path, [0u8; 64]).unwrap();
+        let back = read_or_recover(&path);
+        assert_eq!(back.background_image, "mine.png");
+        // Its sign-ins aren't in the spare copy.
+        assert_eq!(back.twitch.refresh_token, "");
+        assert!(!std::fs::read_to_string(dir.join("settings.backup.json")).unwrap().contains("a-sign-in"));
+        // And the unreadable one is still there to look at.
+        assert_eq!(std::fs::read(dir.join("settings.unreadable.json")).unwrap(), [0u8; 64]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_avatar_chosen_during_a_visit_has_its_own_triggers() {
+        let named = |names: &[&str]| -> Vec<crate::triggers::Trigger> {
+            names.iter().map(|n| crate::triggers::Trigger { name: (*n).into(), ..Default::default() }).collect()
+        };
+        let own = |names: &[&str]| AvatarState { triggers: Some(named(names)), ..Default::default() };
+        let mut s = Settings { triggers: named(&["dance"]), ..Default::default() };
+        s.avatar_states.insert("b".into(), own(&["wave"]));
+        s.avatar_states.insert("c".into(), own(&["jump"]));
+        // A trigger visits b, one is added meanwhile, then c is chosen.
+        s.visiting = true;
+        s.swap_avatar_state("avatars/a.vrm", "avatars/b.vrm");
+        s.triggers = named(&["dance", "new"]);
+        s.swap_avatar_state("avatars/b.vrm", "avatars/c.vrm");
+        assert_eq!(s.triggers, named(&["jump"]));
+        assert_eq!(s.avatar_states["b"].triggers, Some(named(&["wave"])));
+        // And the first one's are all there when it's back.
+        s.swap_avatar_state("avatars/c.vrm", "avatars/a.vrm");
+        assert_eq!(s.triggers, named(&["dance", "new"]));
+        assert_eq!(s.avatar_states["c"].triggers, Some(named(&["jump"])));
+        // A visit from a visit, then back.
+        for (from, to, visit) in [("a", "b", true), ("b", "c", true), ("c", "a", false)] {
+            s.visiting = visit;
+            s.swap_avatar_state(&format!("{from}.vrm"), &format!("{to}.vrm"));
+            assert_eq!(s.triggers, named(&["dance", "new"]), "{from} to {to}");
+        }
+        assert_eq!(s.avatar_states["b"].triggers, Some(named(&["wave"])));
+        assert_eq!(s.avatar_states["c"].triggers, Some(named(&["jump"])));
+    }
+
+    #[test]
     fn a_triggers_visit_to_another_avatar_keeps_the_triggers() {
         let trigger = |name: &str| crate::triggers::Trigger { name: name.into(), ..Default::default() };
-        let mut s = Settings::default();
-        s.triggers = vec![trigger("dance")];
+        let mut s = Settings { triggers: vec![trigger("dance")], ..Default::default() };
         s.avatar_states.insert("b".into(), AvatarState { triggers: Some(vec![trigger("wave")]), ..Default::default() });
         // The visit: the triggers stay the first avatar's.
         s.visiting = true;
@@ -1664,15 +1801,11 @@ mod tests {
     }
 
     #[test]
-    fn picks_tracking_threads_by_the_processor() {
-        assert_eq!(tracking_threads(0, 16), 2);
-        assert_eq!(tracking_threads(0, 12), 2);
-        assert_eq!(tracking_threads(0, 8), 1);
-        assert_eq!(tracking_threads(0, 0), 1);
-        // A choice is a choice.
-        assert_eq!(tracking_threads(1, 32), 1);
-        assert_eq!(tracking_threads(4, 4), 4);
-        assert_eq!(TrackingSettings::default().threads, 0);
+    fn tracking_uses_one_thread_unless_told() {
+        assert_eq!(tracking_threads(TrackingSettings::default().threads), 1);
+        assert_eq!(tracking_threads(1), 1);
+        assert_eq!(tracking_threads(4), 4);
+        assert_eq!(tracking_threads(99), 4);
     }
 
     #[test]

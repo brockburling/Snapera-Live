@@ -10,6 +10,9 @@ It's a native Windows program written in Rust. There's no game engine or
 browser running underneath, so it starts quickly and leaves your graphics
 card alone while you play.
 
+A setup guide walks you through the first start, and the Home page shows
+what's left to do before you go live.
+
 | | |
 |---|---|
 | Download | https://brockzilla.itch.io/snaperalive |
@@ -89,9 +92,11 @@ Getting it into your stream
   needs Windows 11.
 - Spout2 with a transparent background, or a plain output window, for
   capturing in OBS.
-- A raw camera switch sends your real webcam picture instead of the
-  avatar, without touching your streaming app.
+- A webcam switch sends your real webcam picture in place of the avatar,
+  without touching your streaming app.
 - DLSS and FSR upscaling keep the cost low while you game.
+- Minimizing can put Snapera away in the tray, by the clock, while your
+  avatar keeps going.
 
 
 Triggers
@@ -139,11 +144,10 @@ Tracking happens on your PC and the camera picture never leaves it.
 Snapera Live itself needs no account and sends no analytics or telemetry.
 
 You only sign in to something when you want what it offers: Twitch or
-YouTube for stream triggers, Sketchfab or VRoid Hub to download from them
-in Browse. Those sign-ins are with the site itself, and Snapera only reads.
+YouTube for stream triggers, Sketchfab or VRoid Hub to download from them. Those sign-ins are with the site itself, and Snapera only reads.
 Kick needs no sign-in at all.
 
-Everything that goes online (Browse, Twitch, YouTube, Kick, update checks)
+Everything that goes online (Find more, Twitch, YouTube, Kick, update checks)
 has its own switch. You're asked about each on first launch and can change
 them in Settings. With all of them off, Snapera Live never connects to
 anything.
@@ -180,13 +184,6 @@ Roughly in this order, with no dates.
 Not planned: a modding SDK (the source is right here).
 
 
-Snapera Create
---------------
-
-Snapera Create, for making and editing avatars, is a separate app with its
-own repository. You don't need it to use Snapera Live.
-
-
 Building from source
 --------------------
 
@@ -206,12 +203,10 @@ uses FSR 1.
 
 | Folder | What's in it |
 |---|---|
-| `Snapera Live/` | The app (`snapera-live.exe`). |
-| `shared/` | Code shared with Snapera Create: the look, where files are kept, reading and writing avatar files. |
-| `vcam/`, `vcam-shared/` | Snapera Camera, the virtual webcam. |
-| `sysinfo/` | Graphics card, memory and disk checks. |
+| `Snapera Live/` | The app (`snapera-live.exe`) and its Stream Deck plugin. |
+| `crates/` | The parts it's built from: the look and avatar files (`shared`), the virtual webcam (`vcam`, `vcam-shared`), checks of the PC (`sysinfo`) and one library with a fix (`vendor`). |
 | `assets/` | What ships with the app: tracking models, fonts, the icon. |
-| `packaging/` | Making the download, and the third-party license notices. |
+| `packaging/` | Build scripts, making the download, and the third-party license notices. |
 | `docs/` | The website. |
 
 Your own avatars, props and scenes live in `Documents\Snapera`. Settings

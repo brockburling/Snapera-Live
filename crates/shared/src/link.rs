@@ -8,7 +8,7 @@
 //! running, or when it starts (Live starts Create for it, from the same
 //! folder as itself). A request is taken once, and one older than a few
 //! minutes is dropped. Each app also touches `link/<app>.alive` every second
-//! while it runs, so the other can tell.
+//! while it runs, so the other can tell (Live only where Create is: `around`).
 
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -108,6 +108,12 @@ fn find_program(app: App) -> Option<(PathBuf, bool)> {
 /// The other app's program, if it's there (see `find_program`).
 pub fn program(app: App) -> Option<PathBuf> {
     find_program(app).map(|(program, _)| program)
+}
+
+/// Whether an app is on this PC: installed, or running from somewhere.
+/// (With no other app there's nobody to say anything to.)
+pub fn around(app: App) -> bool {
+    program(app).is_some() || running(app)
 }
 
 /// Starts the other app (it takes its request when it starts).

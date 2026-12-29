@@ -2,7 +2,7 @@
 //! from tracking, to fit the avatar to you.
 //!
 //! - Hands: both hands up beside your face (elbows down), then both
-//!   reaching toward the camera. Sets where the avatar's hands are and how
+//!   reaching toward the webcam. Sets where the avatar's hands are and how
 //!   far they go toward the camera (`handrig::fit_from`).
 //! - Face cutouts: looking straight at the camera. Levels the eye cutouts,
 //!   makes them the same size and centres the mouth (`cutouts::fit_from`).
@@ -78,10 +78,10 @@ impl Calibration {
         let text = match (run.kind, run.step, holding) {
             (Kind::Hands, 0, false) => "Get ready: both hands up beside your face, elbows down",
             (Kind::Hands, 0, true) => "Hold still: hands beside your face",
-            (Kind::Hands, _, false) => "Now: reach both hands straight toward the camera",
-            (Kind::Hands, _, true) => "Hold still: hands reaching toward the camera",
-            (Kind::Face, _, false) => "Get ready: look straight at the camera, eyes open, mouth closed",
-            (Kind::Face, _, true) => "Hold still: looking at the camera",
+            (Kind::Hands, _, false) => "Now: reach both hands straight toward the webcam",
+            (Kind::Hands, _, true) => "Hold still: hands reaching toward the webcam",
+            (Kind::Face, _, false) => "Get ready: look straight at the webcam, eyes open, mouth closed",
+            (Kind::Face, _, true) => "Hold still: looking at the webcam",
         };
         Some((run.kind, text, (t / (GET_READY + HOLD)).min(1.0)))
     }
@@ -125,17 +125,17 @@ fn run_calibration(mut calibration: ResMut<Calibration>, tracking: Res<Tracking>
         Kind::Face => {
             let n = run.face.len();
             if n < ENOUGH {
-                Err("Your face wasn't seen well enough. Face the camera and try again.")
+                Err("Snapera couldn't see your face well enough. Face the webcam and try again.")
             } else {
                 let sum = run.face.iter().fold([Vec3::ZERO; 3], |a, s| [a[0] + s[0], a[1] + s[1], a[2] + s[2]]);
                 let shape = sum.map(|v| v / n as f32);
                 settings.cutouts.fit = crate::cutouts::fit_from(shape);
-                Ok("Calibrated: the cutouts are lined up on your face. Fine-tune below if needed.")
+                Ok("Done. The cutouts are lined up with your face.")
             }
         }
         Kind::Hands if run.step == 0 => {
             if run.hands[0].iter().all(|h| h.len() < ENOUGH) {
-                Err("Your hands weren't seen. Hold them up where the camera sees them and try again.")
+                Err("Snapera couldn't see your hands. Hold them up to the webcam and try again.")
             } else {
                 run.step = 1;
                 run.step_started = Instant::now();
@@ -147,7 +147,7 @@ fn run_calibration(mut calibration: ResMut<Calibration>, tracking: Res<Tracking>
             let beside: Vec<Vec3> = run.hands[0].iter().flatten().copied().collect();
             let reaching: Vec<Vec3> = run.hands[1].iter().flatten().copied().collect();
             match mean(&beside) {
-                None => Err("Your hands weren't seen. Try again."),
+                None => Err("Snapera couldn't see your hands. Try again."),
                 Some(beside) => {
                     let t = &mut settings.tracking;
                     let fit = handrig::fit_from(beside, mean(&reaching), t.hand_range);
@@ -155,9 +155,9 @@ fn run_calibration(mut calibration: ResMut<Calibration>, tracking: Res<Tracking>
                     t.hand_range = fit.range;
                     t.hand_offset = fit.offset;
                     Ok(if mean(&reaching).is_some() {
-                        "Calibrated: the avatar's hands follow yours. Fine-tune below if needed."
+                        "Done. The avatar's hands follow yours."
                     } else {
-                        "Calibrated where your hands were, but reaching out wasn't seen: how far they go toward the camera is unchanged."
+                        "Done, but Snapera didn't see you reach out, so how far the hands go toward the webcam is unchanged."
                     })
                 }
             }

@@ -34,6 +34,88 @@ say how it went: https://github.com/brockburling/Snapera-Live/issues
 - **YouTube's slower checking while nobody chats** (1.6.0): not watched on
   a live channel.
 
+## 1.20.0
+
+Lighter on your PC, and a lot of small things put right.
+
+- **About half the processor use**: with face tracking on, Snapera took
+  about a whole processor core where it was measured, and now takes a
+  little over half of one. It also shows each frame sooner.
+- **Webcams that send compressed pictures** (many do at 1080p) take less
+  than half as long to read.
+- **Less graphics memory**: upscaling only takes what it needs while it's
+  on, and Find avatars and props lets go of the pictures of earlier
+  searches.
+- Snapera no longer holds a silent sound stream open on your speakers, or
+  watches for game controllers.
+- **Your settings are safe if the power goes**: a spare copy is kept, and
+  used if the settings can't be read. Before, Snapera started over with
+  none of your avatars' setups.
+- **Switching avatars while a trigger is showing a scene, pose or prop**
+  puts that avatar's things back first. They used to end up on the new
+  avatar. An avatar chosen while a trigger is visiting another one also
+  keeps its own triggers.
+- **YouTube** waits for the internet instead of asking you to sign in
+  again, at the start and during a stream.
+- **Twitch and Kick** say when they're reconnecting, and don't take longer
+  and longer to come back over a long stream.
+- **Your microphone is used again when you plug it back in.** The default
+  one stands in for it while it's gone.
+- With your face from a phone, VR or another program, lip sync set to
+  help only when your face is lost now waits its turn, and the status at
+  the top says your face is found.
+- The status at the top no longer says "No microphone" for the first ten
+  seconds: Snapera only waits a moment before it listens.
+- A damaged picture from the webcam is passed over. It used to start the
+  webcam again.
+- "Searching" no longer stays on after a search is changed halfway.
+- Adding a .gltf prop copies only the files it needs, not everything in
+  the folder it's in.
+- The picture shown while Snapera starts is on the monitor Snapera was
+  last on, not always the main one.
+- **Websites can't use Snapera's local address**: programs, a Stream Deck
+  and pages on this PC can, but a website open in your browser can't
+  switch your avatar or see what's in your library.
+- Processor use for tracking (Output, under Speed) is now Low, Medium or
+  High.
+
+## 1.19.1
+
+- **Minimize to tray**, in Settings under General: minimizing puts Snapera
+  away as an icon by the clock, and your avatar keeps going. Click the
+  icon to open Snapera again, or right-click it to quit. Starting Snapera
+  while it's in the tray opens the one that's running.
+- Snapera remembers that its window filled the screen. It sometimes
+  forgot.
+
+## 1.19.0
+
+A new look, and everything in a clearer place.
+
+- **A new Home page**: five short steps from nothing to live, what's
+  already done, and a button for the next one. Snapera opens there until
+  you're set up, and on the page you left after that.
+- **Setup runs once more for everyone** after this version, also if you
+  set Snapera up before. What you've already set stays, and you can skip
+  it. After that it stays out of your way, unless you choose Run setup
+  again in Settings.
+- **Fewer places to look**: the menu is in three groups (your avatar,
+  tracking, streaming), each page says at the top what it's for, and long
+  pages are split into tabs. Settings most people never need are folded
+  away. Collision is now "Bumping into things", with the props.
+- **Plain words everywhere**: every label and message was gone over. The
+  long explanations moved behind a small "i" next to a setting.
+- **The look**: softer shadows, icons, pages that fade in, tabs that slide,
+  a light theme whose cards are properly light. Less motion, in Settings
+  under Look, stops the movement.
+- **The top bar** says in one place whether Snapera sees and hears you.
+  Click it for the webcam, face, voice and output. The switch for your
+  own webcam's picture is now simply called Webcam.
+- **Search results have their names back**: they were drawn in black on
+  black.
+- Finger joints are called tip, middle and base, instead of distal,
+  intermediate and proximal. Numbers no longer read "-0".
+
 ## 1.18.0
 
 More of your face on the avatar.

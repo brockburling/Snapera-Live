@@ -3,16 +3,16 @@
 # - Snapera Live: the face-tracked avatar, live (`cargo run`).
 # - Snapera Create: makes and edits avatars and props
 #   (`cargo run -p snapera-create`).
-# - shared: what both use (their look, the assets folder, the link between
+# - crates/shared: what both use (their look, the assets folder, the link between
 #   them). The assets folder beside this file is shared by both apps.
 [workspace]
 resolver = "3"
 # "Snapera *": Live and Create, whichever is here. Each app has its own
 # repository, so a copy of Live's has no Create folder (and that's fine).
-members = ["Snapera *", "shared", "vcam", "vcam-shared", "sysinfo"]
-default-members = ["Snapera Live", "vcam"]
+members = ["Snapera *", "crates/shared", "crates/vcam", "crates/vcam-shared", "crates/sysinfo"]
+default-members = ["Snapera Live", "crates/vcam"]
 # (Not a member: a crate used in place of the published one, see below.)
-exclude = ["vendor"]
+exclude = ["crates/vendor"]
 
 [profile.dev]
 opt-level = 1
@@ -20,8 +20,8 @@ opt-level = 1
 [profile.dev.package."*"]
 opt-level = 3
 
-# bevy_mod_outline with one fix (see vendor/bevy_mod_outline/SNAPERA.md):
+# bevy_mod_outline with one fix (see crates/vendor/bevy_mod_outline/SNAPERA.md):
 # the published one stops the program when an avatar with outlines is drawn
 # while DLSS or FSR are on.
 [patch.crates-io]
-bevy_mod_outline = { path = "vendor/bevy_mod_outline" }
+bevy_mod_outline = { path = "crates/vendor/bevy_mod_outline" }

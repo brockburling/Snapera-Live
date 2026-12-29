@@ -368,6 +368,29 @@ struct Server(Option<Arc<AtomicBool>>);
 #[derive(Resource, Default)]
 pub struct ServerProblem(pub Option<String>);
 
+/// Whether a request comes from a website open in a browser. Programs, a
+/// Stream Deck, an address typed in, and pages on this PC (OBS calls its
+/// local files "http://absolute") may set things off; any website someone
+/// happens to visit may not, nor read what's in their library. Browsers say
+/// which it is.
+fn from_a_website(request: &str) -> bool {
+    let header = |name: &str| {
+        request.lines().skip(1).take_while(|line| !line.is_empty()).find_map(|line| {
+            let (key, value) = line.split_once(':')?;
+            key.trim().eq_ignore_ascii_case(name).then(|| value.trim().to_ascii_lowercase())
+        })
+    };
+    match header("origin") {
+        Some(origin) => origin.strip_prefix("http").is_some_and(|rest| {
+            let host = rest.trim_start_matches('s').trim_start_matches("://");
+            let host = if host.starts_with('[') { host.split_inclusive(']').next() } else { host.split(':').next() };
+            !matches!(host, Some("localhost" | "127.0.0.1" | "[::1]" | "absolute"))
+        }),
+        // (Pictures and links on a page come without that.)
+        None => matches!(header("sec-fetch-site").as_deref(), Some("cross-site" | "same-site")),
+    }
+}
+
 fn serve(listener: TcpListener, events: StreamEvents, run: Arc<AtomicBool>) {
     let _ = listener.set_nonblocking(true);
     while run.load(Ordering::Relaxed) {
@@ -383,11 +406,16 @@ fn serve(listener: TcpListener, events: StreamEvents, run: Arc<AtomicBool>) {
         // "GET /trigger/Wave HTTP/1.1"
         let mut words = request.split_whitespace();
         let (method, path) = (words.next().unwrap_or(""), words.next().unwrap_or("/"));
+        if from_a_website(&request) {
+            let said = "Snapera doesn't take this from websites.\n";
+            let _ = write!(stream, "HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{said}", said.len());
+            continue;
+        }
         let (event, said) = if matches!(method, "GET" | "POST") { answer(path) } else { (None, "Only GET and POST.\n".to_owned()) };
         if let Some(event) = event {
             events.push(event);
         }
-        // (Any page may ask: a Stream Deck's own browser, a local web page.)
+        // (Pages that may ask may read the answer too.)
         let kind = if said.starts_with('{') { "application/json" } else { "text/plain" };
         let _ = write!(
             stream,
@@ -547,6 +575,19 @@ mod tests {
         assert_eq!(answer("/trigger/a+b").0, Some(StreamEvent::Remote { name: "a b".into() }));
         for other in ["/", "/trigger/", "/trigger/%20", "/favicon.ico"] {
             assert_eq!(answer(other).0, None, "{other}");
+        }
+    }
+
+    #[test]
+    fn websites_are_turned_away_and_programs_arent() {
+        let asked = |headers: &str| from_a_website(&format!("GET /trigger/Wave HTTP/1.1\r\nHost: 127.0.0.1:47633\r\n{headers}\r\n"));
+        // A program, an address typed into a browser, a Stream Deck's page,
+        // pages on this PC and in OBS.
+        for fine in ["", "Sec-Fetch-Site: none\r\n", "Origin: null\r\nSec-Fetch-Site: cross-site\r\n", "Origin: file://\r\n", "Origin: http://localhost:8080\r\n", "Origin: http://127.0.0.1\r\n", "Origin: http://[::1]:3000\r\n", "origin: http://absolute\r\n"] {
+            assert!(!asked(fine), "{fine}");
+        }
+        for site in ["Origin: https://example.com\r\n", "Origin: http://127.0.0.1.example.com\r\n", "Origin: http://localhost.example.com:80\r\n", "Sec-Fetch-Site: cross-site\r\nSec-Fetch-Dest: image\r\n"] {
+            assert!(asked(site), "{site}");
         }
     }
 

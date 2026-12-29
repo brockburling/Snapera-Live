@@ -22,7 +22,8 @@ use nokhwa::utils::{
 };
 
 use crate::settings::{CameraSettings, PixelFormat};
-use crate::tracking::TrackerShared;
+use crate::tracking::{TrackerShared, half_from_rgba};
+use crate::webcam_picture::{self, Layout};
 
 const RETRY_DELAY: Duration = Duration::from_secs(2);
 /// With no camera connected, look for one this often.
@@ -40,6 +41,9 @@ pub struct Frame {
 
 #[derive(Default)]
 pub struct Slot {
+    /// The render thread shows the webcam's picture somewhere (the panel,
+    /// the face cutouts, the output). Otherwise no whole pictures are made.
+    pub wanted: bool,
     /// Newest decoded frame, waiting for the render thread to pick it up.
     pub latest: Option<Frame>,
     /// A spare pixel buffer handed back by the render thread for reuse.
@@ -155,8 +159,8 @@ impl CaptureControl {
     }
 }
 
-/// Starts the capture thread. Each frame goes to the preview slot, and a
-/// half-size copy goes to the face tracker.
+/// Starts the capture thread. A half-size copy of each frame goes to the face
+/// tracker, and the whole of it to the slot when something shows it.
 pub fn spawn_capture_thread(slot: SharedSlot, tracker: TrackerShared, control: CaptureControl) {
     let spawned = thread::Builder::new()
         .name("webcam-capture".into())
@@ -174,7 +178,7 @@ pub fn spawn_capture_thread(slot: SharedSlot, tracker: TrackerShared, control: C
                 let (config, generation) = control.config();
                 if config.off {
                     control.update_status(|s| {
-                        s.status = "Camera off".into();
+                        s.status = "Webcam off".into();
                         s.fps = 0.0;
                         s.selected = None;
                     });
@@ -184,7 +188,7 @@ pub fn spawn_capture_thread(slot: SharedSlot, tracker: TrackerShared, control: C
                 if cameras.is_empty() {
                     control.update_status(|s| {
                         s.status =
-                            "No cameras found. Plug one in; Snapera checks every few seconds."
+                            "No webcam found. Plug one in: Snapera looks every few seconds."
                                 .into();
                         s.fps = 0.0;
                         s.selected = None;
@@ -282,14 +286,14 @@ fn explain(error: &str) -> String {
     let e = error.to_lowercase();
     if e.contains("0xc00d3704") || e.contains("lack of hardware resources") || e.contains("in use")
     {
-        "Camera is busy: another app is using it (Camera Hub, OBS, Discord…). \
-         Close that app or pick another camera"
+        "Your webcam is busy: another program is using it (Camera Hub, OBS, Discord…). \
+         Close that program, or pick another webcam."
             .to_owned()
     } else if e.contains("0x80070005") || e.contains("access is denied") {
-        "Windows blocked the camera: allow desktop apps under Settings › Privacy › Camera"
+        "Windows blocks the webcam. In Windows' Settings, under Privacy, Camera, let desktop apps use it."
             .to_owned()
     } else {
-        format!("Camera error: {error}")
+        format!("The webcam didn't work: {error}")
     }
 }
 
@@ -432,6 +436,10 @@ fn prefer_uncompressed(camera: &mut Camera, config: &CaptureConfig) {
     }
 }
 
+/// This many damaged pictures in a row (about a second of them), and the
+/// camera is started again.
+const MOST_DAMAGED: u32 = 30;
+
 /// Streams frames until the configuration changes (returns Ok) or the camera
 /// fails (returns the error).
 fn capture_loop(
@@ -470,6 +478,10 @@ fn capture_loop(
 
     let mut frames_this_period = 0u32;
     let mut seq = 0u64;
+    // Pictures in a row that came damaged.
+    let mut damaged = 0u32;
+    // A buffer to work in, while the render thread takes none.
+    let mut kept: Option<Vec<u8>> = None;
     let mut period_start = Instant::now();
 
     loop {
@@ -480,29 +492,59 @@ fn capture_loop(
         let buffer = camera.frame()?;
         let resolution = buffer.resolution();
         let (width, height) = (resolution.width(), resolution.height());
-        let len = width as usize * height as usize * 4;
-
-        // Reuse the buffer the render thread handed back, if it is the right size.
-        let recycled = slot.lock().spare.take();
-        let mut rgba = match recycled {
-            Some(buf) if buf.len() == len => buf,
-            _ => vec![0u8; len],
-        };
-        buffer.decode_image_to_buffer::<RgbAFormat>(&mut rgba)?;
         seq += 1;
-        tracker.offer_frame(&rgba, width, height, seq);
-
-        {
-            let mut guard = slot.lock();
-            // If the render thread never picked up the previous frame, recycle its buffer.
-            if let Some(stale) = guard.latest.replace(Frame {
-                width,
-                height,
-                rgba,
-                seq,
-            }) {
-                guard.spare = Some(stale.rgba);
+        let (w, h) = (width as usize, height as usize);
+        let data = buffer.buffer();
+        let layout = Layout::of(buffer.source_frame_format(), data.len(), w, h);
+        let track = tracker.wants_frame();
+        let show = slot.lock().wanted;
+        // (Squeezed: opened once, whole if it's shown and else at half size.)
+        let half_only = layout.is_none() && !show && buffer.source_frame_format() == FrameFormat::MJPEG;
+        let mut good = true;
+        // The tracker's half-size picture comes straight from the camera's:
+        // nothing else needs making while only the avatar shows.
+        if track && let Some(layout) = layout {
+            tracker.offer_frame(width, height, seq, |rgb| {
+                webcam_picture::to_half_rgb(layout, data, w, h, rgb);
+                true
+            });
+        } else if track && half_only {
+            good = tracker.offer_frame(width, height, seq, |rgb| webcam_picture::half_from_mjpeg(data, w, h, rgb));
+        }
+        // The whole picture, if something shows it (or it's in a form only
+        // the camera library knows).
+        if show || (track && layout.is_none() && !half_only) {
+            let len = w * h * 4;
+            // In the buffer the render thread handed back, if it's the right size.
+            let mut rgba = match slot.lock().spare.take().or_else(|| kept.take()) {
+                Some(buf) if buf.len() == len => buf,
+                _ => vec![0u8; len],
+            };
+            match layout {
+                Some(layout) => webcam_picture::to_rgba(layout, data, w, h, &mut rgba),
+                None => good = buffer.decode_image_to_buffer::<RgbAFormat>(&mut rgba).is_ok(),
             }
+            if track && layout.is_none() && good {
+                tracker.offer_frame(width, height, seq, |rgb| {
+                    half_from_rgba(&rgba, w, rgb);
+                    true
+                });
+            }
+            if show && good {
+                let mut guard = slot.lock();
+                // If the render thread never picked up the previous frame, recycle its buffer.
+                if let Some(stale) = guard.latest.replace(Frame { width, height, rgba, seq }) {
+                    guard.spare = Some(stale.rgba);
+                }
+            } else {
+                kept = Some(rgba);
+            }
+        }
+        // A damaged picture now and then is passed over (a loose plug, a busy
+        // USB port); nothing but damaged ones is the camera's problem.
+        damaged = if good { 0 } else { damaged + 1 };
+        if damaged >= MOST_DAMAGED {
+            return Err("the webcam's pictures arrive damaged".into());
         }
 
         frames_this_period += 1;
@@ -564,7 +606,7 @@ mod tests {
             "Could not capture frame: Hardware MFT failed to start streaming due to \
              lack of hardware resources. (0xC00D3704)",
         );
-        assert!(text.starts_with("Camera is busy"), "{text}");
+        assert!(text.starts_with("Your webcam is busy"), "{text}");
     }
 
     #[test]

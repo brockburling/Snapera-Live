@@ -245,8 +245,8 @@ fn prop_triangles(
             }
         };
         match mesh.indices() {
-            Some(Indices::U16(i)) => i.chunks_exact(3).for_each(|t| add([t[0] as usize, t[1] as usize, t[2] as usize])),
-            Some(Indices::U32(i)) => i.chunks_exact(3).for_each(|t| add([t[0] as usize, t[1] as usize, t[2] as usize])),
+            Some(Indices::U16(i)) => i.as_chunks::<3>().0.iter().for_each(|t| add(t.map(|k| k as usize))),
+            Some(Indices::U32(i)) => i.as_chunks::<3>().0.iter().for_each(|t| add(t.map(|k| k as usize))),
             None => (0..positions.len() / 3).for_each(|t| add([t * 3, t * 3 + 1, t * 3 + 2])),
         }
     }
@@ -553,8 +553,8 @@ fn measure_body(
                 }
             };
             match mesh.indices() {
-                Some(Indices::U16(i)) => i.chunks_exact(3).for_each(|t| add([t[0] as usize, t[1] as usize, t[2] as usize])),
-                Some(Indices::U32(i)) => i.chunks_exact(3).for_each(|t| add([t[0] as usize, t[1] as usize, t[2] as usize])),
+                Some(Indices::U16(i)) => i.as_chunks::<3>().0.iter().for_each(|t| add(t.map(|k| k as usize))),
+                Some(Indices::U32(i)) => i.as_chunks::<3>().0.iter().for_each(|t| add(t.map(|k| k as usize))),
                 None => (0..positions.len() / 3).for_each(|t| add([t * 3, t * 3 + 1, t * 3 + 2])),
             }
         }

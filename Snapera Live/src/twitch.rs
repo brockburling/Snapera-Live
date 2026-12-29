@@ -194,6 +194,16 @@ enum RefreshError {
 /// A stop was asked for.
 struct Stopped;
 
+/// How long to wait before connecting again: soon after a connection that
+/// had held for a while, longer each time after ones that don't.
+pub(crate) fn again_in(failures: &mut u64, held: Duration) -> Duration {
+    if held > Duration::from_secs(60) {
+        *failures = 0;
+    }
+    *failures += 1;
+    Duration::from_secs(if *failures == 1 { 2 } else { (*failures).min(6) * 5 })
+}
+
 struct Session {
     twitch: Twitch,
     mine: u64,
@@ -285,13 +295,13 @@ impl Session {
             if self.stopped() {
                 return Ok(());
             }
+            let started = Instant::now();
             match self.listen(&tokens, &me) {
-                Ok(()) | Err(ListenEnd::Stopped) => return Ok(()),
+                Err(ListenEnd::Stopped) => return Ok(()),
                 Err(ListenEnd::Lost { why, refused }) => {
-                    failures += 1;
                     warn!("Twitch: {why}; connecting again");
                     self.twitch.set(self.mine, Status::Reconnecting);
-                    if self.wait(Duration::from_secs(failures.min(6) * 5)).is_err() {
+                    if self.wait(again_in(&mut failures, started.elapsed())).is_err() {
                         return Ok(());
                     }
                     // A fresh token only when this one is old or Twitch
@@ -304,7 +314,6 @@ impl Session {
                         }
                     }
                 }
-                Err(ListenEnd::Listening) => failures = 0,
             }
         }
     }
@@ -368,6 +377,8 @@ impl Session {
                 }
                 // Not typed in yet.
                 Err((400, why)) if why.contains("authorization_pending") => {}
+                // (Not reached this time: the code is still good.)
+                Err((0, _)) => {}
                 Err((400, why)) if why.contains("slow_down") => self.wait(every).map_err(|_| None)?,
                 Err((_, why)) => return Err(Some(format!("Twitch refused the sign-in: {why}"))),
             }
@@ -447,7 +458,7 @@ impl Session {
 
     /// Connects, asks for the events, and passes them on until the
     /// connection is lost or a stop is asked for.
-    fn listen(&self, tokens: &Tokens, (id, name): &(String, String)) -> Result<(), ListenEnd> {
+    fn listen(&self, tokens: &Tokens, (id, name): &(String, String)) -> Result<std::convert::Infallible, ListenEnd> {
         let (mut socket, session, mut keepalive) = self.open(&self.endpoints.ws)?;
         let channel = json!({ "broadcaster_user_id": id });
         let wanted = [
@@ -499,12 +510,7 @@ impl Session {
             let message = match read(&mut socket) {
                 Ok(Some(message)) => message,
                 Ok(None) => continue,
-                // Having listened, the next try starts from a clean count.
-                Err(ListenEnd::Lost { why, .. }) => {
-                    warn!("Twitch: {why}");
-                    return Err(ListenEnd::Listening);
-                }
-                Err(other) => return Err(other),
+                Err(end) => return Err(end),
             };
             heard = Instant::now();
             let meta = &message["metadata"];
@@ -549,11 +555,10 @@ impl Session {
 /// Why listening ended.
 enum ListenEnd {
     Stopped,
-    /// Couldn't get going. `refused`: Twitch turned the sign-in down, so a
-    /// fresh token is worth getting before the next try.
+    /// Couldn't get going, or the connection was lost. `refused`: Twitch
+    /// turned the sign-in down, so a fresh token is worth getting before
+    /// the next try.
     Lost { why: String, refused: bool },
-    /// Was listening, then lost the connection.
-    Listening,
 }
 
 fn lost(why: impl Into<String>) -> ListenEnd {
@@ -867,6 +872,12 @@ mod tests {
             // Twice, as Twitch sometimes does: it should count once.
             socket.send(Message::text(chat.to_string())).unwrap();
             socket.send(Message::text(chat.to_string())).unwrap();
+            std::thread::sleep(Duration::from_millis(1500));
+            // The connection drops; the next one is let in too.
+            drop(socket);
+            let Ok((stream, _)) = ws.accept() else { return };
+            let mut socket = tungstenite::accept(stream).unwrap();
+            socket.send(Message::text(hello.to_string().replace("session-1", "session-2"))).unwrap();
             std::thread::sleep(Duration::from_secs(20));
         });
         (endpoints, asked)
@@ -940,8 +951,22 @@ mod tests {
         assert!(asked.contains("channel.chat.message") && asked.contains("channel.cheer"), "{asked}");
         assert!(asked.contains("\"moderator_user_id\":\"42\""), "{asked}");
 
+        // The connection drops: it says so, and connects again.
+        wait_for(&|| twitch.status() == Status::Reconnecting);
+        wait_for(&|| matches!(twitch.status(), Status::Connected { .. }));
+
         twitch.disconnect();
         assert_eq!(twitch.status(), Status::Off);
+    }
+
+    #[test]
+    fn waits_longer_only_for_connections_that_dont_hold() {
+        let (short, long) = (Duration::from_secs(1), Duration::from_secs(3600));
+        let mut failures = 0;
+        let waits: Vec<u64> = [short, short, short, long, short, long].map(|held| again_in(&mut failures, held).as_secs()).into();
+        assert_eq!(waits, [2, 10, 15, 2, 10, 2]);
+        failures = 50;
+        assert_eq!(again_in(&mut failures, short).as_secs(), 30);
     }
 
     #[test]

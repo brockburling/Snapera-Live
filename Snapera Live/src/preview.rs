@@ -89,7 +89,12 @@ fn upload_latest_frame(
     mut materials: ResMut<Assets<StandardMaterial>>,
     mut recent: Local<RecentFrames>,
 ) {
-    let newest = shared.lock().latest.take();
+    // (Whole pictures are only made while something shows them.)
+    let newest = {
+        let mut slot = shared.lock();
+        slot.wanted = wanted.0 || settings.output.raw_camera || settings.cutouts.enabled;
+        slot.latest.take()
+    };
     if let Some(frame) = &newest
         // (Raw camera puts this same picture in the output.)
         && (wanted.0 || settings.output.raw_camera)

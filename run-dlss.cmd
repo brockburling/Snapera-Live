@@ -13,6 +13,6 @@ cd /d "%ROOT%"
 rem Builds go in the "snt" folder here, whatever else is set on this PC.
 set "CARGO_TARGET_DIR=%~dp0snt"
 rem Builds more than three versions old are taken out of Cargo's build folder
-rem first (see clean-builds.ps1): it grew past 250 GB without this.
-powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0clean-builds.ps1" -Quiet
+rem first (see packaging\clean-builds.ps1): it grew past 250 GB without this.
+powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0packaging\clean-builds.ps1" -Quiet
 cargo run --release --features snapera-live/dlss %*

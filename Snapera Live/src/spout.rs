@@ -250,7 +250,9 @@ mod names {
 
     pub fn read(buffer: &[u8]) -> BTreeSet<String> {
         buffer
-            .chunks_exact(NAME_LEN)
+            .as_chunks::<NAME_LEN>()
+            .0
+            .iter()
             .map(|slot| {
                 let end = slot.iter().position(|b| *b == 0).unwrap_or(NAME_LEN);
                 String::from_utf8_lossy(&slot[..end]).into_owned()
@@ -261,7 +263,7 @@ mod names {
 
     pub fn write(names: &BTreeSet<String>, buffer: &mut [u8]) {
         buffer.fill(0);
-        for (slot, name) in buffer.chunks_exact_mut(NAME_LEN).zip(names) {
+        for (slot, name) in buffer.as_chunks_mut::<NAME_LEN>().0.iter_mut().zip(names) {
             let bytes = name.as_bytes();
             let n = bytes.len().min(NAME_LEN - 1);
             slot[..n].copy_from_slice(&bytes[..n]);

@@ -11,9 +11,20 @@ use egui::{Align, Context, Layout, RichText, Ui};
 
 use super::panel::{ACCENTS, Action, PanelInfo, PanelState, Section, online_choices, preview_image, voice_meter};
 use super::theme::{self, Look, with_alpha};
-use super::widgets::{button, primary_button, segmented, swatch, toggle};
+use super::widgets::{button, primary_button, segmented, swatch, toggle, pick as pick_one};
 use crate::settings::{OutputTo, Settings};
 use snapera_shared::look::ThemeMode;
+
+/// The setup guide's own version. Everyone goes through each version once:
+/// raise it when the guide has changed so much that people who already know
+/// Snapera should see it again (as 1.19's new look did).
+pub const GUIDE: u32 = 1;
+
+/// Whether to show the guide at start: only to someone who hasn't been
+/// through this version of it.
+fn wanted(settings: &Settings) -> bool {
+    settings.home.setup_seen < GUIDE
+}
 
 /// The pages, in order.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -45,7 +56,7 @@ impl Page {
     fn title(self) -> &'static str {
         match self {
             Page::Welcome => "Welcome to Snapera Live",
-            Page::Camera => "Which camera should watch you?",
+            Page::Camera => "Which webcam should watch you?",
             Page::Microphone => "Should your voice move the mouth?",
             Page::Output => "Where should your avatar show up?",
             Page::Look => "How should Snapera look?",
@@ -73,6 +84,7 @@ fn small(ui: &mut Ui, l: &Look, text: &str) {
 
 /// A choice among a few: a framed card with its name, a line on what it is,
 /// and what's good and less good about it. Returns whether it was clicked.
+#[allow(clippy::too_many_arguments)]
 fn choice(ui: &mut Ui, l: &Look, chosen: bool, name: &str, tag: Option<&str>, what: &str, good: &[&str], less: &[&str]) -> bool {
     let stroke = if chosen { egui::Stroke::new(2.0_f32, l.accent) } else { egui::Stroke::new(1.0_f32, with_alpha(l.text_faint, 0.35)) };
     let fill = if chosen { with_alpha(l.accent, 0.10) } else { with_alpha(l.text_faint, 0.05) };
@@ -82,7 +94,7 @@ fn choice(ui: &mut Ui, l: &Look, chosen: bool, name: &str, tag: Option<&str>, wh
         ui.set_width(ui.available_width());
         ui.set_min_height(l.text_size * 19.5);
         ui.horizontal(|ui| {
-            ui.label(RichText::new(name).color(l.text).size(l.text_size * 1.15).strong());
+            ui.label(RichText::new(name).font(theme::bold(l.text_size * 1.15)).color(l.text));
             if chosen {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.label(RichText::new("Chosen").color(l.accent).small());
@@ -104,11 +116,17 @@ fn choice(ui: &mut Ui, l: &Look, chosen: bool, name: &str, tag: Option<&str>, wh
     inner.response.interact(egui::Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
 }
 
+/// The guide is done with, to the end or skipped.
+fn finished(settings: &mut Settings) {
+    settings.home.setup_seen = GUIDE;
+}
+
 /// Draws the setup over the whole window. Returns `true` while it's shown
 /// (the panel isn't drawn then).
 pub fn show(ctx: &Context, l: &Look, settings: &mut Settings, state: &mut PanelState, info: &PanelInfo, actions: &mut Vec<Action>) -> bool {
-    // First launch starts it; "Run setup again" starts it too.
-    if state.wizard.is_none() && !settings.online.asked {
+    // The first launch starts it, and the first launch after a version that
+    // changed it; "Run setup again" starts it too.
+    if state.wizard.is_none() && wanted(settings) {
         state.wizard = Some(Page::Welcome);
     }
     // For pictures of each page in tests: `SNAPERA_WIZARD=3` holds page 3.
@@ -166,7 +184,7 @@ pub fn show(ctx: &Context, l: &Look, settings: &mut Settings, state: &mut PanelS
         let done_to = bar.left() + bar.width() * (at + 1) as f32 / Page::ALL.len() as f32;
         ui.painter().rect_filled(egui::Rect::from_min_max(bar.min, egui::pos2(done_to, bar.bottom())), 2.0, l.accent);
         ui.add_space(l.text_size * 1.2);
-        ui.label(RichText::new(page.title()).color(l.text).size(l.text_size * 1.9).strong());
+        ui.label(RichText::new(page.title()).font(theme::bold(l.text_size * 1.9)).color(l.text));
         ui.add_space(l.text_size * 0.8);
 
         let buttons = l.text_size * 4.2;
@@ -174,7 +192,7 @@ pub fn show(ctx: &Context, l: &Look, settings: &mut Settings, state: &mut PanelS
         egui::ScrollArea::vertical().id_salt(format!("setup {page:?}")).max_height(room).min_scrolled_height(room).auto_shrink([false, false]).show(ui, |ui| {
             ui.set_width(width);
             match page {
-                Page::Welcome => welcome(ui, l),
+                Page::Welcome => welcome(ui, l, settings.online.asked),
                 Page::Camera => camera(ui, l, settings, info, actions),
                 Page::Microphone => microphone(ui, l, settings, info, actions),
                 Page::Output => output(ui, l, settings, info, actions),
@@ -211,8 +229,11 @@ pub fn show(ctx: &Context, l: &Look, settings: &mut Settings, state: &mut PanelS
 
     if let Some(to) = go {
         state.wizard = Some(to);
+        // (Seen and passed on from: that's a choice, also of what it was.)
+        settings.home.output_chosen |= page == Page::Output && to == Page::Output.moved(1);
     }
     if finish {
+        finished(settings);
         state.wizard = None;
         if !settings.online.asked {
             settings.online.asked = true;
@@ -224,12 +245,21 @@ pub fn show(ctx: &Context, l: &Look, settings: &mut Settings, state: &mut PanelS
     true
 }
 
-fn welcome(ui: &mut Ui, l: &Look) {
+/// The first page. `again` for someone who had Snapera set up before.
+fn welcome(ui: &mut Ui, l: &Look, again: bool) {
+    if again {
+        note(ui, l, "Snapera has a new look, and everything has moved to a clearer place. This is a quick tour of the setup.");
+        ui.add_space(10.0);
+        note(ui, l, "What you've already set stays as it is, along with your avatars, scenes and triggers. Click Next to keep what's chosen, or change it on the way.");
+        ui.add_space(10.0);
+        small(ui, l, "You only see this once. To see it again, use Run setup again in Settings.");
+        return;
+    }
     note(ui, l, "Snapera Live turns you into a 3D avatar. Your webcam watches your face and hands, and the avatar moves the way you do, live, for streams, calls and recordings.");
     ui.add_space(10.0);
-    note(ui, l, "This takes about a minute. You'll pick your camera and microphone, where the avatar should show up, and an avatar to start with.");
+    note(ui, l, "This takes about a minute. You'll pick your webcam and microphone, where your avatar should show up, and an avatar to start with.");
     ui.add_space(10.0);
-    small(ui, l, "Nothing here is final: everything can be changed later, and you can run this setup again from Settings. Your camera picture never leaves this PC.");
+    small(ui, l, "Nothing here is final: everything can be changed later, and you can run this setup again from Settings. The webcam's picture never leaves this PC.");
 }
 
 fn camera(ui: &mut Ui, l: &Look, settings: &mut Settings, info: &PanelInfo, actions: &mut Vec<Action>) {
@@ -237,26 +267,26 @@ fn camera(ui: &mut Ui, l: &Look, settings: &mut Settings, info: &PanelInfo, acti
     ui.add_space(8.0);
     let camera = &mut settings.camera;
     if info.cameras.is_empty() {
-        ui.label(RichText::new("No camera was found. Plug one in, then click Look again.").color(l.warn));
+        ui.label(RichText::new("No webcam was found. Plug one in, then click Refresh.").color(l.warn));
     }
     for (i, name) in info.cameras.iter().enumerate() {
         let chosen = !camera.off && info.camera_selected == Some(i);
-        if ui.radio(chosen, RichText::new(name).color(l.text)).clicked() {
+        if pick_one(ui, l, chosen, RichText::new(name).color(l.text)).clicked() {
             camera.off = false;
             camera.device = i as u32;
             camera.device_name = name.clone();
         }
     }
-    if ui.radio(camera.off, RichText::new("No camera for now").color(l.text_dim)).clicked() {
+    if pick_one(ui, l, camera.off, RichText::new("No webcam for now").color(l.text_dim)).clicked() {
         camera.off = true;
     }
     ui.add_space(4.0);
-    if button(ui, l, "Look again").on_hover_text("Looks for cameras again, after plugging one in").clicked() {
+    if button(ui, l, "Refresh").on_hover_text("Look for webcams again").clicked() {
         actions.push(Action::RefreshCameras);
     }
     ui.add_space(10.0);
     if camera.off {
-        small(ui, l, "Without a camera the avatar stands still. You can pick one later under Output.");
+        small(ui, l, "Without a webcam the avatar stands still. You can pick one later under Face and body.");
     } else {
         ui.scope(|ui| {
             ui.set_max_width(l.text_size * 26.0);
@@ -267,7 +297,7 @@ fn camera(ui: &mut Ui, l: &Look, settings: &mut Settings, info: &PanelInfo, acti
 }
 
 fn microphone(ui: &mut Ui, l: &Look, settings: &mut Settings, info: &PanelInfo, actions: &mut Vec<Action>) {
-    note(ui, l, "The camera already moves the avatar's mouth. A microphone adds your voice, so the mouth keeps moving when the camera can't see your face well.");
+    note(ui, l, "The webcam already moves the avatar's mouth. A microphone adds your voice, so the mouth keeps moving when the webcam can't see your face well.");
     ui.add_space(8.0);
     let voice = &mut settings.voice;
     ui.horizontal(|ui| {
@@ -276,19 +306,19 @@ fn microphone(ui: &mut Ui, l: &Look, settings: &mut Settings, info: &PanelInfo, 
     });
     ui.add_space(6.0);
     if !voice.enabled {
-        small(ui, l, "Off: the mouth follows the camera only. You can turn this on later under Tracking.");
+        small(ui, l, "The mouth follows the webcam only. You can turn this on later in the top bar.");
         return;
     }
-    if ui.radio(voice.device.is_empty(), RichText::new("Windows' default microphone").color(l.text)).clicked() {
+    if pick_one(ui, l, voice.device.is_empty(), RichText::new("Windows' default microphone").color(l.text)).clicked() {
         voice.device.clear();
     }
     for name in info.mic.devices {
-        if ui.radio(voice.device == *name, RichText::new(name).color(l.text)).clicked() {
+        if pick_one(ui, l, voice.device == *name, RichText::new(name).color(l.text)).clicked() {
             voice.device.clone_from(name);
         }
     }
     ui.add_space(4.0);
-    if button(ui, l, "Look again").clicked() {
+    if button(ui, l, "Refresh").clicked() {
         actions.push(Action::RefreshMicrophones);
     }
     ui.add_space(10.0);
@@ -339,7 +369,7 @@ fn output(ui: &mut Ui, l: &Look, settings: &mut Settings, info: &PanelInfo, acti
             &mut uis[2 % n],
             l,
             now == OutputTo::Window,
-            "Output window",
+            "OBS window",
             Some("Works everywhere"),
             "Snapera shows the avatar in a plain window, and OBS captures that window.",
             &["Nothing to install", "Works on Windows 10"],
@@ -375,7 +405,7 @@ fn look(ui: &mut Ui, l: &Look, settings: &mut Settings) {
     ui.add_space(10.0);
     let theme = &mut settings.theme;
     ui.horizontal(|ui| {
-        ui.label(RichText::new("Brightness").color(l.text_dim));
+        ui.label(RichText::new("Theme").color(l.text_dim));
         ui.add_space(8.0);
         segmented(ui, l, &mut theme.mode, &[(ThemeMode::Dark, "Dark"), (ThemeMode::Light, "Light")]);
     });
@@ -406,7 +436,7 @@ fn stream_deck(ui: &mut Ui, l: &Look, settings: &mut Settings, info: &PanelInfo,
     ui.add_space(10.0);
     super::panel::stream_deck_rows(ui, l, settings, info, actions);
     ui.add_space(6.0);
-    small(ui, l, "Skip this if you don't have one: it's in Triggers, \"Keys and other programs\", whenever you want it.");
+    small(ui, l, "Skip this if you don't have one. You can find this later under Triggers, Connections.");
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -433,9 +463,9 @@ fn avatar(ui: &mut Ui, l: &Look, settings: &mut Settings, state: &mut PanelState
             actions.push(Action::AddAvatar);
         }
         if settings.online.browse
-            && button(ui, l, "Find one in Browse").on_hover_text("Finishes setup and opens Browse, where free avatars can be searched and added").clicked()
+            && button(ui, l, "Find a free one").on_hover_text("Finishes setup and opens the Find more page").clicked()
         {
-            state.section = Section::Browse;
+            state.section = Section::Find;
             *finish = true;
         }
     });
@@ -444,10 +474,10 @@ fn avatar(ui: &mut Ui, l: &Look, settings: &mut Settings, state: &mut PanelState
         ui.label(RichText::new(text).color(if *ok { l.good } else { l.warn }));
     }
     ui.add_space(6.0);
-    small(ui, l, "More any time: Browse (in the list on the left) has free avatars and props, added with one click. The Avatar and Props sections take files you downloaded yourself.");
+    small(ui, l, "You can add more at any time: free ones on the Find more page, your own files on the Avatar page.");
     if !settings.online.browse {
         ui.add_space(4.0);
-        small(ui, l, "Browse is switched off (you chose that on the last page). Go Back to switch it on.");
+        small(ui, l, "Find more is switched off. Go back to Online features to switch it on.");
     }
 }
 
@@ -455,10 +485,10 @@ fn avatar(ui: &mut Ui, l: &Look, settings: &mut Settings, state: &mut PanelState
 /// along the top, the list of sections, the chosen section's controls, and
 /// the avatar. Each with its number and what to say about it.
 const PARTS: [(&str, &str, [f32; 4]); 4] = [
-    ("Top bar", "where the output goes, and the Raw camera switch to show your real webcam instead.", [0.0, 0.0, 1.0, 0.13]),
-    ("Sections", "Avatar, Props, Browse, Tracking, Output, Settings and the rest. Click one to open it.", [0.0, 0.13, 0.13, 1.0]),
-    ("Controls", "everything for the section you clicked. Under Tracking, \"Calibrate\" fits the hands to your desk: worth doing once.", [0.13, 0.13, 0.42, 1.0]),
-    ("Your avatar", "live, as others will see it. Drag props around right in the picture.", [0.42, 0.13, 1.0, 1.0]),
+    ("Top bar", "shows if Snapera sees you, and switches your voice, your webcam and where your avatar goes.", [0.0, 0.0, 1.0, 0.13]),
+    ("Menu", "every page. Start with Home: it walks you through the rest.", [0.0, 0.13, 0.13, 1.0]),
+    ("Controls", "the settings of the page you opened. The small \"i\" next to a setting explains it.", [0.13, 0.13, 0.42, 1.0]),
+    ("Your avatar", "live, the way others will see you. You can drag the avatar and props right on the picture.", [0.42, 0.13, 1.0, 1.0]),
 ];
 
 /// A small drawing of the main window with its parts numbered.
@@ -511,9 +541,9 @@ fn done(ui: &mut Ui, l: &Look, settings: &Settings) {
     }
     ui.add_space(8.0);
     let next = match settings.output.output_to() {
-        OutputTo::Spout => "Next step in OBS: add a \"Spout2 Capture\" source. The Output section shows how to get the plugin.",
+        OutputTo::Spout => "Next step in OBS: add a \"Spout2 Capture\" source. The Output page shows how to get the plugin.",
         OutputTo::Camera => "Next step in your other program: pick the webcam named \"Snapera Camera\".",
-        OutputTo::Window => "Next step in OBS: add a \"Window Capture\" source and pick Snapera's output window.",
+        OutputTo::Window => "Next step in OBS: add a \"Window Capture\" source and pick the Snapera window.",
     };
     note(ui, l, next);
     small(ui, l, "You can come back to this setup any time: Settings, \"Run setup again\".");
@@ -538,6 +568,23 @@ mod tests {
         // The four parts cover the whole picture exactly once.
         let area: f32 = PARTS.iter().map(|(_, _, [x0, y0, x1, y1])| (x1 - x0) * (y1 - y0)).sum();
         assert!((area - 1.0).abs() < 1e-5, "{area}");
+    }
+
+    #[test]
+    fn everyone_sees_the_new_guide_once() {
+        // Someone new.
+        let mut settings = Settings::default();
+        assert!(wanted(&settings));
+        // Someone who set Snapera up before the guide was renewed: their
+        // file says nothing about it.
+        settings = serde_json::from_str(r#"{"online":{"asked":true},"home":{"set_up":true}}"#).unwrap();
+        assert!(wanted(&settings));
+        // Been through it, or skipped it: never again, also from the file.
+        finished(&mut settings);
+        assert!(!wanted(&settings));
+        let kept: Settings = serde_json::from_str(&serde_json::to_string(&settings).unwrap()).unwrap();
+        assert!(!wanted(&kept));
+        assert!(kept.online.asked && kept.home.set_up, "what was set stays");
     }
 
     #[test]

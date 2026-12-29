@@ -9,8 +9,7 @@
 //! Neither the feed nor that address is something Kick documents or
 //! promises: it's what the site itself uses, and it may change. Kick's
 //! official way for apps (webhooks) needs a server on the internet to
-//! receive them, which a program on someone's computer isn't. Follows,
-//! subs and gifts aren't heard yet: only chat.
+//! receive them, which a program on someone's computer isn't.
 //!
 //! Runs on a thread of its own, like `twitch` and `youtube`.
 
@@ -137,15 +136,15 @@ impl Kick {
                 }
             }
         };
-        let mut failures = 0u32;
+        let mut failures = 0u64;
         while !self.stopped(mine) {
+            let started = Instant::now();
             match self.listen(mine, channel, (chatroom, channel_id), events) {
                 Ok(()) => return,
                 Err(why) => {
-                    failures += 1;
                     warn!("Kick: {why}; connecting again");
                     self.set(mine, Status::Reconnecting);
-                    let until = Instant::now() + Duration::from_secs(u64::from(failures.min(6)) * 5);
+                    let until = Instant::now() + crate::twitch::again_in(&mut failures, started.elapsed());
                     while Instant::now() < until {
                         if self.stopped(mine) {
                             return;

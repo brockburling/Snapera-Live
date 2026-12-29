@@ -62,7 +62,7 @@ your own avatars, props, scenes or settings go in.
   cargo-about (`about.toml`, `about.hbs` here). Remake it when
   dependencies change:
   `cargo about generate -c packaging/about.toml --manifest-path "Snapera Live/Cargo.toml" --features dlss packaging/about.hbs`
-  (and the same for `vcam/Cargo.toml`).
+  (and the same for `crates/vcam/Cargo.toml`).
 
 ## Uploading
 
